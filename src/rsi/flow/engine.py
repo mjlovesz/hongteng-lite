@@ -11,7 +11,8 @@
   - 不读别的模块的文件：模块的数据只从 msg 回执里拿。
 
 启动（串行）：
-1. SELECT_WORKDIR：让 mainAgent 问用户工作目录（已有 / 新建）。
+1. 工作目录由 `start --workdir` 给出（CLI 必填），run 从 ALIGN_CONTRACT 开始，状态全部写在
+   `<workdir>/.rsi/` 下；`SELECT_WORKDIR` 只保留给拿不到工作目录的调用方。
 2. ALIGN_CONTRACT：subAgent（SE 知识库 + 对齐事务）与人对齐，workflow 保存 contract.yaml。
 3. EVAL_INIT：测试环境准备的 subAgent 把测压环境直接存给 eval（eval.env_save）。
 4. BASELINE（exp0）：workflow 初始化资源池、申请卡；subAgent 起服务探并发；
@@ -57,10 +58,12 @@ from ..messages import (
 )
 from ..filelock import FileLock
 from .common import atomic_write
-from .contract import DEFAULT_CONTRACT, save_contract, validate_contract
+from .contract import DEFAULT_CONTRACT, load_contract, save_contract, validate_contract
 from .judge import best_prof_concurrency, policy_from_contract, summarize_view
 
 DEFAULT_RUNS_ROOT = ".rsi/flow_runs"
+# Everything a run writes lives under `<workdir>/.rsi/`; nothing is kept next to the code.
+WORKSPACE_STATE_DIRNAME = ".rsi"
 DEFAULT_EVAL_MODULE = "eval"
 DEFAULT_EXPERIENCE_MODULE = "experience"
 DEFAULT_RESOURCE_MODULE = "resource"
@@ -100,6 +103,40 @@ _CITATION_HINT = {
         "experience entries that were supposed to prevent them"
     ),
 }
+
+
+def workspace_roots(workdir: str | Path) -> tuple[Path, Path]:
+    """`(runs_root, mailbox_root)` of one workspace: all of a run's state lives under it."""
+    base = Path(workdir).resolve() / WORKSPACE_STATE_DIRNAME
+    return base / "flow_runs", base / "mailbox"
+
+
+def scan_workspace(workdir: str | Path, *, limit: int = 50) -> dict[str, Any]:
+    """Look at the workspace itself — never outside it — so `start --workdir` needs no question.
+
+    `existing_files` is what is in the directory right now (capped), `existing_contract` is the
+    parsed `contract.yaml` when there is one. The run's own state directory is not project content
+    and never counts. A `contract.yaml` that cannot be read is reported as `contract_error` with
+    `existing_contract = None`: the caller must tell the user, not guess.
+    """
+    root = Path(workdir)
+    if not root.is_dir():
+        raise ValueError(f"workdir does not exist: {root}")
+    scan: dict[str, Any] = {
+        "existing_files": sorted(
+            item.name for item in root.iterdir() if item.name != WORKSPACE_STATE_DIRNAME
+        )[:limit],
+        "existing_contract": None,
+    }
+    contract_path = root / "contract.yaml"
+    if contract_path.exists():
+        try:
+            contract = load_contract(contract_path)
+        except Exception as error:  # noqa: BLE001 - a broken file must not stop the run
+            scan["contract_error"] = f"{type(error).__name__}: {error}"
+        else:
+            scan["existing_contract"] = contract if isinstance(contract, dict) and contract else None
+    return scan
 
 
 class FlowEngine:
@@ -142,7 +179,15 @@ class FlowEngine:
         experience_module: str = DEFAULT_EXPERIENCE_MODULE,
         resource_module: str = DEFAULT_RESOURCE_MODULE,
         compare_module: str = DEFAULT_COMPARE_MODULE,
+        workdir: str | None = None,
     ) -> tuple[dict[str, Any], list[MessageEnvelope]]:
+        """Create a run and emit its first message.
+
+        With `workdir` the workspace is already chosen, so the run starts in `ALIGN_CONTRACT`
+        and never asks for a directory. Without it the run starts in `SELECT_WORKDIR` and the
+        coordinator asks the user — that path exists for callers that cannot know the
+        workspace yet; the CLI always passes `workdir`.
+        """
         run_id = run_id or new_id("rsi")
         run_dir = self._run_dir(run_id)
         run_dir.mkdir(parents=True, exist_ok=False)
@@ -200,6 +245,12 @@ class FlowEngine:
             "created_at": utc_now(),
             "updated_at": utc_now(),
         }
+        if workdir is not None:
+            scan = scan_workspace(workdir)
+            state["workdir"] = str(Path(workdir).resolve())
+            state["workspace_mode"] = "existing" if scan["existing_files"] else "new"
+            state["workspace_scan"] = scan
+            state["stage"] = "ALIGN_CONTRACT"
         outbound = self._advance(state)
         self._save(state)
         return state, outbound
@@ -722,6 +773,7 @@ class FlowEngine:
                             "workspace_mode": state["workspace_mode"],
                             "existing_files": state["workspace_scan"].get("existing_files", []),
                             "existing_contract": state["workspace_scan"].get("existing_contract"),
+                            "existing_contract_error": state["workspace_scan"].get("contract_error"),
                             "contract_template": DEFAULT_CONTRACT,
                         },
                         "output_type": "contract.aligned",

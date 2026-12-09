@@ -3,9 +3,7 @@
   "handlers": {
     "workflow": {
       "entrypoint": "rsi.flow.handler:handle",
-      "settings": {
-        "runs_root": ".rsi/flow_runs"
-      },
+      "settings": {},
       "timeout": 300,
       "max_attempts": 5,
       "mode": "sync"

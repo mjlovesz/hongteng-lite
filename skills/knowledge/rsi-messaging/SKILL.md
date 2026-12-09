@@ -7,6 +7,13 @@ description: RSI 公共文件邮箱 msg 核心交互规范（所有角色共享�
 
 本技能是所有 Agent 与底层文件邮箱交互的公共规范。事务技能只定义“做什么”，具体怎么收、怎么发、怎么确认一律遵循本规范。
 
+## 0. 根目录约定（先定这个，再收发）
+
+- **邮箱根 = `<workdir>/.rsi/mailbox`**，run 的账本在 `<workdir>/.rsi/flow_runs/`。一个 workspace 一套 `.rsi`，状态**只**在 workspace 里，代码仓库里不放任何状态。
+- `--root` **没有默认值**，必须显式给（`--root <workdir>/.rsi/mailbox`）或设环境变量 `RSI_MAILBOX_ROOT`；两者都没有时命令直接报错，**不要自己猜一个路径**（猜错会把状态写到代码仓库里）。
+- `handlers.json` 是代码级配置，留在仓库根（`hongteng/handlers.json`），`--handlers` 默认就指向它；它**不**携带状态根路径。
+- `python -m rsi.flow` 的四个子命令（`start` / `drive` / `status` / `incidents`）都必填 `--workdir <workdir>`。
+
 ## 1. 通用收信流程（peek → 处理 → ack / reject）
 
 可靠消费必须单条拉取、处理后确认。`readmsg` **默认就是 peek**，读取不会推进游标，因此读到消息后崩溃不会丢消息：

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -11,15 +12,33 @@ from .mailbox import DEFAULT_MAX_MESSAGE_BYTES, FileMailbox, InvalidMessageError
 from .messages import MessageEnvelope
 from .post_send import DeliveryError, MessageBus
 
+# `src/rsi/message_cli.py` -> repository root; handlers.json is code-level config and stays there.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _default_handlers() -> str:
+    return os.environ.get("RSI_HANDLERS_FILE") or str(_REPO_ROOT / "handlers.json")
+
 
 def _print(messages: list[MessageEnvelope]) -> None:
     print(json.dumps([message.to_dict() for message in messages], ensure_ascii=False, indent=2))
 
 
 def _mailbox_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--root", default=".rsi/mailbox")
+    parser.add_argument(
+        "--root",
+        help="mailbox root, i.e. <workdir>/.rsi/mailbox; defaults to $RSI_MAILBOX_ROOT",
+    )
     parser.add_argument("--namespace", help="project/environment mailbox namespace")
     parser.add_argument("--max-message-bytes", type=int, default=DEFAULT_MAX_MESSAGE_BYTES)
+
+
+def _mailbox_root(parser: argparse.ArgumentParser, args: argparse.Namespace) -> str:
+    """A mailbox root is never guessed: without one these commands would write next to the code."""
+    root = args.root or os.environ.get("RSI_MAILBOX_ROOT")
+    if not root:
+        parser.error("mailbox root is required: pass --root <workdir>/.rsi/mailbox or set RSI_MAILBOX_ROOT")
+    return root
 
 
 def readmsg_main(argv: list[str] | None = None) -> int:
@@ -43,7 +62,9 @@ def readmsg_main(argv: list[str] | None = None) -> int:
     )
     _mailbox_args(parser)
     args = parser.parse_args(argv)
-    mailbox = FileMailbox(args.root, namespace=args.namespace, max_message_bytes=args.max_message_bytes)
+    mailbox = FileMailbox(
+        _mailbox_root(parser, args), namespace=args.namespace, max_message_bytes=args.max_message_bytes
+    )
     reader = mailbox.consume if args.consume else mailbox.peek
     on_invalid = "raise" if args.strict else "dead_letter"
     before = 0 if args.strict else len(mailbox.dead_letters(args.role))
@@ -99,7 +120,9 @@ def ackmsg_main(argv: list[str] | None = None) -> int:
         parser.error("acknowledgement requires message_id")
     if args.reject and args.message_id is None and not args.reject_head:
         parser.error("--reject requires message_id or --reject-head")
-    mailbox = FileMailbox(args.root, namespace=args.namespace, max_message_bytes=args.max_message_bytes)
+    mailbox = FileMailbox(
+        _mailbox_root(parser, args), namespace=args.namespace, max_message_bytes=args.max_message_bytes
+    )
     if args.reject:
         dead_letter = mailbox.reject(args.role, args.message_id, args.reason, handler=args.handler)
         print(json.dumps({"rejected": True, "role": args.role, "dead_letter": dead_letter}, ensure_ascii=False))
@@ -116,7 +139,7 @@ def sendmsg_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--context", help="plain context wrapped in an agent.message envelope")
     parser.add_argument("--file", help="complete MessageEnvelope JSON file, or - for stdin")
     parser.add_argument("--run-id", default="global")
-    parser.add_argument("--handlers", default="handlers.json", help="recipient-to-handler registry")
+    parser.add_argument("--handlers", default=_default_handlers(), help="recipient-to-handler registry")
     _mailbox_args(parser)
     args = parser.parse_args(argv)
     if bool(args.context) == bool(args.file):
@@ -130,7 +153,9 @@ def sendmsg_main(argv: list[str] | None = None) -> int:
         message = MessageEnvelope.from_dict(json.loads(raw))
         if args.to and args.to != message.recipient:
             parser.error("--to must match the envelope recipient; create a new envelope to route elsewhere")
-    mailbox = FileMailbox(args.root, namespace=args.namespace, max_message_bytes=args.max_message_bytes)
+    mailbox = FileMailbox(
+        _mailbox_root(parser, args), namespace=args.namespace, max_message_bytes=args.max_message_bytes
+    )
     bus = MessageBus(mailbox, config_file=args.handlers)
     try:
         receipt = bus.send(message)

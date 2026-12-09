@@ -9,18 +9,20 @@ description: SE 知识库（知识）。分析与调优的入口：基础调优 
 
 - **入口**：`skills/knowledge/base-tuning/README.md`（安装位置、来源与版本、怎么挑、和 experience 的分界）。
 - **引用表**：`skills/knowledge/base-tuning/cannbot-map.md` —— 按方向（分析 / 引擎与运行时 / 采集 / 精度与量化 / 排障与环境）列出可用 skill 与一句话用途。
-- 技能正文已装在**用户级** `C:/Users/liucj/.zcode/skills/<技能名>/`（211 个 cannbot 技能；本仓库不 vendor）。带 `Skill` 工具的 Agent 按名字加载；没有该工具的 Agent 直接读 `<技能名>/SKILL.md` 与其 `references/`。分析时按瓶颈挑相关的几个读，一次不要全读；对外汇报写明依据了哪几个 skill。
+- 技能正文已装在**用户级** `~/.zcode/skills/<技能名>/`（211 个 cannbot 技能；本仓库不 vendor）。带 `Skill` 工具的 Agent 按名字加载；没有该工具的 Agent 直接读 `<技能名>/SKILL.md` 与其 `references/`。分析时按瓶颈挑相关的几个读，一次不要全读；对外汇报写明依据了哪几个 skill。
 
 ## 2. 历史经验怎么加载
 
-向 `experience` 模块发 `experience.list`（payload：`workdir`、`kind`）：
+**唯一通道是 `experience` 模块**。向它发 `experience.list`（payload：`workdir`、`kind`）：
 
 - 调优类：`kind = "optimization"` —— 历史试过什么、适用条件、收益或失败原因；
 - 执行类：`kind = "execution"` —— 环境、容器、命令、排障。
 
 默认返回**项目内可见的全部**（含未评条目，已评在前）。带 `unreviewed: true` 的是 agent 自己写的、没人看过：**先验证再用，不当结论**。用完在回执里声明 `cited_experiences`（实际依据了哪几条），否则这轮不计入任何经验指标。
 
-经验是“参考”，不是结论：同一个优化点在不同版本/拓扑上可能失效，用之前先看它的适用条件（`applies_when` / `not_applies_when`）。
+经验是"参考"，不是结论：同一个优化点在不同版本/拓扑上可能失效，用之前先看它的适用条件（`applies_when` / `not_applies_when`）。
+
+**禁止**：直接去 `workdir` 之外读别的项目的 `PROJECT.md` / `EXPERIENCE.md` / `HANDOVER.md` / `contract.yaml` 当经验或当口径默认值；禁止把上一轮的数字搬进本轮。`experience.list` 之外没有第二条历史通道。
 
 ## 3. 数据怎么读
 

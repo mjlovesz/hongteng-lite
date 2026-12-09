@@ -16,7 +16,7 @@ description: RSI AI 服务化推理调优系统的全局背景知识（只读参
 
 ```text
 立项：
-  1) 主 Agent 问用户工作目录（已有 / 新建）
+  1) 主 Agent 先问用户工作目录（已有 / 新建），`start --workdir` 起 run；全部状态写在 `<workdir>/.rsi/` 下
   2) 立项对齐：与人对齐 3 块硬契约 → workflow 保存 contract.yaml
   3) 测试环境准备：测压端容器、aiperf/evalscope、数据集 → 直接存给 eval
 

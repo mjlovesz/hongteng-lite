@@ -6,9 +6,12 @@
 - 不管：任何流程内容（都在 `FlowEngine` 里）。
 
 `handlers.json` 里 `workflow` 的 `settings`：
-- `runs_root`：run 状态目录（相对本配置文件）；也可用环境变量 `RSI_FLOW_RUNS_ROOT`。
 - `poll_interval_seconds`：实验排队时两次轮询资源池的最短间隔（默认 15）。
 - `eval_dry_run`：演练开关，true 时 engine 调 eval 带 `dry_run`，不跑真实压测。
+
+状态根**不在** `handlers.json` 里：run 账本与邮箱一律放在 `<workdir>/.rsi/` 下，由
+`start` / `drive` / `status` / `incidents` 的 `--workdir` 推导，并通过 `RSI_FLOW_RUNS_ROOT`、
+`RSI_MAILBOX_ROOT` 传给 handler worker 子进程。
 """
 
 from __future__ import annotations
@@ -35,9 +38,13 @@ from .engine import (
     DEFAULT_RUNS_ROOT,
     DEFAULT_CODE_PULLER,
     FlowEngine,
+    workspace_roots,
 )
 
 DEFAULT_COORDINATOR = "mainAgent"
+# `src/rsi/flow/handler.py` -> repository root; handlers.json is code-level config and stays there.
+REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_HANDLERS_FILE = REPO_ROOT / "handlers.json"
 
 
 def _runs_root(config_file: Path, settings: dict) -> Path:
@@ -186,35 +193,51 @@ def _add_flow_options(parser: argparse.ArgumentParser) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m rsi.flow")
-    parser.add_argument("--runs-root", default=os.environ.get("RSI_FLOW_RUNS_ROOT", DEFAULT_RUNS_ROOT))
-    parser.add_argument("--mailbox", default=os.environ.get("RSI_MAILBOX_ROOT", ".rsi/mailbox"))
-    parser.add_argument("--handlers", default=os.environ.get("RSI_HANDLERS_FILE", "handlers.json"))
+    parser.add_argument(
+        "--handlers",
+        default=os.environ.get("RSI_HANDLERS_FILE") or str(DEFAULT_HANDLERS_FILE),
+        help="recipient-to-handler registry (code-level config, lives in the repository)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
+    workdir_help = "workspace directory; all state of the run is kept under <workdir>/.rsi/"
 
-    start_cmd = sub.add_parser("start", help="create a run and emit SELECT_WORKDIR to mainAgent")
+    start_cmd = sub.add_parser("start", help="create a run in a workspace and emit its first task")
+    start_cmd.add_argument("--workdir", required=True, help=workdir_help)
     start_cmd.add_argument("--run-id", help="optional explicit run_id")
     _add_flow_options(start_cmd)
 
     status_cmd = sub.add_parser("status", help="print persisted run state")
+    status_cmd.add_argument("--workdir", required=True, help=workdir_help)
     status_cmd.add_argument("--run-id", required=True)
 
     incidents_cmd = sub.add_parser("incidents", help="print what went wrong in a run")
+    incidents_cmd.add_argument("--workdir", required=True, help=workdir_help)
     incidents_cmd.add_argument("--run-id", required=True)
     incidents_cmd.add_argument("--all", action="store_true", help="include incidents the user already acknowledged")
     incidents_cmd.add_argument(
-        "--severity", choices=["fatal", "retryable", "bypass"], help="only this severity"
+        "--severity", choices=["fatal", "retryable", "bypass"], help="only incidents of this severity"
     )
 
     drive_cmd = sub.add_parser("drive", help="keep the workflow mailbox draining (start once per workspace)")
+    drive_cmd.add_argument("--workdir", required=True, help=workdir_help)
     drive_cmd.add_argument("--interval", type=float, default=5.0, help="seconds between two looks at the mailbox")
 
     args = parser.parse_args(argv)
     handlers = Path(args.handlers).resolve()
-    # Same resolution as the handler: a relative runs_root is relative to handlers.json's directory.
-    runs_root = _runs_root(handlers, {"runs_root": args.runs_root})
+    workdir = Path(args.workdir).expanduser()
+    if not workdir.is_dir():
+        parser.error(f"--workdir does not exist: {workdir} (create the workspace first, then start the run)")
+    workdir = workdir.resolve()
+    runs_root, mailbox_root = workspace_roots(workdir)
+    # Handler workers are spawned with `os.environ.copy()`, so exporting the roots here is what
+    # keeps every module writing into this workspace instead of next to the code.
+    os.environ["RSI_FLOW_RUNS_ROOT"] = str(runs_root)
+    os.environ["RSI_MAILBOX_ROOT"] = str(mailbox_root)
     engine = FlowEngine(runs_root=runs_root)
 
     if args.command == "start":
+        runs_root.mkdir(parents=True, exist_ok=True)
+        mailbox_root.mkdir(parents=True, exist_ok=True)
         state, outbound = engine.create_and_start(
             run_id=args.run_id,
             coordinator=args.coordinator,
@@ -227,8 +250,9 @@ def main(argv: list[str] | None = None) -> int:
             experience_module=args.experience_module,
             resource_module=args.resource_module,
             compare_module=args.compare_module,
+            workdir=str(workdir),
         )
-        bus = MessageBus(FileMailbox(args.mailbox), config_file=args.handlers)
+        bus = MessageBus(FileMailbox(mailbox_root), config_file=handlers)
         emitted = []
         for msg in outbound:
             receipt = bus.send(msg)
@@ -246,6 +270,10 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "run_id": state["run_id"],
                     "stage": state["stage"],
+                    "workdir": state["workdir"],
+                    "workspace_mode": state["workspace_mode"],
+                    "runs_root": str(runs_root),
+                    "mailbox_root": str(mailbox_root),
                     "roles": state["roles"],
                     "emitted": emitted,
                 },
@@ -293,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "drive":
-        drive(mailbox_root=args.mailbox, handlers_file=args.handlers, runs_root=runs_root, interval=args.interval)
+        drive(mailbox_root=mailbox_root, handlers_file=handlers, runs_root=runs_root, interval=args.interval)
         return 0
 
     return 1

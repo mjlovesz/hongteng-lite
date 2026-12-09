@@ -1526,8 +1526,11 @@ workflow 投递 Action -> 接收角色自行读取并处理
 
 ### 19.5 已对齐的起步与基线流程（先串行）
 
-1. **`SELECT_WORKDIR`（确定工作目录）**
-   - `workflow` 发起 `user.interaction`，主 Agent 问用户复用已有目录（`existing`）还是新建目录（`new`）。
+1. **确定工作目录（`start --workdir`，不再有 `SELECT_WORKDIR` 交互）**
+   - 主 Agent 先问用户工作目录（复用已有 `existing` / 新建 `new`），目录不存在则先建，再 `python -m rsi.flow start --workdir <workdir>`。
+   - run 的**全部状态**写在 `<workdir>/.rsi/` 下：`flow_runs/<run_id>/state.json`（账本与 incident）、`mailbox/<角色>/`（inbox、游标、index、attempts、死信）与 driver 游标。**代码仓库不存任何状态**；唯一留在仓库的是共享经验库 `skills/knowledge/experience-library`。
+   - `handlers.json` 是代码级配置，留在仓库根，**不再携带 `runs_root`**：状态根由 `--workdir` 推导并通过 `RSI_FLOW_RUNS_ROOT` / `RSI_MAILBOX_ROOT` 传给 handler worker 子进程；`readmsg.py` / `ackmsg.py` / `sendmsg.py` 的 `--root` 无默认值，必须显式给（或设 `RSI_MAILBOX_ROOT`）。
+   - `start` 自己扫描工作目录（最多 50 项、读 `contract.yaml`），判定 `workspace_mode` / `existing_files` / `existing_contract`；`contract.yaml` 读不出来时记 `existing_contract_error` 交给 SE 告知用户，不猜内容。run 直接从 `ALIGN_CONTRACT` 开始。
 2. **`ALIGN_CONTRACT`（SE 对齐并保存契约）**
    - 主 Agent 拉起 **SE subAgent**（前置 = `SE 知识库 + 对齐流程`）：若为 `existing` 目录先查看目录已有内容与已有 `contract.yaml`（只对齐缺项，不从头重来），若为 `new` 目录则从头开始；有未对齐项时经主 Agent 与人类对齐，完成后将结构化契约回传 `workflow` 固化为 `<workdir>/contract.yaml`。
    - **立项契约覆盖 SE 所需全部核心项**：
@@ -1535,7 +1538,7 @@ workflow 投递 Action -> 接收角色自行读取并处理
      - 优化与精度边界：`optimization(allowed_surfaces / allow_lossy / allow_spec_decode / forbidden)`、`accuracy(enabled / dataset / max_drop)`；
      - 工程与环境入口：`project(name / code_path)`、`environment(servers / devices / weights / image / extra_assets)`、`engine(name / version / start_cmd / config)`；
      - 运行控制与备注：`execution(max_cycles)`、`notes`、`extra`。
-   - 机器可自行探测的硬件/模型细节开局不问用户。
+   - 机器可自行探测的硬件/模型细节开局不问用户，**但探测有边界**：只在 `workdir` 本身与任务书/契约明确给出的目标机器与路径上探测（`npu-smi info`、显存、框架版本、镜像名、权重路径是否存在）；不列父目录、不按名字跨目录搜索、不读兄弟项目或上一轮项目目录。边界内探测不到就问人，不扩大搜索范围；身份与口径类（模型是哪套、权重路径、ISL/OSL/APC、目标 QPS、卡数、阈值）必须由人确认。
 3. **`EVAL_INIT`（准备测压端环境，串行）**
    - 拉起 `eval_init-agent` 检查/准备测压端容器、`aiperf`、`evalscope` 和测试数据集，验证通过后直接发 `eval.env_save` 给 `eval` 持久化 `<workdir>/eval_env.yaml`。
 4. **`BASELINE`（基线测试与采 prof，串行）**

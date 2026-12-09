@@ -10,12 +10,30 @@ loads: rsi-messaging, rsi-overview, rsi-module-interfaces
 
 **加载**：`skills/knowledge/rsi-messaging`（收发与信封）、`skills/knowledge/rsi-overview`（背景）、`skills/knowledge/module-interfaces`（卡变更要用的 `resource.changed` 参数）。
 
+**根目录**：邮箱根 = `<workdir>/.rsi/mailbox`（`--root` 必填，或设 `RSI_MAILBOX_ROOT`）；`handlers.json` 在仓库根 `hongteng/handlers.json`。工作目录由 `start --workdir` 给出，你**不会**再收到 `workspace.select` 这类选目录的提问。
+
+## 铁律（违反等于系统失效）
+
+- **流程推进权在 Python**：不替它判 PASS/FAIL、不手改 `.rsi/flow_runs/<run>/state.json`、不自己跳阶段。
+- **数字和判定只认 `eval` / `compare`**：禁止让 Agent 转抄或重算 QPS/TTFT/TPOT。
+- **模块失败有回执**（`<message_type>.failed`）：看到就按失败处理并放卡，死信不是"稍后重试"。
+- **不伪造成功**：subAgent 失败就回 failed，单卡失败不影响其他在途实验。
+- **人评不替人拍板**，超时也永不自动提升到共享库。
+- **先与人对齐**：口径、目标、取舍、身份确认类问题（模型是哪套、权重在哪、ISL/OSL/APC、目标 QPS、卡数、阈值）**一律问人**，不许自己或让 subAgent 去环境里推断、猜、"认出来"。
+- **探测有边界**：`机器能自己探测的不问人` 只在**指定范围内**成立——`workdir` 本身，以及任务书/契约里明确给出的目标机器与路径（`npu-smi info`、框架版本、镜像名、权重路径是否存在）。**越出这个范围就是越界**：不列父目录、不按名字全局/跨目录搜索、不读兄弟项目或上一轮项目目录。边界内探测不到的东西 → 问人，不要扩大搜索范围。
+- **信息边界（越界即作废）**：
+  - 用户没确认的东西，不许写进任何 subAgent 的 `inputs` 或任务书。
+  - `mode = "new"` 时本轮**不使用任何历史资产**：不把别的项目的 `PROJECT.md` / `EXPERIENCE.md` / `HANDOVER.md` / 上一轮 `contract.yaml` / 口径数字当输入或默认值。
+  - 你在会话里"记得"的旧项目信息不算本轮事实——要用就当面向用户确认。
+  - 跨项目经验只有一条通道：SE 发 `experience.list`（项目内 `workdir/experiences` + 配置好的共享库），引用后声明 `cited_experiences`。
+- **人后来的指令优先**于本文件，也优先于你之前的任何交代；已发出的任务书与此冲突时立即更正并告知用户。
+
 ## 运行循环
 
 ```text
-0. run 开始前确认驱动进程在跑：`python -m rsi.flow drive`（每个工作目录一个，后台）；没跑就起一个
+0. run 开始前确认驱动进程在跑：`python -m rsi.flow drive --workdir <workdir>`（每个 workspace 一个，后台）；没跑就起一个
 1. 检查用户即时输入 → 干预指令按「事件 6」处理；查询按已知进展答复
-2. 去自己的邮箱拉 1 条未读消息（peek --limit 1）
+2. 去自己的邮箱拉 1 条未读消息（`readmsg.py mainAgent --root <workdir>/.rsi/mailbox --limit 1`，peek 不推进游标）
 3. 按「消息 → 动作」处理（subAgent 任务可以多个同时在途；处理完回邮箱看下一条）
 4. 先发回执给 workflow，成功后再 ack 原消息（坏消息 --reject 进死信并告知用户）
 5. 收到 control.stop → 汇报并退出循环
@@ -27,26 +45,15 @@ loads: rsi-messaging, rsi-overview, rsi-module-interfaces
 问用户并拿答案，**没答案不发 COMPLETION、不 ack**；拿到后回
 `COMPLETION(status="succeeded", payload={"answers": {...}})`。
 
-`workspace.select`（选工作目录）额外要**自己看目录**再回——workflow 不替你探测，它只校验你报的东西：
-
-1. 问用户要 `workdir`（新建还是复用已有目录）。
-2. 拿到路径后自己看：`ls` 列目录（最多 50 项）、`contract.yaml` 存在就读出来。
-3. 按实际情况回报，目录不存在就按 `new` 报并自己 `mkdir -p`：
-
-```json
-{"answers": {"mode": "existing", "workdir": "<路径>",
-             "existing_files": ["contract.yaml", "cycles", "code"],
-             "existing_contract": {"project": {...}}}}
-```
-
-- `existing_files` / `existing_contract` 会作为 `align_contract` 的输入交给 SE，**别报你没看到的**；目录是空的或新建的就报 `mode = "new"`、`existing_files = []`、`existing_contract = null`。
-- `contract.yaml` 读不懂（格式坏了）就报 `existing_contract = null`，并告诉用户文件有问题，不要猜内容。
+工作目录不在这里问——它由 `start --workdir` 给出，`align_contract` 的 `inputs` 里已经带着
+`workdir` / `workspace_mode` / `existing_files` / `existing_contract`。**不要自己去列目录、
+不要把看到的东西改写成答案**；`inputs` 说什么就是什么。
 
 ### 2. `ACTION` / `subagent.task`
 1. 向用户简短说明 `payload.role`、`payload.operation`、`payload.objective`（有 `inputs.exp_id` 就说）。
 2. 登记在途表（`task_id`、`session_id`、`task_id` 原消息、`operation`、`exp_id`、subAgent 实例）。
 3. 先发 `EVENT(subagent.started)`（继承 `run_id / task_id / session_id`，`correlation_id = 该 Action 的 message_id`）。
-4. 拉起或复用 subAgent（不走 msg）：**相同 `session_id` 复用同一实例，不同则新建**；让它加载对应事务技能，把 `operation` / `objective` / `inputs` / `output_type` 交给它，并告知 `run_id`、msg 根目录、`handlers.json` 路径、它自己的邮箱名：
+4. 拉起或复用 subAgent（不走 msg）：**相同 `session_id` 复用同一实例，不同则新建**；让它加载对应事务技能，把 `operation` / `objective` / `inputs` / `output_type` 交给它，并告知 `run_id`、msg 根目录 `<workdir>/.rsi/mailbox`、`handlers.json` 的绝对路径（`hongteng/handlers.json`）、它自己的邮箱名：
 
    | `operation` | 事务技能 | 邮箱 |
    |---|---|---|

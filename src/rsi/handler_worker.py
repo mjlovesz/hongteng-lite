@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -103,6 +104,15 @@ def _error(message: str, **details: Any) -> None:
     print(json.dumps({"error": message, **details}, ensure_ascii=False), file=sys.stderr)
 
 
+def _default_runs_root(mailbox_root: str | Path) -> Path:
+    """`<workdir>/.rsi/flow_runs` for a mailbox at `<workdir>/.rsi/mailbox`.
+
+    The roots are normally exported by `python -m rsi.flow`; this keeps a worker started by any
+    other sender from falling back to a state directory next to the code.
+    """
+    return Path(mailbox_root).resolve().parent / "flow_runs"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m rsi.handler_worker")
     parser.add_argument("--config", required=True)
@@ -111,6 +121,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-message-bytes", type=int, required=True)
     args = parser.parse_args(argv)
 
+    os.environ.setdefault("RSI_FLOW_RUNS_ROOT", str(_default_runs_root(args.mailbox_root)))
     config_file = Path(args.config).resolve()
     mailbox = FileMailbox(args.mailbox_root, max_message_bytes=args.max_message_bytes)
     try:
