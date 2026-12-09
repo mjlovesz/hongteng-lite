@@ -97,8 +97,8 @@ class EngineIncidentTests(unittest.TestCase):
         self._answer({"output": {"ready": True, "eval_env_file": str(self.workdir / "eval_env.yaml")}})
         self._reply_resource("resource.update")
         self._reply_resource("resource.apply")
-        self._answer({"output": {"exp_dir": str(self.workdir / "exp0")}})
-        self._answer({"output": {"endpoint": "http://node-1:8000", "concurrencies": [1, 4],
+        self._answer({"output": {"exp_id": "exp0", "exp_dir": str(self.workdir / "exp0")}})
+        self._answer({"output": {"exp_id": "exp0", "endpoint": "http://node-1:8000", "concurrencies": [1, 4],
                                  "cited_experiences": [], "failure_tags": []}})
 
     def tearDown(self):
@@ -224,7 +224,8 @@ class EngineIncidentTests(unittest.TestCase):
         self.assertEqual(self._state()["experiments"]["exp0"]["final_status"], "failed")
         self.assertEqual([item["severity"] for item in self._incidents()], [FATAL])
         # Once the work is wound down there is nothing to build on, so the run itself fails.
-        self._answer({"output": {"exp_id": "exp0", "service_stopped": True, "cited_experiences": [], "failure_tags": []}})
+        self._answer({"output": {"exp_id": "exp0", "result_md": "RESULT.md", "service_stopped": True,
+                                 "cited_experiences": [], "failure_tags": []}})
         self._reply_resource("resource.release")
         self.assertEqual(self._state()["status"], "FAILED")
 
@@ -246,7 +247,8 @@ class EngineIncidentTests(unittest.TestCase):
     def test_an_outer_loop_failure_is_reported_instead_of_dropped(self):
         outbound = self._fail("eval.final", "aiperf: connection refused")
         self.assertTrue(self._incident_events(outbound))
-        self._answer({"output": {"exp_id": "exp0", "service_stopped": True, "cited_experiences": [], "failure_tags": []}})
+        self._answer({"output": {"exp_id": "exp0", "result_md": "RESULT.md", "service_stopped": True,
+                                 "cited_experiences": [], "failure_tags": []}})
         self._reply_resource("resource.release")
         state = self._state()
         outer = {t: v for t, v in state["pending_modules"].items() if v.get("outer")}
@@ -334,7 +336,9 @@ class EngineIncidentTests(unittest.TestCase):
         outbound = self.engine.handle(
             MessageEnvelope(kind=MessageKind.EVENT, message_type="eval.result", run_id="run-1",
                             actor="eval", recipient="workflow",
-                            payload={"call_id": token, "complete": True, "points": [], "concurrencies": [1, 4],
+                            payload={"call_id": token, "exp_id": "exp0", "complete": True, "points": [],
+                                     "concurrencies": [1, 4], "scenario": {"isl": 1, "osl": 1, "apc": 0.0},
+                                     "record_file": str(self.workdir / "aiperf" / "record.json"),
                                      "warnings": ["最终测试未完成：c4/final_c4_run1: metrics not extracted"]})
         )
         events = self._incident_events(outbound)

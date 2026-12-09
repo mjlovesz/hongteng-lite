@@ -8,6 +8,9 @@ loads: rsi-experiment-layout, rsi-module-interfaces, rsi-messaging
 
 **触发**：收到 `subagent.task`，`payload.operation = "wrap_up"`（基线、普通实验、特性合并实验共用）。`inputs`：`workdir`、`exp_id`、`kind`、`title`、`exp_dir`、`endpoint`、`branch`、`worktree`、`allocation`、`final_record`（最终测试记录视图）、`compare`（判定结果，基线为 `null`）、`profiles`、`aborted`、`abort_reason`、`error`、`experience_mailbox`、`keep_agent_alive = false`。
 
+**输入输出以任务为准**：本事务的输入输出定义由 engine 持有，随任务下发在 `payload.io_spec`（`inputs` / `outputs` 字段表 + `skeleton` 回报骨架）。**以 `io_spec` 为准**——本文件里的字段说明只是解读，两者不一致时按 `io_spec` 回报；不要在这里维护另一份字段表。
+**回执不合规会被退回**：回报缺字段或类型不对时，你会收到 `EVENT subagent.task.failed`（`payload.violations` 逐条列出 `field` / `rule` / `message`）。按它补齐后**用同一 `task_id` 重传 COMPLETION**（`state_version` 不变），不要重起服务、不要重复申请卡。连续 3 次不合规，这一步按失败处理。
+
 **加载**：`skills/knowledge/experiment-layout`（`RESULT.md` 写什么）、`skills/knowledge/module-interfaces`（`experience.submit`）、`rsi-messaging`。
 
 **边界**：只写留痕、交经验、停服务。**数字和判定原样用给到的，不重算、不改口径、不下自己的结论**；不释放卡（workflow 收到你“已停服务”后释放）。

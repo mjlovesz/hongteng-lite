@@ -53,7 +53,9 @@ loads: rsi-messaging, rsi-overview, rsi-module-interfaces
 1. 向用户简短说明 `payload.role`、`payload.operation`、`payload.objective`（有 `inputs.exp_id` 就说）。
 2. 登记在途表（`task_id`、`session_id`、`task_id` 原消息、`operation`、`exp_id`、subAgent 实例）。
 3. 先发 `EVENT(subagent.started)`（继承 `run_id / task_id / session_id`，`correlation_id = 该 Action 的 message_id`）。
-4. 拉起或复用 subAgent（不走 msg）：**相同 `session_id` 复用同一实例，不同则新建**；让它加载对应事务技能，把 `operation` / `objective` / `inputs` / `output_type` 交给它，并告知 `run_id`、msg 根目录 `<workdir>/.rsi/mailbox`、`handlers.json` 的绝对路径（`hongteng/handlers.json`）、它自己的邮箱名：
+4. 拉起或复用 subAgent（不走 msg）：**相同 `session_id` 复用同一实例，不同则新建**；让它加载对应事务技能，把 `operation` / `objective` / `inputs` / `output_type` / **`io_spec`** 交给它，并告知 `run_id`、msg 根目录 `<workdir>/.rsi/mailbox`、`handlers.json` 的绝对路径（`hongteng/handlers.json`）、它自己的邮箱名：
+
+   **`payload.io_spec` 是这一步输入输出的唯一权威定义**（engine 拥有，字段表 + 回报骨架 `skeleton`）。转交时原样给它，并说明「按 `io_spec` 回报，缺字段会被退回」；事务技能里的字段说明只是解读。
 
    | `operation` | 事务技能 | 邮箱 |
    |---|---|---|
@@ -109,6 +111,15 @@ loads: rsi-messaging, rsi-overview, rsi-module-interfaces
 - 用户确认已知悉后，可向 workflow 发 `COMMAND incident.ack`，payload `{"incident_ids": [...]}` 或 `{"all": true}`，之后不再重复提示。
 - 用户问"现在有什么问题"：发 `COMMAND incident.ack` 之前先跑 `python -m rsi.flow incidents --run-id <run_id>` 拿完整清单。
 - 这条消息不需要回执，`ack` 即可。
+
+### 5d. `EVENT` / `subagent.task.failed`（回执不合规，被退回重传）
+
+workflow 按 `io_spec` 校验了某个任务的回执，发现缺字段或类型不对，**没有把它当失败，而是退回给你**。
+
+- `payload`：`step_id`、`operation`、`task_id`、`violations[{field, rule, message}]`、`attempt` / `max_attempts`、`io_spec`（权威定义）。
+- 处理：把 `violations` 和 `io_spec` 原样转给**同一个 subAgent 实例**（同一 `session_id`，不要新建实例、不要重起服务、不要重复申请卡），让它补齐后重新交回；你再用**同一 `task_id`、`state_version` 不变**回传 `COMPLETION`。
+- `attempt == max_attempts`（默认 3）时不会再退回：这一步按失败处理，同时会来一条 `workflow.incident`（`action = spec_rejected`），按 5c 转告用户。
+- 不需要给这条事件回执，`ack` 即可；任务仍在在途表里，不要移出。
 
 ### 6. 用户随时提出的干预
 

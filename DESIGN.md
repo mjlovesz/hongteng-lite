@@ -1826,3 +1826,180 @@ submitted ──预处理──▶ pending_review ──accept──▶ accepted
 - driver 的死信巡检按 `(role, message_id)` 去重，游标文件丢失时会重新报告一轮。
 
 **测试**：`tests/test_incident.py` 25 项——记录与升级规则、engine 三类分级、超时重试与耗尽、迟到回执仍能匹配、外环失败不再被丢弃、连续失败升级、`incident.ack`、worker 崩溃/死信回执、driver 三种巡检、engine 协议异常上报。其余 78 项无回归；`tests/test_flow.py` 的 5 项失败为改动前既有的旧串行模型漂移（`state["pending_action"]` 单数键），与本轮无关。
+
+---
+
+## 23. 步骤输入输出的结构化定义（StepSpec，2026-12-09 设计稿）
+
+**问题**：每一步"谁做、给什么、交什么"目前散在四处且互不校验——engine 构造任务时的 `inputs` dict（`_enter_stage` / `_issue_work_task` / `_send_module`）、收结果时的手写 `if / raise`（`_complete_*` / `_on_module_reply`）、`skills/transaction/*/SKILL.md` 的字段表、`skills/knowledge/module-interfaces/SKILL.md` 的模块表。`output_type` 只是一个名字字符串，全仓没有任何 schema 与它绑定；模块回执在 `_on_module_reply` 里直接 `payload.get(...)`，缺字段静默变 `None`（`eval.prof` 缺 `prof_dir` 不报错、`resource.apply` 的 `allocation` 缺 `alloc_id` 要到释放卡那步才炸）；`wrap_up` 的输出除 `exp_id` 外完全不校验。约束不生效，过程就不可控。
+
+**原则**：输入输出定义是**流程结构**，属于 engine，由 Python 固定实现拥有并修改；使用点（agent、模块、人）都能拿到同一份定义；不合规要有可行动的回执，而不是把流程卡死。
+
+### 23.1 归属与修改
+
+| 东西 | 谁拥有 | 怎么改 |
+|---|---|---|
+| **StepSpec**（每步的输入输出结构） | engine（`src/rsi/flow/steps.py`） | 改代码，走 Git |
+| contract（ISL / OSL / APC、卡数、阈值、人评窗口） | 人确认 | 对齐阶段写入 `contract.yaml` |
+| skills（怎么分析、怎么做） | agent 知识 | 提案 → 人评审 |
+
+- 定义是**代码级**的：新增或修改某一步的输入输出，只能改 `steps.py`。运行时**没有任何写入路径**——不设"注册步骤"的命令，不接受 agent 或主 Agent 提交 spec，state 里不存可写副本。
+- run state 只记 `spec_version`（全部 spec 规范化 JSON 的 sha256 前 12 位），用来回答"这次 run 用的是哪一版定义"。
+- skills **不再描述"交哪些字段"**，只写"你的输入输出定义在任务 payload 的 `io_spec` 里，按它回报"。
+
+### 23.2 StepSpec 结构
+
+```python
+StepSpec(
+    step_id="se.plan_round",          # 唯一标识
+    kind="agent_task",                # agent_task | module_call | outer_call | command | human_input
+    message_type="subagent.task",
+    operation="plan_round",
+    role_key="optimizer",             # 从 state["roles"] 取，绝不硬编码角色名
+    inputs=[Field("round", "int", required=True, source="state.round"), ...],
+    outputs=[
+        Field("analysis_report", "path", required=True),
+        Field("experiment_cards", "list[experiment_card]", required=True, min_items="experiments_per_round"),
+        Field("code_repo", "dict", required=False),
+        Field("cited_experiences", "list[str]", required=True, allow_empty=True),
+    ],
+    writes={"analysis_report": "state.analysis_report", "code_repo": "state.code_repo?"},
+    deadline_seconds=1800, max_attempts=3,
+)
+```
+
+类型系统只做够用的：`str / int / bool / path / list[T] / dict / enum / ref(ArtifactRef)`，约束 `required / min_items / enum / nullable / allow_empty`。**嵌套结构也要声明**——`experiment_card` 的 8 个字段（`title / cards / rationale / expected_gain / may_affect_accuracy / baseline_exp_id / branch_from / card_file`）现在只活在 SKILL.md 里，是最容易走形的地方。
+
+`writes` 只覆盖**纯字段落盘**（输出字段 → state 或 work 的哪个键，`?` 表示存在才写）；流程分支（达标停机、`max_cycles`、合并实验调度）仍留在 engine，不进 spec。
+
+### 23.3 三条获取路径（使用点都能拿到）
+
+| 使用点 | 怎么拿到 |
+|---|---|
+| subAgent | `subagent.task` 的 payload 带 `io_spec`（该步 inputs / outputs 字段表 + 回报骨架），随任务下发；agent 不需要去别处查 |
+| 模块 handler（eval / resource / compare / experience） | 同在 flow 包内，直接 `from .steps import REGISTRY` 校验入参与回执 |
+| 人 / 主 Agent | `python -m rsi.flow steps [--step X] --format md\|json` **只读**导出 |
+
+- `steps.py` 是纯声明 + 校验函数，只 import 标准库、`..messages`（`ArtifactRef`）与 `.common`，**不 import 任何业务模块**——与 `judge.py` / `common.py` 同级，不破坏"三业务模块零互相 import"。
+- `io_spec` 是几十个字段的小 JSON，远低于邮箱单条 1 MiB 上限；大对象（压测样本、prof）仍走 `ArtifactRef`。
+- engine 自己的构造与校验也从同一个 `REGISTRY` 取，engine 内部不再保留第二份手写字段表。
+
+### 23.4 在途一致性
+
+定义改了不能让已下发的任务突然不合规：`pending_actions[task_id]` 存 **io_spec 快照 + 指纹**，completion 用**快照**校验；`spec_version` 记在 state 里供审计。这样"使用点拿到定义"在时间维度上也成立——任务拿到的是它被下发那一刻的定义。
+
+### 23.5 失败语义（唯一的行为改变）
+
+现状：输出不合规 → `ProtocolError` → `flow/handler.handle` 判 `reject` → 消息进死信 + `workflow.incident`（bypass）；agent 只知道"这条消息无法处理"，不知道缺哪个字段；而 `pending_actions` 那一步**没有 deadline**（只有模块调用有 `_check_module_timeouts`），会永久挂着。
+
+改为：
+
+1. 输出校验失败**不 reject**：engine 自己捕获，发 `EVENT subagent.task.failed` 给 coordinator（Completion 的默认回复对象），payload 为 `operation / task_id / violations[{field, rule, message}] / attempt / max_attempts / io_spec`；`disposition="ack"`，**pending action 保留**，`state_version` 不变。
+2. agent 修正后用**同一 task_id** 重传（新 `message_id`）；`message_responses` 记录失败那次的出站，重放同一条坏消息得到同样的失败回执，不重复迁移。
+3. 超过 `max_attempts`（默认 3）才升级为 incident：串行阶段 → `fatal`，实验级 → `work_failed`（沿用 §22 的分级）。
+4. **agent 任务也加 deadline**：`pending_actions` 增加 `sent_at / deadline / attempts`，超时重发同一 `task_id` 的任务（新 `message_id`）并计 attempt，耗尽按第 3 条升级。
+5. 顺带拆掉一个隐式依赖：`_handle_completion` 现在在输出校验**之前**就 `pending_actions.pop(task_id)`（`engine.py:451`），只靠"抛异常时 `handle` 不 save"才没丢任务；改成显式保留后这条依赖消失。
+
+这与 §21"消息进死信前必须先给请求方发回执"一致——subAgent 这条路径此前没有做到。
+
+### 23.6 步骤 IO 清单（28 个）
+
+**A. subAgent 事务（9 个，`subagent.task`；现由 `_enter_stage` / `_issue_work_task` 构造）**
+
+| step_id | 输入（必填） | 输出（必填） | 落键 / 后续 |
+|---|---|---|---|
+| `se.align_contract` | workdir、workspace_mode、existing_files、existing_contract、existing_contract_error、contract_template | `contract`（经 `validate_contract`） | `state.contract`、`contract_path`（写 `contract.yaml`）→ EVAL_INIT |
+| `eval_init.init_eval_env` | workdir、contract、eval_mailbox、experience_mailbox、citation | `ready=true`、`eval_env_file` | `state.eval_env_ready`、`eval_env_file` → BASELINE |
+| `code.pull_code` | workdir、contract、framework、target_dir | `code_repo.path` | `state.code_repo` → SE_PLAN |
+| `se.plan_round` | round、workdir、contract、baseline、current_main、code_repo、pool、previous_analysis_report、history、experiments_per_round、output_dir、resource_mailbox、experience_mailbox、citation | `analysis_report`、`experiment_cards`（恰好 N 张）、`cited_experiences` | `state.analysis_report`、`code_repo?`；调度一批 cards + `experience.cite` |
+| `se.review_round` | round、workdir、contract、code_repo、current_main、pool、batch、results、history、previous_analysis_report、experiments_per_round、output_dir、experience_mailbox、citation、citation_report | `cited_experiences`；按分支要 `next_cards`（恰好 N 张）或 `merge_experiment` | `state.last_review`、`analysis_report?`、`code_repo?`；达标停机 / 合并 / `max_cycles` / 下一轮 |
+| `exp.prepare_experiment` | workdir、exp_id、kind、title、card、baseline、code_repo、suggested_exp_dir、allocation | `exp_dir`；可选 `branch`、`worktree`、`notes` | `work.exp_dir`、`branch`、`worktree`、`prepare_notes` → prepared |
+| `exp.baseline` | workdir、exp_id、kind、contract、exp_dir、allocation、eval_mailbox、experience_mailbox | `endpoint`、`concurrencies`（非空 list[int]）；可选 `accuracy`、`accuracy_datasets` | `work.endpoint`、`concurrencies`、`accuracy` → ready |
+| `exp.develop_experiment` | workdir、exp_id、kind、contract、round、title、card、baseline、code_repo、exp_dir、branch、worktree、allocation、eval_mailbox、experience_mailbox | `endpoint`；可选 `extra_concurrencies`、`notes` | `work.endpoint`、`extra_concurrencies`、`develop_notes` → ready |
+| `exp.wrap_up` | workdir、exp_id、kind、title、exp_dir、endpoint、branch、worktree、allocation、final_record、compare、profiles、aborted、abort_reason、error、experience_mailbox | `exp_id`（须与 work 一致）；**建议新增必填** `result_md`、`service_stopped` | `work.result`、`wrapped` → wrapped（→ 释放卡） |
+
+`wrap_up` 是现状校验最弱的一步：除 `exp_id` 外不校验，"服务没停掉"目前无人发现。
+
+**B. engine → 模块（7 个，COMMAND 带 `call_id`，回执 EVENT）**
+
+| step_id | 请求 | 回执（engine 读取的字段） | 落键 / 后续 |
+|---|---|---|---|
+| `resource.update` | workdir、machines、ports? | machines、capacity、revoked、denied_requests | `state.pool`；revoked → 中止实验，denied → 实验 failed |
+| `resource.apply` | workdir、requester、exp_id、purpose、cards、wait | status（granted / queued / denied）、allocation、request_id、position、reason | `work.allocation`、`request_id`、`queue_position` |
+| `resource.query` | workdir、request_id | 同 `apply`；status=revoked → cancelled | 同上 |
+| `resource.release` | workdir + alloc_id（释放）或 request_id（取消排队） | released、cancelled_requests | `allocation.state=released` → 收尾 |
+| `eval.final` | workdir、exp_id、endpoint、exp_dir、device_count；基线带 concurrencies / isl / osl / apc / dataset / accuracy_datasets，非基线带 sweep_from + concurrencies | 记录视图（各并发点 qps_per_card、ttft / tpot 分位数、complete、problems、record_file、scenario、concurrencies、warnings） | `work.final_record`（原样透传）、基线 `target_reached` |
+| `eval.prof` | workdir、endpoint、exp_dir、concurrency、isl、osl、apc、label | concurrency、prof_dir、hostprof_dir、parse_dir | `work.profiles[label]` |
+| `compare.run` | workdir、exp_id、baseline_exp_id、candidate、baseline、policy | verdict、decision、reasons、notes、candidate、baseline、threshold_qps_per_card、accuracy、target_reached、result_file | `work.compare`、`verdict`、`decision`；merge + ADOPT → `state.main_exp` |
+
+**C. 外环 experience（4 个，`outer=True`，回执不阻塞内环）**
+
+| step_id | 请求 | 回执 | 后续 |
+|---|---|---|---|
+| `experience.cite` | workdir、run_id、exp_id、role、round、experience_ids、declared、decision、failure_tags（实验级另带 kind、status） | event_id、declared、duplicate | 无 |
+| `experience.preprocess` | workdir、scope（experiment / all）、contract、trigger | review_id、summary、entry_ids、retire_suggestions、duplicates、conflicts、metrics、library、detail_path | `entry_ids` 非空 → 开或更新人评 → `EVENT experience.review.requested / .updated` |
+| `experience.review` | workdir、experience_ids、decision、reviewer、review_id、patch、note | updated、promoted、withdrawn、promotion_skipped | 无（`promotion_skipped` → warnings） |
+| `experience.review.timeout` | workdir、review_id、experience_ids、auto_project_accept | expired | `EVENT experience.review.timed_out` |
+
+**D. 人 / 主 Agent → workflow（8 个；COMMAND 需 `extensions.idempotency_key`）**
+
+| step_id | payload | 校验现状 | 后续 |
+|---|---|---|---|
+| `run.stop` | reason | 无 | `status=STOPPING`、`stop_reason` |
+| `experiments.abort` | exp_ids（非空 list）、reason | 有 | `work.final_status=cancelled` |
+| `resource.changed` | machines（非空 list）、ports? | 有 | 转 `resource.update` |
+| `workflow.wake` | 无 | 无 | driver 的 tick，只跑正常推进 |
+| `incident.ack` | incident_ids（非空 list）或 all=true | 有 | 记入 `incident_acks` |
+| `experience.review.request` | 无（需已有 workdir） | 有 | 转 `experience.preprocess(scope=all)` |
+| `experience.review` | experience_ids（非空）、decision（accept / reject / retire / edit）、reviewer?、review_id?、patch?、note? | 有 | 转 `experience.review`，并把该 review 标为 resolved |
+| `workspace.select`（`user.interaction`） | questions[mode、workdir] → 回报 answers{workdir、mode、existing_files、existing_contract} | 有 | `state.workdir`、`workspace_mode`、`workspace_scan` → ALIGN_CONTRACT |
+
+**E. workflow → coordinator 的事件（不需 completion）**：`workflow.incident`（§22.2）、`experience.review.requested / .updated / .timed_out`，以及本节新增的 `subagent.task.failed`。
+
+### 23.7 分期
+
+1. **一期（约束生效）**：`steps.py` + 28 个步骤的 request / response spec；输出校验 + 结构化失败回执 + agent 任务 deadline；**默认 shadow 模式**（只记 incident 不拒绝），先看 agent 实际回报缺什么。
+2. **二期（消除手写）**：inputs 构造改为 spec 驱动；模块侧（eval / resource / compare / experience）入参与回执校验统一走 `REGISTRY`，替换手写 `require_non_empty`；`_complete_*` 的落键改 `spec.apply`。
+3. **三期（可查询）**：`python -m rsi.flow steps` 只读导出；skills 字段表删除，改为指向 `payload.io_spec`；加测试断言 skills 不再残留字段表。
+
+### 23.8 边界与风险
+
+- 严格校验会暴露**已经不合规**的回报（尤其 `wrap_up`），直接 enforce 可能短期大量 failed → 必须 shadow 先行。
+- 最大的失败模式是 spec 变成"第四份要同步的文档"：必须坚持构造、校验、导出三处都从 `REGISTRY` 生成，否则又回到多处真源。
+- agent 任务超时重发依赖 agent 侧按 `task_id` 幂等（不重复起服务、不重复申请卡）；skills 需明确这条。
+- `writes` 只声明字段落盘，不得吞掉 `_complete_plan_round` / `_complete_review_round` 里的流程分支。
+- `io_spec` 是 payload 的新增键，与 `messages.py` 的 `_valid_subagent_action`（只要求 role / objective / inputs / output_type 且 inputs 为对象）兼容，不动协议层。
+
+### 23.9 默认取值（评审未逐项确认，按推荐执行，可改）
+
+1. **失败语义**：采纳 §23.5——结构化 `subagent.task.failed` 回执 + 保留 pending action 允许重传，默认 3 次后升级 incident。
+2. **一期 shadow**：默认开 shadow（只记 incident 不拒绝），二期切 enforce。
+3. **skills 字段表**：随任务下发 `io_spec` 后，9 个事务 SKILL.md 的 inputs / 回报字段表删除，只留一句指向 `payload.io_spec`——否则又成第二份真源。
+
+### 23.10 实现记录（2026-12-09，用户要求「开始改，所有流程都要定义清晰的输入输出」）
+
+**落地**：`src/rsi/flow/steps.py`（新增，纯声明 + 校验，零业务 import）+ engine / handler / handlers.json / skills / tests 改动。
+
+- **`steps.py`**：`Field` / `StepSpec` / `Violation` / `REGISTRY`（28 步：agent_task 9、module_call 7、outer_call 4、command 7、human_input 1）；命名记录类型 `RECORDS`（`experiment_card` / `final_record` / `allocation`）；`check_fields` 做 required / type / enum / non_empty / nullable / 嵌套记录逐项校验；条件规则用 step 级 `check_output` / `check_request` / `check_reply`（卡片数量、`review_round` 是否必须给下一轮卡、`exp_id` 一致性、`resource.release` 二选一、`granted` 必须带 `alloc_id`…）；`io_spec()` / `io_spec_hash()` / `spec_version()` / `export()` / `render_markdown()` / `spec_from_dict()`。
+- **engine**：
+  - `_issue` 给每个 `subagent.task` / `user.interaction` 的 payload 加 `io_spec`，并把 **spec 快照 + 指纹 + deadline + attempts** 记进 `state["pending_specs"]`；发出前自检 inputs，不合规记 incident（engine 侧问题）但仍下发。
+  - `_handle_completion` 改为**先按快照校验、合格才 pop pending action**；不合格发 `EVENT subagent.task.failed`（`step_id / operation / task_id / violations / attempt / max_attempts / io_spec`），pending action 与 `state_version` 保持不变，同 `task_id` 可重传；耗尽 3 次按真实影响升级（串行阶段与基线 → `fatal` + run FAILED，实验级 → `work_failed` + winding）。
+  - 新增 `_check_agent_timeouts`：agent 任务也有 deadline（此前只有模块调用有）。
+  - `_send_module` 自检请求、_on_module_reply 校验回执：不合规只记 incident（`degraded` 语义），**不阻塞**——回执已经到，流程必须能走完。
+  - `handle()` 对 COMMAND 先按 spec 校验，不合规 `ProtocolError`（保持 reject 语义）。
+  - state 新增 `spec_version` / `pending_specs` / `pending_events`（构造消息时产生的事件，handle 末尾统一发出）。
+  - `_wind_down`：`work["agent_timeout"]` 时不再派 `wrap_up`（agent 已失联），直接归还卡并发 incident 说明服务可能仍在运行。
+- **handler / CLI**：`FlowEngine(step_spec_mode=...)` 来自 `handlers.json` 的 `workflow.settings.step_spec_mode`（`enforce` / `shadow`）；新增只读子命令 `python -m rsi.flow steps [--step X] [--format md|json]`（不需要 `--workdir`）。
+- **skills**：9 个事务技能在「触发」后插入统一约定（`io_spec` 为准、字段表不在技能里维护、`subagent.task.failed` 的处理）；`main-coordination` 转交任务时一并给 `io_spec`，并新增事件 **5d `subagent.task.failed`**。
+
+**与 §23.5 / §23.9 的偏差（有意为之）**：
+
+1. **默认 `enforce` 而不是 shadow**：用户明确要求「所有流程都要定义清晰的输入输出」，约束必须真的生效；`shadow` 仍可用（改 `handlers.json` 一行）。shadow 下违规仍会**落盘 incident**（`_incident` 立即写 `incidents.jsonl`），不会因为后续 `ProtocolError` 丢失。
+2. **agent 任务超时不重发**（`resend_on_timeout = False`）：重发一个会改现场的任务可能起第二个服务、重复建目录。超时直接按真实影响升级——串行阶段与基线 → run FAILED；实验级 → work failed、走收尾归还卡，并发 incident 说明被测服务可能仍在运行。重发能力保留在代码里，只对显式声明幂等的步骤开启。
+3. **`user.interaction`（`workspace.select`）的答案不合规仍 reject**：那是主 Agent 报的工作目录事实，不是可以「补齐重传」的任务输出，engine 自己的硬校验也保留。
+4. **模块请求 / 回执不合规只记 incident 不阻塞**：请求是 engine 自己构造的（engine 侧 bug，报出来即可）；回执已经到达，阻塞会变成新的挂起。
+5. **契约收紧**：四个实验步骤（prepare / baseline / develop / wrap_up）的输出新增必填 `exp_id`；`wrap_up` 新增必填 `result_md` 与 `service_stopped`（此前除 `exp_id` 外完全不校验，「服务没停掉」无人发现）。已有测试按新契约补齐。
+
+**测试**：`tests/test_steps.py` 29 项（注册表完整性、字段与嵌套记录校验、条件规则、快照往返、只读导出、engine 的 io_spec 下发 / 结构化退回 / 同 task_id 重传 / 次数耗尽 / shadow / 命令拒绝 / agent 超时 / 模块回执有洞不阻塞 / 运行时无写入路径）。全量 174 项，仅剩 `tests/test_flow.py::FlowEngineTests` 那 5 项既有旧串行模型漂移（`state["pending_action"]` 单数键），与本轮无关。
+
+**未做（三期剩余）**：skills 里原有的 inputs / 回报字段表尚未删除（已加「以 `io_spec` 为准」的约定）；`_complete_*` 的落键仍是手写，未改成 `spec.apply`；模块侧（eval / resource / compare / experience）自身的入参校验仍是手写 `require_non_empty`，未统一走 `REGISTRY`。

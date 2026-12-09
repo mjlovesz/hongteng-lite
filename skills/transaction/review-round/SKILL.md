@@ -8,6 +8,9 @@ loads: rsi-se-knowledge, rsi-module-interfaces, rsi-messaging, rsi-overview
 
 **触发**：收到 `subagent.task`，`payload.operation = "review_round"`（一轮的实验全部结束）。`inputs`：`round`、`workdir`、`contract`、`code_repo`、`current_main`、`pool`、`batch`、`results`（本轮每个实验的卡片、状态、`compare`、最终测试记录视图、prof、错误）、`history`、`previous_analysis_report`、`experiments_per_round`、`output_dir`、`experience_mailbox`、`keep_agent_alive`。
 
+**输入输出以任务为准**：本事务的输入输出定义由 engine 持有，随任务下发在 `payload.io_spec`（`inputs` / `outputs` 字段表 + `skeleton` 回报骨架）。**以 `io_spec` 为准**——本文件里的字段说明只是解读，两者不一致时按 `io_spec` 回报；不要在这里维护另一份字段表。
+**回执不合规会被退回**：回报缺字段或类型不对时，你会收到 `EVENT subagent.task.failed`（`payload.violations` 逐条列出 `field` / `rule` / `message`）。按它补齐后**用同一 `task_id` 重传 COMPLETION**（`state_version` 不变），不要重起服务、不要重复申请卡。连续 3 次不合规，这一步按失败处理。
+
 **加载**：`skills/knowledge/se-knowledge`（判定规则、数据怎么读）、`skills/knowledge/module-interfaces`、`rsi-messaging`、`rsi-overview`。
 
 **边界**：判断与合入由你做（你有完整代码权限，git 操作也归你）；workflow 只负责把结果送来、按你的结论安排下一步。

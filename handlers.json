@@ -3,7 +3,9 @@
   "handlers": {
     "workflow": {
       "entrypoint": "rsi.flow.handler:handle",
-      "settings": {},
+      "settings": {
+        "step_spec_mode": "enforce"
+      },
       "timeout": 300,
       "max_attempts": 5,
       "mode": "sync"

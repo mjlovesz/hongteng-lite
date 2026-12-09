@@ -8,6 +8,9 @@ loads: rsi-se-knowledge, rsi-module-interfaces, rsi-messaging, rsi-overview
 
 **触发**：收到 `subagent.task`，`payload.operation = "plan_round"`。`inputs`：`round`、`workdir`、`contract`、`baseline`、`current_main`、`code_repo`、`pool`、`previous_analysis_report`、`history`、`experiments_per_round`、`output_dir`、`resource_mailbox`、`experience_mailbox`、`keep_agent_alive`。
 
+**输入输出以任务为准**：本事务的输入输出定义由 engine 持有，随任务下发在 `payload.io_spec`（`inputs` / `outputs` 字段表 + `skeleton` 回报骨架）。**以 `io_spec` 为准**——本文件里的字段说明只是解读，两者不一致时按 `io_spec` 回报；不要在这里维护另一份字段表。
+**回执不合规会被退回**：回报缺字段或类型不对时，你会收到 `EVENT subagent.task.failed`（`payload.violations` 逐条列出 `field` / `rule` / `message`）。按它补齐后**用同一 `task_id` 重传 COMPLETION**（`state_version` 不变），不要重起服务、不要重复申请卡。连续 3 次不合规，这一步按失败处理。
+
 **加载**：`skills/knowledge/se-knowledge`（基础调优 skills 入口、经验加载、数据怎么读、判定规则、增量原则）、`skills/knowledge/module-interfaces`、`rsi-messaging`、`rsi-overview`。
 
 **边界**：只分析、出报告、出实验卡；不自己开发、不自己做实验、不直接分卡（卡由 workflow 按卡片数量申请）。

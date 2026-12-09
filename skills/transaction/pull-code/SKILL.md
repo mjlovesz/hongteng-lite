@@ -8,6 +8,9 @@ loads: rsi-overview, rsi-messaging
 
 **触发**：收到 `subagent.task`，`payload.operation = "pull_code"`（只在首轮、还没建代码仓时）。`inputs`：`workdir`、`contract`、`framework`（如 `vllm` / `sglang`）、`target_dir`（如 `<workdir>/code/vllm`）。
 
+**输入输出以任务为准**：本事务的输入输出定义由 engine 持有，随任务下发在 `payload.io_spec`（`inputs` / `outputs` 字段表 + `skeleton` 回报骨架）。**以 `io_spec` 为准**——本文件里的字段说明只是解读，两者不一致时按 `io_spec` 回报；不要在这里维护另一份字段表。
+**回执不合规会被退回**：回报缺字段或类型不对时，你会收到 `EVENT subagent.task.failed`（`payload.violations` 逐条列出 `field` / `rule` / `message`）。按它补齐后**用同一 `task_id` 重传 COMPLETION**（`state_version` 不变），不要重起服务、不要重复申请卡。连续 3 次不合规，这一步按失败处理。
+
 **边界**：只拉代码 + 建仓 + 打基线标签；不改框架代码、不建实验目录、不动资源池。
 
 ## 步骤

@@ -306,13 +306,14 @@ class EngineOuterLoopTests(unittest.TestCase):
             "resource.apply",
             {"status": "granted", "allocation": {"alloc_id": "a1", "cards": ["card-0", "card-1"], "card_count": 2, "state": "active"}},
         )
-        self._complete(self._state(), {"output": {"exp_dir": str(self.workdir / "exp0")}})
-        baseline_output = {"endpoint": "http://node-1:8000", "concurrencies": [1, 4]}
+        self._complete(self._state(), {"output": {"exp_id": "exp0", "exp_dir": str(self.workdir / "exp0")}})
+        baseline_output = {"exp_id": "exp0", "endpoint": "http://node-1:8000", "concurrencies": [1, 4]}
         if declare:
             baseline_output["cited_experiences"] = ["expdoc-a"]
         self._complete(self._state(), {"output": baseline_output})
         self._reply(self._state(), "eval.final", _final_view())
-        wrap_up = {"output": {"result_md": "RESULT.md", "failure_tags": ["dataset"]}}
+        wrap_up = {"output": {"exp_id": "exp0", "result_md": "RESULT.md", "service_stopped": True,
+                              "failure_tags": ["dataset"]}}
         if declare:
             wrap_up["output"]["cited_experiences"] = ["expdoc-a"]
         self._complete(self._state(), wrap_up)
@@ -520,8 +521,8 @@ class ModuleFailureTests(unittest.TestCase):
         self._answer({"output": {"ready": True, "eval_env_file": str(self.workdir / "eval_env.yaml")}})
         self._reply_resource("resource.update")
         self._reply_resource("resource.apply")
-        self._answer({"output": {"exp_dir": str(self.workdir / "exp0")}})
-        self._answer({"output": {"endpoint": "http://node-1:8000", "concurrencies": [1, 4],
+        self._answer({"output": {"exp_id": "exp0", "exp_dir": str(self.workdir / "exp0")}})
+        self._answer({"output": {"exp_id": "exp0", "endpoint": "http://node-1:8000", "concurrencies": [1, 4],
                                  "cited_experiences": [], "failure_tags": []}})
 
     def tearDown(self):
@@ -598,7 +599,8 @@ class ModuleFailureTests(unittest.TestCase):
 
     def test_failed_experiment_winds_down_and_gives_the_cards_back(self):
         self._fail("eval.final", "aiperf: connection refused")
-        self._answer({"output": {"exp_id": "exp0", "service_stopped": True, "cited_experiences": [], "failure_tags": []}})
+        self._answer({"output": {"exp_id": "exp0", "result_md": "RESULT.md", "service_stopped": True,
+                                 "cited_experiences": [], "failure_tags": []}})
         self._reply_resource("resource.release")  # the cards go back before the work is done
         state = self._state()
         work = state["experiments"]["exp0"]
@@ -612,7 +614,7 @@ class ModuleFailureTests(unittest.TestCase):
     def test_outer_loop_failure_never_holds_the_inner_loop_back(self):
         # Bring the work to its end so the outer loop is really called.
         self._fail("eval.final", "aiperf: connection refused")
-        self._answer({"output": {"exp_id": "exp0", "service_stopped": True,
+        self._answer({"output": {"exp_id": "exp0", "result_md": "RESULT.md", "service_stopped": True,
                                  "cited_experiences": ["expdoc-a"], "failure_tags": []}})
         self._reply_resource("resource.release")
         state = self._state()

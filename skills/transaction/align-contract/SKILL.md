@@ -8,6 +8,9 @@ loads: rsi-se-knowledge, rsi-alignment-knowledge, rsi-messaging, rsi-overview
 
 **触发**：收到 `subagent.task`，`payload.operation = "align_contract"`。`inputs`：`workdir`、`workspace_mode`（`existing` / `new`）、`existing_files`、`existing_contract`、`existing_contract_error`（`contract.yaml` 读不出来时的原因，正常为 `null`）、`contract_template`。
 
+**输入输出以任务为准**：本事务的输入输出定义由 engine 持有，随任务下发在 `payload.io_spec`（`inputs` / `outputs` 字段表 + `skeleton` 回报骨架）。**以 `io_spec` 为准**——本文件里的字段说明只是解读，两者不一致时按 `io_spec` 回报；不要在这里维护另一份字段表。
+**回执不合规会被退回**：回报缺字段或类型不对时，你会收到 `EVENT subagent.task.failed`（`payload.violations` 逐条列出 `field` / `rule` / `message`）。按它补齐后**用同一 `task_id` 重传 COMPLETION**（`state_version` 不变），不要重起服务、不要重复申请卡。连续 3 次不合规，这一步按失败处理。
+
 工作目录已经由 `start --workdir` 定好并扫描过，**你不会再被问目录**：`inputs` 里给什么就是什么，不要自己去 `ls`、不要改写。`existing_contract_error` 非空时，把"已有 `contract.yaml` 读不出来"这件事告诉人（经 `MainAgent`），不要猜内容。
 
 **加载**：`skills/knowledge/alignment-knowledge`（问什么）、`skills/knowledge/se-knowledge`（SE 后面要用的东西）、`skills/knowledge/rsi-messaging`（信封与 ack）、`skills/knowledge/rsi-overview`（背景）。

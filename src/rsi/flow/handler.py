@@ -27,6 +27,7 @@ from ..incident import BYPASS, FATAL, RETRYABLE, Incident, IncidentLog
 from ..mailbox import FileMailbox
 from ..messages import MessageEnvelope, MessageKind, ProtocolError
 from ..post_send import MessageBus, PostSendError, PostSendRegistry
+from . import steps
 from .driver import drive
 from .engine import (
     DEFAULT_COMPARE_MODULE,
@@ -80,6 +81,7 @@ def _engine(context: HandlerContext) -> FlowEngine:
         eval_dry_run=bool(settings.get("eval_dry_run", False)),
         module_timeouts=timeouts,
         module_max_attempts=attempts,
+        step_spec_mode=str(settings.get("step_spec_mode") or steps.ENFORCE),
     )
 
 
@@ -222,8 +224,24 @@ def main(argv: list[str] | None = None) -> int:
     drive_cmd.add_argument("--workdir", required=True, help=workdir_help)
     drive_cmd.add_argument("--interval", type=float, default=5.0, help="seconds between two looks at the mailbox")
 
+    steps_cmd = sub.add_parser("steps", help="read-only export of the step input/output definitions")
+    steps_cmd.add_argument("--step", help="only this step_id (e.g. se.plan_round)")
+    steps_cmd.add_argument("--format", choices=["md", "json"], default="md")
+
     args = parser.parse_args(argv)
     handlers = Path(args.handlers).resolve()
+
+    if args.command == "steps":
+        # Definitions are code-level and need no workspace; this path is read-only by design.
+        try:
+            if args.format == "json":
+                print(json.dumps(steps.export(args.step), ensure_ascii=False, indent=2))
+            else:
+                print(steps.render_markdown(args.step), end="")
+        except KeyError as error:
+            parser.error(str(error))
+        return 0
+
     workdir = Path(args.workdir).expanduser()
     if not workdir.is_dir():
         parser.error(f"--workdir does not exist: {workdir} (create the workspace first, then start the run)")

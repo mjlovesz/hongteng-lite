@@ -8,6 +8,9 @@ loads: rsi-experiment-layout, rsi-module-interfaces, rsi-messaging, rsi-overview
 
 **触发**：收到 `subagent.task`，`payload.operation = "baseline"`（exp0，目录已由准备事务建好）。`inputs`：`workdir`、`contract`、`exp_id`（`exp0`）、`exp_dir`、`allocation`、`eval_mailbox`、`experience_mailbox`、`keep_agent_alive`。
 
+**输入输出以任务为准**：本事务的输入输出定义由 engine 持有，随任务下发在 `payload.io_spec`（`inputs` / `outputs` 字段表 + `skeleton` 回报骨架）。**以 `io_spec` 为准**——本文件里的字段说明只是解读，两者不一致时按 `io_spec` 回报；不要在这里维护另一份字段表。
+**回执不合规会被退回**：回报缺字段或类型不对时，你会收到 `EVENT subagent.task.failed`（`payload.violations` 逐条列出 `field` / `rule` / `message`）。按它补齐后**用同一 `task_id` 重传 COMPLETION**（`state_version` 不变），不要重起服务、不要重复申请卡。连续 3 次不合规，这一步按失败处理。
+
 **加载**：`skills/knowledge/experiment-layout`、`skills/knowledge/module-interfaces`（`eval.perf` / `eval.accuracy` 的参数）、`rsi-messaging`、`rsi-overview`。
 
 **边界**：只负责被测服务与探并发策略。**最终测试（`eval.final`）、比较、采 prof、释放卡都由 workflow 安排，你不要自己调**。卡已由 workflow 申请并随任务下发，不要重复申请。

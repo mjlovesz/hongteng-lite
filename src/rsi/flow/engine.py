@@ -37,7 +37,7 @@ import time
 from datetime import datetime, timezone
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from ..incident import (
     BYPASS,
@@ -57,6 +57,7 @@ from ..messages import (
     utc_now,
 )
 from ..filelock import FileLock
+from . import steps
 from .common import atomic_write
 from .contract import DEFAULT_CONTRACT, load_contract, save_contract, validate_contract
 from .judge import best_prof_concurrency, policy_from_contract, summarize_view
@@ -77,6 +78,10 @@ DEFAULT_MODULE_TIMEOUT_SECONDS = 300.0
 DEFAULT_MODULE_MAX_ATTEMPTS = 3
 # How many incidents of one run are kept in the state file (the full log is on disk).
 INCIDENT_STATE_LIMIT = 200
+# An agent task that never answers must not hang the run forever either. These are the
+# fallbacks; each step's own deadline comes from its StepSpec.
+DEFAULT_AGENT_TIMEOUT_SECONDS = 3600.0
+DEFAULT_AGENT_MAX_ATTEMPTS = 3
 
 # The engine calls modules as `workflow`; module replies come back to the `workflow` mailbox.
 MODULE_ACTOR = "workflow"
@@ -152,6 +157,7 @@ class FlowEngine:
         module_timeouts: dict[str, float] | None = None,
         module_max_attempts: dict[str, int] | None = None,
         escalation_threshold: int = DEFAULT_ESCALATION_THRESHOLD,
+        step_spec_mode: str = steps.ENFORCE,
     ) -> None:
         self.runs_root = Path(runs_root)
         self.poll_interval = float(poll_interval)
@@ -164,6 +170,9 @@ class FlowEngine:
         self.module_timeouts = {str(k): float(v) for k, v in (module_timeouts or {}).items()}
         self.module_max_attempts = {str(k): int(v) for k, v in (module_max_attempts or {}).items()}
         self.escalation_threshold = int(escalation_threshold)
+        # `enforce` acts on a contract violation (a structured failure receipt, a rejected
+        # command); `shadow` only records what would have been rejected.
+        self.step_spec_mode = step_spec_mode if step_spec_mode in steps.MODES else steps.ENFORCE
 
     def create_and_start(
         self,
@@ -230,6 +239,14 @@ class FlowEngine:
             "current_batch": None,
             "experiments": {},
             "pending_actions": {},
+            # The contract each issued task was given, kept as a snapshot so a definition
+            # change never turns an in-flight task into a violation.
+            "pending_specs": {},
+            # Events produced while building a message (contract self-checks); drained by the
+            # caller so an engine-side problem still reaches the coordinator.
+            "pending_events": [],
+            # Which version of the step definitions this run was started with.
+            "spec_version": steps.spec_version(),
             "pending_modules": {},
             # Outer loop: one open human review of unreviewed experiences at a time.
             "experience_reviews": {},
@@ -252,6 +269,7 @@ class FlowEngine:
             state["workspace_scan"] = scan
             state["stage"] = "ALIGN_CONTRACT"
         outbound = self._advance(state)
+        self._drain_events(state, outbound)
         self._save(state)
         return state, outbound
 
@@ -271,11 +289,13 @@ class FlowEngine:
             if message.kind == MessageKind.COMPLETION:
                 outbound = self._handle_completion(state, message)
             elif message.kind == MessageKind.COMMAND:
+                self._check_command_spec(state, message)
                 outbound = self._handle_command(state, message)
             elif message.kind == MessageKind.EVENT:
                 outbound = self._handle_event(state, message)
             else:
                 raise ProtocolError(f"workflow does not process kind={message.kind.value}/{message.message_type}")
+            self._drain_events(state, outbound)
             state["updated_at"] = utc_now()
             self._save(state)
             return outbound
@@ -447,13 +467,23 @@ class FlowEngine:
         if completion.message_type != pending_action.message_type:
             raise ProtocolError("completion message_type does not match pending action")
 
-        task_id = pending_action.task_id
+        task_id = pending_action.task_id or ""
+        operation = str(pending_action.payload.get("operation") or "")
+        work = self._work_by_task(state, task_id)
+
+        if completion.status == MessageStatus.SUCCEEDED:
+            # The declared output contract is checked against the snapshot the task was
+            # issued with; a violation never dead-letters the answer, it is sent back.
+            rejected = self._check_completion_spec(state, completion, pending_action, work)
+            if rejected is not None:
+                state["message_responses"][completion.message_id] = [item.to_dict() for item in rejected]
+                return rejected
+
         state["pending_actions"].pop(task_id, None)
+        state.get("pending_specs", {}).pop(task_id, None)
         if task_id in state["cancels_sent"]:
             state["cancels_sent"].remove(task_id)
 
-        operation = str(pending_action.payload.get("operation") or "")
-        work = self._work_by_task(state, task_id)
         if work is not None:
             work["task_id"] = None
 
@@ -486,6 +516,297 @@ class FlowEngine:
         outbound = extra + self._advance(state)
         state["message_responses"][completion.message_id] = [item.to_dict() for item in outbound]
         return outbound
+
+    # ------------------------------------------------------------------
+    # Step contracts (input/output definitions owned by the engine)
+    # ------------------------------------------------------------------
+
+    def _queue_event(self, state: dict[str, Any], envelope: MessageEnvelope) -> None:
+        """Hold an event produced while building a message until the caller can send it."""
+        state.setdefault("pending_events", []).append(envelope.to_dict())
+
+    def _drain_events(self, state: dict[str, Any], outbound: list[MessageEnvelope]) -> None:
+        for item in state.pop("pending_events", []) or []:
+            outbound.append(MessageEnvelope.from_dict(item))
+
+    def _spec_incident(
+        self,
+        state: dict[str, Any],
+        spec: steps.StepSpec,
+        violations: list[steps.Violation],
+        *,
+        direction: str,
+        severity: str = BYPASS,
+        action: str = "spec_violation",
+        impact: str = "",
+        next_step: str = "",
+        task_id: str | None = None,
+        call_id: str | None = None,
+        exp_id: str | None = None,
+        step: str | None = None,
+    ) -> MessageEnvelope:
+        side = "回执" if direction == "output" else "请求"
+        return self._incident(
+            state,
+            severity=severity,
+            source="workflow",
+            action=action,
+            error=f"{spec.step_id} 的{side}不符合输入输出定义（{len(violations)} 处）",
+            error_type="StepSpecViolation",
+            impact=impact or f"该步骤的{side}与声明不符",
+            next_step=next_step or "按 violations 修正后重传",
+            exp_id=exp_id,
+            step=step,
+            message_type=spec.message_type,
+            call_id=call_id,
+            detail={
+                "step_id": spec.step_id,
+                "direction": direction,
+                "mode": self.step_spec_mode,
+                "task_id": task_id,
+                "violations": [item.to_dict() for item in violations],
+            },
+        )
+
+    def _register_pending_spec(self, state: dict[str, Any], task_id: str, spec: steps.StepSpec) -> None:
+        now = self._now()
+        io = steps.io_spec(spec)
+        timeout = float(spec.deadline_seconds or 0.0)
+        state.setdefault("pending_specs", {})[task_id] = {
+            "step_id": spec.step_id,
+            "operation": spec.operation,
+            "spec": spec.to_dict(),
+            "io_spec": io,
+            "hash": steps.io_spec_hash(io),
+            "sent_at": now,
+            "timeout_seconds": timeout,
+            "deadline": now + timeout if timeout > 0 else 0.0,
+            "attempts": 1,
+            "max_attempts": int(spec.max_attempts or DEFAULT_AGENT_MAX_ATTEMPTS),
+            "resend_on_timeout": bool(spec.resend_on_timeout),
+        }
+
+    def _spec_context(
+        self, state: dict[str, Any], spec: steps.StepSpec, work: dict[str, Any] | None, reported: Any
+    ) -> dict[str, Any]:
+        """What a conditional rule needs to know about the run."""
+        context: dict[str, Any] = {"exp_id": work["exp_id"] if work else None}
+        if spec.operation in {"plan_round", "review_round"}:
+            context["experiments_per_round"] = self._experiments_per_round(state)
+        if spec.operation == "review_round":
+            output = reported if isinstance(reported, Mapping) else {}
+            merge = output.get("merge_experiment")
+            contract = state.get("contract") or {}
+            max_cycles = int(((contract.get("execution") or {}).get("max_cycles")) or 0)
+            context["require_next_cards"] = (
+                not self._target_reached_by(state)
+                and not (isinstance(merge, dict) and merge)
+                and int(state["round"]) < max_cycles
+            )
+        return context
+
+    def _check_completion_spec(
+        self,
+        state: dict[str, Any],
+        completion: MessageEnvelope,
+        pending_action: MessageEnvelope,
+        work: dict[str, Any] | None,
+    ) -> list[MessageEnvelope] | None:
+        """Validate an answer against the contract the task was issued with.
+
+        Returns `None` when the answer is acceptable (or the run is in shadow mode), otherwise
+        the outbound messages of the rejection path.
+        """
+        task_id = pending_action.task_id or ""
+        tag = state.get("pending_specs", {}).get(task_id)
+        if not tag:
+            return None
+        spec = steps.spec_from_dict(tag.get("spec") or {}, hooks=steps.REGISTRY.get(str(tag.get("step_id") or "")))
+        if spec.kind == steps.HUMAN_INPUT:
+            reported = completion.payload.get("answers")
+        else:
+            reported = completion.payload.get("output")
+        violations = steps.check_agent_output(spec, reported, self._spec_context(state, spec, work, reported))
+        if not violations:
+            return None
+
+        exp_id = work["exp_id"] if work else None
+        if self.step_spec_mode == steps.SHADOW:
+            self._queue_event(
+                state,
+                self._spec_incident(
+                    state,
+                    spec,
+                    violations,
+                    direction="output",
+                    task_id=task_id,
+                    exp_id=exp_id,
+                    impact="shadow 模式：只记录这次不合规，流程照常继续",
+                    next_step="无需操作；切到 enforce 后这类回执会被退回重传",
+                ),
+            )
+            return None
+
+        if spec.kind == steps.HUMAN_INPUT:
+            # An answer the main agent reported about the workspace is not something to retry
+            # in place: the message is wrong, so it is rejected and the question stays open.
+            raise ProtocolError("; ".join(f"{item.field}: {item.message}" for item in violations))
+
+        attempts = int(tag.get("attempts") or 1)
+        limit = int(tag.get("max_attempts") or DEFAULT_AGENT_MAX_ATTEMPTS)
+        if attempts < limit:
+            # Send it back with the exact violations; the task stays pending and its
+            # state_version does not move, so the same task_id can be answered again.
+            tag["attempts"] = attempts + 1
+            return [
+                self._event(
+                    state,
+                    "subagent.task.failed",
+                    {
+                        "step_id": spec.step_id,
+                        "operation": spec.operation,
+                        "task_id": task_id,
+                        "violations": [item.to_dict() for item in violations],
+                        "attempt": attempts,
+                        "max_attempts": limit,
+                        "io_spec": tag.get("io_spec"),
+                        "note": (
+                            "按 violations 补齐或修正后，用同一 task_id 重传 COMPLETION"
+                            "（state_version 不变）；不要重起服务或重复申请卡。"
+                        ),
+                    },
+                )
+            ]
+
+        # Out of attempts: the step is treated as a failed task, with its real impact.
+        state["pending_actions"].pop(task_id, None)
+        state.get("pending_specs", {}).pop(task_id, None)
+        if work is not None:
+            work["task_id"] = None
+        reason = f"{spec.step_id} 的回执连续 {attempts} 次不符合输入输出定义"
+        fatal = work is None or work.get("kind") == "baseline"
+        outbound = [
+            self._spec_incident(
+                state,
+                spec,
+                violations,
+                direction="output",
+                severity=FATAL if fatal else BYPASS,
+                action="spec_rejected",
+                task_id=task_id,
+                exp_id=exp_id,
+                impact="这一步没有交出可用的结果，按失败处理" if not fatal else "流程无法继续，run 失败",
+                next_step="需要人决定：修正步骤定义或重跑这一步",
+            )
+        ]
+        if fatal:
+            self._fail(state, reason)
+        else:
+            work["final_status"] = "failed"
+            work["error"] = reason
+            work["step"] = "winding"
+        return outbound + self._advance(state)
+
+    def _check_command_spec(self, state: dict[str, Any], command: MessageEnvelope) -> None:
+        """A command that does not match its contract is rejected, not guessed at."""
+        spec = steps.command_spec(command.message_type)
+        if spec is None:
+            return
+        violations = steps.check_command_payload(spec, command.payload)
+        if not violations:
+            return
+        if self.step_spec_mode == steps.SHADOW:
+            self._queue_event(
+                state,
+                self._spec_incident(
+                    state,
+                    spec,
+                    violations,
+                    direction="request",
+                    impact="shadow 模式：只记录这条不合规的命令，流程照常继续",
+                    next_step="无需操作",
+                ),
+            )
+            return
+        raise ProtocolError("; ".join(f"{item.field}: {item.message}" for item in violations))
+
+    def _check_agent_timeouts(self, state: dict[str, Any], outbound: list[MessageEnvelope]) -> None:
+        """An agent task that never answers must not hang the run forever.
+
+        A task that mutates the workspace is never re-sent blindly (a second service could be
+        started); it escalates with its real impact instead.
+        """
+        now = self._now()
+        for task_id, tag in list(state.get("pending_specs", {}).items()):
+            deadline = float(tag.get("deadline") or 0.0)
+            if deadline <= 0.0 or now < deadline:
+                continue
+            action = state["pending_actions"].get(task_id)
+            if action is None:
+                state["pending_specs"].pop(task_id, None)
+                continue
+            attempts = int(tag.get("attempts") or 1)
+            limit = int(tag.get("max_attempts") or DEFAULT_AGENT_MAX_ATTEMPTS)
+            step_id = str(tag.get("step_id") or "")
+            operation = str(tag.get("operation") or "")
+            if tag.get("resend_on_timeout") and attempts < limit:
+                original = MessageEnvelope.from_dict(action)
+                retry = replace(original, message_id=new_id("msg"), created_at=utc_now())
+                state["pending_actions"][task_id] = retry.to_dict()
+                tag["attempts"] = attempts + 1
+                tag["sent_at"] = now
+                tag["deadline"] = now + float(tag.get("timeout_seconds") or DEFAULT_AGENT_TIMEOUT_SECONDS)
+                outbound.append(retry)
+                outbound.append(
+                    self._incident(
+                        state,
+                        severity=RETRYABLE,
+                        source="workflow",
+                        action="retrying",
+                        error=f"{step_id} 在 {float(tag.get('timeout_seconds') or 0):.0f}s 内没有回执",
+                        error_type="AgentTimeout",
+                        impact="该任务仍在等待，已重新下发",
+                        next_step="无需操作；若 agent 已在处理，按 task_id 幂等即可",
+                        exp_id=(self._work_by_task(state, task_id) or {}).get("exp_id"),
+                        message_type=original.message_type,
+                        attempt=attempts + 1,
+                        max_attempts=limit,
+                        detail={"step_id": step_id, "task_id": task_id},
+                    )
+                )
+                continue
+
+            state["pending_actions"].pop(task_id, None)
+            state["pending_specs"].pop(task_id, None)
+            work = self._work_by_task(state, task_id)
+            reason = f"{step_id} 超时未回执（{attempts} 次）"
+            fatal = work is None or work.get("kind") == "baseline"
+            if work is not None:
+                work["task_id"] = None
+                work["agent_timeout"] = True
+            outbound.append(
+                self._incident(
+                    state,
+                    severity=FATAL if fatal else BYPASS,
+                    source="workflow",
+                    action="task_timeout",
+                    error=reason,
+                    error_type="AgentTimeout",
+                    impact="流程无法继续，run 失败" if fatal else "该实验按失败收尾；服务可能仍在运行，卡照常归还",
+                    next_step="需要人决定：重跑这一步或修 agent",
+                    exp_id=(work or {}).get("exp_id"),
+                    message_type="subagent.task",
+                    attempt=attempts,
+                    max_attempts=limit,
+                    detail={"step_id": step_id, "operation": operation, "task_id": task_id},
+                )
+            )
+            if fatal:
+                self._fail(state, reason)
+            else:
+                work["final_status"] = "failed"
+                work["error"] = reason
+                work["step"] = "winding"
 
     # ------------------------------------------------------------------
     # Incidents: every exception reaches the user
@@ -630,6 +951,7 @@ class FlowEngine:
         # whatever message arrives next (the driver's wake included).
         self._expire_reviews(state, outbound)
         self._check_module_timeouts(state, outbound)
+        self._check_agent_timeouts(state, outbound)
         if state["status"] not in {"STOPPED", "FAILED"}:
             if state["status"] == "STOPPING":
                 for work in self._live_works(state):
@@ -1303,11 +1625,28 @@ class FlowEngine:
         """Bring a failed or aborted work item to its end. True when the step moved on."""
         allocation = work.get("allocation") or {}
         if allocation.get("state") == "active" and not work.get("release_sent"):
-            if work.get("endpoint") and not work.get("wrapped"):
+            if work.get("endpoint") and not work.get("wrapped") and not work.get("agent_timeout"):
                 # The service may still be running: the subAgent has to stop it before the cards go back.
                 work["step"] = "wrap_up"
                 outbound.append(self._issue_work_task(state, work, "wrap_up"))
                 return False
+            if work.get("endpoint") and not work.get("wrapped"):
+                # The agent never answered, so nobody can stop the service for us: the cards go
+                # back anyway and the incident says the service may still be running.
+                outbound.append(
+                    self._incident(
+                        state,
+                        severity=BYPASS,
+                        source="workflow",
+                        action="service_not_stopped",
+                        error=f"{work['exp_id']} 的 agent 超时未回执，服务可能仍在运行",
+                        error_type="AgentTimeout",
+                        impact="卡已归还，但被测服务可能还占着端口",
+                        next_step="需要人确认并手动停掉服务",
+                        exp_id=work["exp_id"],
+                        step="winding",
+                    )
+                )
             self._release_cards(state, work, outbound)
             return False
         if work.get("request_id") and not allocation and not work.get("release_sent"):
@@ -1481,6 +1820,25 @@ class FlowEngine:
         state["module_seq"] = seq
         token = f"{state['run_id']}:m{seq}"
         request_payload = {**payload, "call_id": token}
+        spec = steps.module_spec(message_type)
+        if spec is not None:
+            violations = steps.check_module_request(spec, request_payload)
+            if violations:
+                # Again an engine-side problem: report it, but do not hold the call back.
+                self._queue_event(
+                    state,
+                    self._spec_incident(
+                        state,
+                        spec,
+                        violations,
+                        direction="request",
+                        call_id=token,
+                        exp_id=work["exp_id"] if work else None,
+                        step=step or None,
+                        impact="engine 发给模块的请求不符合步骤定义（engine 侧问题）",
+                        next_step="需要人修 steps.py 或 engine 的构造逻辑",
+                    ),
+                )
         message = MessageEnvelope.command(
             run_id=state["run_id"],
             message_type=message_type,
@@ -1587,6 +1945,27 @@ class FlowEngine:
 
         if payload.get("error"):
             return self._on_module_failure(state, req_type, payload, tag, work)
+
+        spec = steps.module_spec(req_type)
+        if spec is not None and not payload.get("error"):
+            violations = steps.check_module_reply(spec, payload)
+            if violations:
+                # The answer already arrived, so the flow goes on; a hole must simply never
+                # pass for a clean result.
+                self._queue_event(
+                    state,
+                    self._spec_incident(
+                        state,
+                        spec,
+                        violations,
+                        direction="output",
+                        call_id=str(payload.get("call_id") or tag.get("token") or "") or None,
+                        exp_id=work["exp_id"] if work else tag.get("exp_id"),
+                        step=tag.get("step"),
+                        impact="模块回执与步骤定义不符，缺的部分本轮用不上",
+                        next_step="无需操作；要补齐就重跑这一步",
+                    ),
+                )
 
         # A module that degraded instead of failing still has to say what it skipped.
         outbound: list[MessageEnvelope] = self._module_warnings(state, req_type, payload, tag, work)
@@ -2362,6 +2741,32 @@ class FlowEngine:
         task_id: str,
         session_id: str | None = None,
     ) -> MessageEnvelope:
+        spec = steps.spec_for_action(message_type, str(payload.get("operation") or ""))
+        deadline_at: str | None = None
+        if spec is not None:
+            # The agent gets the definition of its own step together with the task.
+            payload = {**payload, "io_spec": steps.io_spec(spec)}
+            if spec.kind == steps.AGENT_TASK:
+                violations = steps.check_agent_inputs(spec, payload)
+            else:
+                violations = steps.check_fields(spec.inputs, payload)
+            if violations:
+                # The engine built this payload, so a violation here is an engine bug: say so
+                # loudly, but still hand the task over instead of stalling the run.
+                self._queue_event(
+                    state,
+                    self._spec_incident(
+                        state,
+                        spec,
+                        violations,
+                        direction="request",
+                        task_id=task_id,
+                        impact="engine 下发的任务本身不符合步骤定义（engine 侧问题）",
+                        next_step="需要人修 steps.py 或 engine 的构造逻辑",
+                    ),
+                )
+            if spec.deadline_seconds:
+                deadline_at = _iso(self._now() + float(spec.deadline_seconds))
         state["state_version"] = int(state["state_version"]) + 1
         state["task_seq"] = int(state.get("task_seq", 0)) + 1
         action = MessageEnvelope.action(
@@ -2373,8 +2778,11 @@ class FlowEngine:
             recipient=state["roles"]["coordinator"],
             task_id=task_id,
             session_id=session_id,
+            deadline_at=deadline_at,
         )
         state["pending_actions"][action.task_id] = action.to_dict()
+        if spec is not None:
+            self._register_pending_spec(state, action.task_id or "", spec)
         return action
 
     def _control(self, state: dict[str, Any], message_type: str, payload: dict[str, Any], task_id: str | None = None) -> MessageEnvelope:

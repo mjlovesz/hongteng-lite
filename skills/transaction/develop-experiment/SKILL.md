@@ -8,6 +8,9 @@ loads: rsi-se-knowledge, rsi-experiment-layout, rsi-module-interfaces, rsi-messa
 
 **触发**：收到 `subagent.task`，`payload.operation = "develop_experiment"`。`inputs`：`workdir`、`contract`、`round`、`title`、`card`（含 `card_file`）、`baseline`、`code_repo`、`exp_dir`、`branch`、`worktree`、`allocation`、`eval_mailbox`、`experience_mailbox`、`keep_agent_alive`。
 
+**输入输出以任务为准**：本事务的输入输出定义由 engine 持有，随任务下发在 `payload.io_spec`（`inputs` / `outputs` 字段表 + `skeleton` 回报骨架）。**以 `io_spec` 为准**——本文件里的字段说明只是解读，两者不一致时按 `io_spec` 回报；不要在这里维护另一份字段表。
+**回执不合规会被退回**：回报缺字段或类型不对时，你会收到 `EVENT subagent.task.failed`（`payload.violations` 逐条列出 `field` / `rule` / `message`）。按它补齐后**用同一 `task_id` 重传 COMPLETION**（`state_version` 不变），不要重起服务、不要重复申请卡。连续 3 次不合规，这一步按失败处理。
+
 **加载**：`skills/knowledge/se-knowledge`（调优方法与经验）、`skills/knowledge/experiment-layout`、`skills/knowledge/module-interfaces`（`eval.perf`）、`rsi-messaging`。
 
 **边界**：只做开发与调试。**最终测试（`eval.final`）、比较（`compare`）、采 prof、释放卡都由 workflow 安排**；你不合入 main（SE 管），不碰别的实验的目录与分支。
