@@ -1,16 +1,16 @@
 # 基础调优知识（CANNBot 引用入口）
 
-SE 分析与动手时要查的通用调优知识。这里的正文**引用 CANNBot 的 skills**，不在本目录复制（210+ 个技能、带 references 与脚本，直接 vendor 进来既大又会和上游脱节）。做法参考 `C:\workspace\20261230\littlesix`：技能装在项目的 `.zcode/skills/`，项目里只留一张引用表。
+SE 分析与动手时要查的通用调优知识。这里的正文**引用 CANNBot 的 skills**，不在本目录复制（210+ 个技能、带 references 与脚本，直接 vendor 进来既大又会和上游脱节）。做法照“技能装在外面、项目里只留引用表”：技能装在 `.zcode/skills/`，本目录只放入口与引用表。
 
 ## 1. 引用表与安装
 
 - 引用表：`cannbot-map.md` —— 按方向列出本流程用得上的 skill、一句话用途、来源。
-- 技能正文：**已装在用户级 `C:\Users\liucj\.zcode\skills\<技能名>\`**（每个技能一个目录：`SKILL.md` + `references/`，单个约 100–200K；2026-12-09 装的是全部 211 个 cannbot 技能 + 原有 3 个非 cannbot 技能，共 214 个，115M）。本仓库不 vendor 这些正文。
-- 怎么加载：带 `Skill` 工具的 Agent（主 Agent、general-purpose 型 subAgent）按名字加载；没有该工具的受限 Agent（如 Explore 型）直接读 `<技能名>/SKILL.md` 与 `references/`——技能就是普通文件，路径就在上面。主 Agent 派 subAgent 时要把要用的技能名或文件路径写进任务里。
+- 技能正文：装在**用户级 skills 目录** `~/.zcode/skills/<技能名>/`（Windows 是 `%USERPROFILE%\.zcode\skills\<技能名>\`；每个技能一个目录：`SKILL.md` + `references/`，单个约 100–200K）。当前环境装的是全部 211 个 cannbot 技能（共 214 个目录、约 115M）；本仓库不 vendor 这些正文。
+- 怎么加载：带 `Skill` 工具的 Agent（主 Agent、general-purpose 型 subAgent）按名字加载；没有该工具的受限 Agent（如 Explore 型）直接读 `~/.zcode/skills/<技能名>/SKILL.md` 与 `references/`——技能就是普通文件。主 Agent 派 subAgent 时要把要用的技能名或文件路径写进任务里。
 - 来源与版本：
-  - 源码仓库：`C:\workspace\20261230\cannbot-src\cannbot-skills`（提交 `490115a`）；
-  - 另一份已装副本（littlesix 项目级）：`C:\workspace\20261230\littlesix\.zcode\skills`（211 个，与用户级内容一致）。
-  - 更新时从 cannbot-src 重新装（或按差异拷目录）；用前核对技能名和版本一致。
+  - 来源：CANNBot 官方 skills 仓库（本环境装的那份对应提交 `490115a`）；
+  - 别的项目/机器上已装的副本可以直接拷 `.zcode/skills/<技能名>/` 过来，不必重装。
+  - 更新时按仓库的安装脚本重装（或按目录差异拷）；用前核对技能名和版本一致。
 
 ## 2. 用的时候怎么挑
 

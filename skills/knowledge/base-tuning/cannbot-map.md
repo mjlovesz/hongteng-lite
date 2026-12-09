@@ -1,7 +1,7 @@
 # CANNBot skill 引用表（推理调优用）
 
 只列本系统用得上的；表外的与推理调优无关（HCCL 算法开发、SHMEM、端侧、文档、后训练等）。
-全部已装在用户级 `C:/Users/liucj/.zcode/skills`（2026-12-09：211 个 cannbot 技能 + 3 个原有非 cannbot 技能）——主 Agent 与 subAgent 都能按名字直接加载。“版本”列：`cannbot-src` = 源码仓库 `cannbot-src/cannbot-skills`（提交 `490115a`）里有；`另一版本` = 该提交里没有、随本机安装带来（如 `msagent-profiler-breakdown`）。
+技能装在用户级 `~/.zcode/skills/<技能名>/`（本环境是全部 211 个 cannbot 技能）。带 `Skill` 工具的 Agent 按名字加载，没有该工具的受限 Agent 直接读 `SKILL.md`。“版本”列：`cannbot-src` = CANNBot skills 仓库提交 `490115a` 里有；`另一版本` = 该提交里没有、随安装带来（如 `msagent-profiler-breakdown`）。
 
 ## A. 分析（整体判断，SE 最常用）
 
