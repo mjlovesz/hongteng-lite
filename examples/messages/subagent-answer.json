@@ -1,0 +1,25 @@
+{
+  "protocol_version": "rsi.message.v1.0",
+  "message_id": "msg-answer-001",
+  "kind": "TASK_MESSAGE",
+  "message_type": "subagent.answer",
+  "payload_version": 1,
+  "run_id": "run-demo",
+  "task_id": "task-develop-1",
+  "session_id": "se-cycle-1",
+  "correlation_id": "msg-question-001",
+  "causation_id": "msg-question-001",
+  "sequence": 4,
+  "state_version": null,
+  "actor": "mainAgent",
+  "recipient": "SE",
+  "created_at": "2026-12-08T10:00:05+00:00",
+  "status": null,
+  "payload": {
+    "answer": {"allowed": false, "reason": "正式评估正在运行"},
+    "source": "mainAgent",
+    "answer_refs": []
+  },
+  "artifacts": [],
+  "extensions": {}
+}

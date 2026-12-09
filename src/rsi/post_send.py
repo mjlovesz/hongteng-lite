@@ -1,0 +1,260 @@
+"""Unified message bus and recipient-named non-resident handler registry."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .mailbox import FileMailbox
+from .messages import MessageEnvelope
+
+_ACTIVE_RECIPIENTS = "RSI_ACTIVE_RECIPIENTS"
+
+
+class PostSendError(RuntimeError):
+    pass
+
+
+class DeliveryError(PostSendError):
+    def __init__(self, message: str, receipt: "DeliveryReceipt") -> None:
+        super().__init__(message)
+        self.receipt = receipt
+
+
+@dataclass(frozen=True, slots=True)
+class HandlerRegistration:
+    entrypoint: str
+    settings: dict[str, Any] = field(default_factory=dict)
+    timeout: float = 300.0
+    max_attempts: int = 5
+    mode: str = "sync"
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryReceipt:
+    delivered: bool
+    appended: bool
+    recipient: str
+    message_id: str
+    triggered: bool = False
+    handler: str | None = None
+    reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "delivered": self.delivered,
+            "appended": self.appended,
+            "to": self.recipient,
+            "message_id": self.message_id,
+            "triggered": self.triggered,
+            "handler": self.handler,
+            "reason": self.reason,
+        }
+
+
+class PostSendRegistry:
+    """Exact recipient-name registry; unregistered recipients are external consumers."""
+
+    def __init__(self) -> None:
+        self._handlers: dict[str, HandlerRegistration] = {}
+
+    def register(self, recipient: str, registration: HandlerRegistration) -> None:
+        if not recipient:
+            raise ValueError("recipient must be non-empty")
+        self._handlers[recipient] = registration
+
+    def get(self, recipient: str) -> HandlerRegistration | None:
+        return self._handlers.get(recipient)
+
+    def items(self) -> dict[str, HandlerRegistration]:
+        """Every registration by recipient name (used to hand the engine its deadlines)."""
+        return dict(self._handlers)
+
+    def __contains__(self, recipient: str) -> bool:
+        return recipient in self._handlers
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> "PostSendRegistry":
+        config_file = Path(path)
+        registry = cls()
+        if not config_file.exists():
+            return registry
+        value = json.loads(config_file.read_text(encoding="utf-8"))
+        if not isinstance(value, dict) or value.get("version") != 2:
+            raise PostSendError("handler config must be an object with version=2")
+        handlers = value.get("handlers")
+        if not isinstance(handlers, dict):
+            raise PostSendError("handler config requires a handlers object")
+        for recipient, item in handlers.items():
+            if not isinstance(recipient, str) or not isinstance(item, dict):
+                raise PostSendError("each handler must be an object keyed by recipient name")
+            entrypoint = item.get("entrypoint")
+            settings = item.get("settings", {})
+            timeout = item.get("timeout", 300.0)
+            max_attempts = item.get("max_attempts", 5)
+            mode = item.get("mode", "sync")
+            if not isinstance(entrypoint, str) or entrypoint.count(":") != 1:
+                raise PostSendError(f"handler {recipient} requires entrypoint as package.module:function")
+            if not isinstance(settings, dict):
+                raise PostSendError(f"handler {recipient} settings must be an object")
+            if not isinstance(timeout, (int, float)) or timeout <= 0:
+                raise PostSendError(f"handler {recipient} timeout must be positive")
+            if not isinstance(max_attempts, int) or isinstance(max_attempts, bool) or max_attempts < 1:
+                raise PostSendError(f"handler {recipient} max_attempts must be a positive integer")
+            if mode not in ("sync", "detached"):
+                raise PostSendError(f"handler {recipient} mode must be sync or detached")
+            registry.register(
+                recipient,
+                HandlerRegistration(entrypoint, dict(settings), float(timeout), max_attempts, mode),
+            )
+        return registry
+
+
+class MessageBus:
+    """Single send facade: persist first, then trigger a registered Python handler."""
+
+    def __init__(
+        self,
+        mailbox: FileMailbox,
+        registry: PostSendRegistry | None = None,
+        config_file: str | Path = "handlers.json",
+        *,
+        active_recipients: set[str] | None = None,
+    ) -> None:
+        self.mailbox = mailbox
+        self.registry = registry
+        self.config_file = Path(config_file)
+        self.active_recipients = set(active_recipients or _active_from_environment())
+        self._detached: list[subprocess.Popen[bytes]] = []
+
+    def _registration(self, recipient: str) -> HandlerRegistration | None:
+        if self.registry is None:
+            self.registry = PostSendRegistry.from_file(self.config_file)
+        return self.registry.get(recipient)
+
+    def send(self, message: MessageEnvelope) -> DeliveryReceipt:
+        appended = self.mailbox.send(message)
+        receipt = DeliveryReceipt(True, appended, message.recipient, message.message_id)
+        try:
+            registration = self._registration(message.recipient)
+        except PostSendError as error:
+            raise DeliveryError(f"handler registry is invalid: {error}", receipt) from error
+        if registration is None:
+            return DeliveryReceipt(True, appended, message.recipient, message.message_id, reason="recipient_not_registered")
+        active_key = _active_key(self.mailbox, message.recipient)
+        if active_key in self.active_recipients:
+            return DeliveryReceipt(
+                True,
+                appended,
+                message.recipient,
+                message.message_id,
+                handler=registration.entrypoint,
+                reason="recipient_worker_already_active",
+            )
+        self._trigger(registration, message, active_key, receipt)
+        return DeliveryReceipt(
+            True,
+            appended,
+            message.recipient,
+            message.message_id,
+            triggered=True,
+            handler=registration.entrypoint,
+            reason="detached" if registration.mode == "detached" else None,
+        )
+
+    def _trigger(
+        self,
+        registration: HandlerRegistration,
+        message: MessageEnvelope,
+        active_key: str,
+        receipt: DeliveryReceipt,
+    ) -> None:
+        command = [
+            sys.executable,
+            "-m",
+            "rsi.handler_worker",
+            "--config",
+            str(self.config_file.resolve()),
+            "--mailbox-root",
+            str(self.mailbox.root.resolve()),
+            "--recipient",
+            message.recipient,
+            "--max-message-bytes",
+            str(self.mailbox.max_message_bytes),
+        ]
+        environment = os.environ.copy()
+        environment[_ACTIVE_RECIPIENTS] = json.dumps(sorted({*self.active_recipients, active_key}))
+        source_root = str(Path(__file__).resolve().parent.parent)
+        environment["PYTHONPATH"] = os.pathsep.join(
+            filter(None, [source_root, environment.get("PYTHONPATH", "")])
+        )
+        cwd = self.config_file.resolve().parent
+        if registration.mode == "detached":
+            self._spawn_detached(command, cwd, environment, message.recipient)
+            return
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=cwd,
+                env=environment,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=registration.timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise DeliveryError(
+                f"Python handler timed out for {message.recipient}: {registration.entrypoint}", receipt
+            ) from error
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout).strip()[-2000:]
+            raise DeliveryError(
+                f"Python handler failed for {message.recipient} with exit code "
+                f"{completed.returncode}: {detail}",
+                receipt,
+            )
+
+    def _spawn_detached(self, command: list[str], cwd: Path, environment: dict[str, str], recipient: str) -> None:
+        """Start a long-running handler without blocking the sender.
+
+        The mailbox stays durable: if the detached worker dies, its messages remain
+        unread and the next send to this recipient triggers a new worker.
+        """
+        log_path = self.mailbox.root / recipient / "handler.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        options: dict[str, Any] = {}
+        if os.name == "nt":
+            options["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+        else:
+            options["start_new_session"] = True
+        with log_path.open("a", encoding="utf-8") as log:
+            process = subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
+                **options,
+            )
+        self._detached.append(process)
+
+
+def _active_key(mailbox: FileMailbox, recipient: str) -> str:
+    return f"{mailbox.root.resolve()}::{recipient}"
+
+
+def _active_from_environment() -> set[str]:
+    try:
+        value = json.loads(os.environ.get(_ACTIVE_RECIPIENTS, "[]"))
+    except json.JSONDecodeError:
+        return set()
+    return {item for item in value if isinstance(item, str)} if isinstance(value, list) else set()

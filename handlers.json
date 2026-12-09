@@ -1,0 +1,44 @@
+{
+  "version": 2,
+  "handlers": {
+    "workflow": {
+      "entrypoint": "rsi.flow.handler:handle",
+      "settings": {
+        "runs_root": ".rsi/flow_runs"
+      },
+      "timeout": 300,
+      "max_attempts": 5,
+      "mode": "sync"
+    },
+    "eval": {
+      "entrypoint": "rsi.flow.eval:handle",
+      "settings": {},
+      "timeout": 3600,
+      "max_attempts": 1,
+      "mode": "detached"
+    },
+    "experience": {
+      "entrypoint": "rsi.flow.experience:handle",
+      "settings": {
+        "experience_library": "skills/knowledge/experience-library"
+      },
+      "timeout": 60,
+      "max_attempts": 5,
+      "mode": "sync"
+    },
+    "resource": {
+      "entrypoint": "rsi.flow.resource:handle",
+      "settings": {},
+      "timeout": 60,
+      "max_attempts": 5,
+      "mode": "sync"
+    },
+    "compare": {
+      "entrypoint": "rsi.flow.compare:handle",
+      "settings": {},
+      "timeout": 60,
+      "max_attempts": 5,
+      "mode": "sync"
+    }
+  }
+}

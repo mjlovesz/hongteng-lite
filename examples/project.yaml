@@ -1,0 +1,37 @@
+schema_version: 1
+project:
+  name: rsi-core-demo
+  workdir: /workspace/demo
+environment:
+  servers: [simulation]
+  devices: [gpu0]
+  weights: /models/demo
+  image: simulation:latest
+engine:
+  name: vllm
+  version: simulation
+  config: {}
+scenario:
+  isl: 1024
+  osl: 128
+  average_prefix_cache: 0.5
+  dataset: simulation-v1
+  seed: 42
+constraints:
+  ttft_p50_ms: 100
+  tpot_p50_ms: 20
+target:
+  qps: 110
+evaluation:
+  min_qps_improvement_ratio: 0.03
+  accuracy:
+    enabled_by_default: false
+    max_drop_from_baseline: 0.01
+execution:
+  max_cycles: 3
+roles:
+  coordinator: mainAgent
+  executor: EXEC
+  optimizer: SE
+review:
+  window_seconds: 0

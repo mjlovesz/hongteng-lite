@@ -1,0 +1,46 @@
+---
+name: rsi-se-knowledge
+description: SE 知识库（知识）。分析与调优的入口：基础调优 skills 怎么找、历史调优/执行经验怎么加载、测试记录与 prof 怎么读、判定规则与门槛字段、增量分析原则。被立项对齐、分析与出卡、开发实验、复盘等事务技能加载。
+---
+
+# SE 知识库（知识）
+
+## 1. 基础调优 skills（引用 CANNBot）
+
+- **入口**：`skills/knowledge/base-tuning/README.md`（安装位置、来源与版本、怎么挑、和 experience 的分界）。
+- **引用表**：`skills/knowledge/base-tuning/cannbot-map.md` —— 按方向（分析 / 引擎与运行时 / 采集 / 精度与量化 / 排障与环境）列出可用 skill 与一句话用途。
+- 技能正文已装在**用户级** `C:/Users/liucj/.zcode/skills/<技能名>/`（211 个 cannbot 技能；本仓库不 vendor）。带 `Skill` 工具的 Agent 按名字加载；没有该工具的 Agent 直接读 `<技能名>/SKILL.md` 与其 `references/`。分析时按瓶颈挑相关的几个读，一次不要全读；对外汇报写明依据了哪几个 skill。
+
+## 2. 历史经验怎么加载
+
+向 `experience` 模块发 `experience.list`（payload：`workdir`、`kind`）：
+
+- 调优类：`kind = "optimization"` —— 历史试过什么、适用条件、收益或失败原因；
+- 执行类：`kind = "execution"` —— 环境、容器、命令、排障。
+
+默认返回**项目内可见的全部**（含未评条目，已评在前）。带 `unreviewed: true` 的是 agent 自己写的、没人看过：**先验证再用，不当结论**。用完在回执里声明 `cited_experiences`（实际依据了哪几条），否则这轮不计入任何经验指标。
+
+经验是“参考”，不是结论：同一个优化点在不同版本/拓扑上可能失效，用之前先看它的适用条件（`applies_when` / `not_applies_when`）。
+
+## 3. 数据怎么读
+
+| 想看 | 从哪拿 |
+|---|---|
+| 某实验的最终测试（每次正式测的统计） | `workdir` 下 `eval_records/<exp_id>.json`；或发 `eval.record_get`（payload：`workdir`、`exp_id`）拿统计视图 |
+| 候选与基线的判定 | `workdir` 下 `compare_results/<exp>_vs_<基线exp>.json`，或任务结果里的 `compare` |
+| 口径、结论、遗留项 | `<exp_dir>/RESULT.md` |
+| 压测原始输出 | `<exp_dir>/aiperf/`（调试 `c<n>/`，最终测试 `final_c<n>_run<k>/`） |
+| 单并发 / 贴近约束多并发的 prof | `<exp_dir>/prof/`、`hostprof/`、`parse/`（`label` 为 `single` / `multi`） |
+| 历轮分析报告 | `<workdir>/cycles/round_<N>/analysis_report.md` |
+
+## 4. 判定规则（与 `compare` 一致）
+
+- 每次正式测取“满足约束（`constraints.ttft_ms` / `tpot_ms` / `percentile`）的并发点里最大的单卡 QPS”；
+- `PASS → 采纳`：每次正式测都不低于“基线中位数 ×（1 + `evaluation.min_qps_improvement_ratio`）”，且波动（CV）不超过 `evaluation.max_cv`、精度不越线（`accuracy.max_drop`）；
+- `FAIL → 拒绝`：整体提升不够、没有并发满足约束、精度回退；
+- `INCONCLUSIVE`：测量噪声过大或提升不稳定；`BLOCKED`：记录不全或缺精度。两者都无定论，要复测或修好。
+- 门槛字段都在契约里（`constraints` / `target` / `evaluation` / `accuracy`），不在技能里写死。
+
+## 5. 增量分析原则
+
+第 2 轮及以后，对照上一轮分析报告只做**变化部分**的分析：模型结构/并行配置变了吗、prof 的主瓶颈有没有转移、上一轮结论哪些被证伪。不要每轮从头重做全量分析。

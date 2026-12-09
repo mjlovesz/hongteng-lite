@@ -1,0 +1,316 @@
+"""Standard msg-core handler entrypoint and CLI for `rsi.flow`.
+
+职责范围（只做接入）：
+- 管：把 workflow 邮箱里的消息交给 `FlowEngine`，把 engine 产生的消息发出去；提供命令行
+  `start`（发起一个 run）、`status`（看状态）、`drive`（启动驱动进程）。
+- 不管：任何流程内容（都在 `FlowEngine` 里）。
+
+`handlers.json` 里 `workflow` 的 `settings`：
+- `runs_root`：run 状态目录（相对本配置文件）；也可用环境变量 `RSI_FLOW_RUNS_ROOT`。
+- `poll_interval_seconds`：实验排队时两次轮询资源池的最短间隔（默认 15）。
+- `eval_dry_run`：演练开关，true 时 engine 调 eval 带 `dry_run`，不跑真实压测。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from ..handler import HandlerContext, HandlerResult
+from ..incident import BYPASS, FATAL, RETRYABLE, Incident, IncidentLog
+from ..mailbox import FileMailbox
+from ..messages import MessageEnvelope, MessageKind, ProtocolError
+from ..post_send import MessageBus, PostSendError, PostSendRegistry
+from .driver import drive
+from .engine import (
+    DEFAULT_COMPARE_MODULE,
+    DEFAULT_EVAL_MODULE,
+    DEFAULT_EXPERIMENTER,
+    DEFAULT_EXPERIENCE_MODULE,
+    DEFAULT_POLL_INTERVAL_SECONDS,
+    DEFAULT_RESOURCE_MODULE,
+    DEFAULT_RUNS_ROOT,
+    DEFAULT_CODE_PULLER,
+    FlowEngine,
+)
+
+DEFAULT_COORDINATOR = "mainAgent"
+
+
+def _runs_root(config_file: Path, settings: dict) -> Path:
+    raw = settings.get("runs_root") or os.environ.get("RSI_FLOW_RUNS_ROOT") or DEFAULT_RUNS_ROOT
+    path = Path(str(raw))
+    return path if path.is_absolute() else (config_file.parent / path).resolve()
+
+
+def _resolve_runs_root(context: HandlerContext) -> Path:
+    return _runs_root(context.config_file, context.settings)
+
+
+def _registry_limits(config_file: Path) -> tuple[dict[str, float], dict[str, int]]:
+    """Deadlines and attempt limits of the registered modules, so the engine waits exactly
+    as long as each module is allowed to run."""
+    try:
+        registry = PostSendRegistry.from_file(config_file)
+    except (PostSendError, OSError, ValueError):
+        return {}, {}
+    items = registry.items()
+    return (
+        {name: item.timeout for name, item in items.items()},
+        {name: item.max_attempts for name, item in items.items()},
+    )
+
+
+def _engine(context: HandlerContext) -> FlowEngine:
+    settings = context.settings
+    timeouts, attempts = _registry_limits(context.config_file)
+    return FlowEngine(
+        runs_root=_resolve_runs_root(context),
+        poll_interval=float(settings.get("poll_interval_seconds") or DEFAULT_POLL_INTERVAL_SECONDS),
+        eval_dry_run=bool(settings.get("eval_dry_run", False)),
+        module_timeouts=timeouts,
+        module_max_attempts=attempts,
+    )
+
+
+def _incident_envelope(
+    context: HandlerContext,
+    message: MessageEnvelope,
+    *,
+    severity: str,
+    action: str,
+    error: str,
+    error_type: str,
+    impact: str,
+    next_step: str,
+) -> MessageEnvelope:
+    """Report a failure the engine could not record itself (bad message, broken state).
+
+    The engine writes incidents from inside a healthy state; this path is for the cases
+    where there is no usable state to write into, so the record is made here instead.
+    """
+    incident = Incident(
+        severity=severity,  # type: ignore[arg-type]
+        source="workflow",
+        action=action,
+        error=error,
+        error_type=error_type,
+        impact=impact,
+        next_step=next_step,
+        run_id=message.run_id,
+        message_type=message.message_type,
+        call_id=str(message.payload.get("call_id") or "") or None,
+    )
+    try:
+        IncidentLog(_resolve_runs_root(context) / str(message.run_id) / "incidents.jsonl").append(incident)
+    except OSError as write_error:
+        incident.detail["log_error"] = f"{type(write_error).__name__}: {write_error}"
+    coordinator = str(context.settings.get("coordinator") or DEFAULT_COORDINATOR)
+    return MessageEnvelope(
+        kind=MessageKind.EVENT,
+        message_type="workflow.incident",
+        run_id=message.run_id,
+        actor="workflow",
+        recipient=coordinator,
+        payload=incident.to_dict(),
+    )
+
+
+def handle(message: MessageEnvelope, context: HandlerContext) -> HandlerResult:
+    """Entrypoint for `handlers.json`: `rsi.flow.handler:handle`.
+
+    An exception here used to end in the dead-letter log with nobody the wiser. Now the
+    message still goes to the dead-letter log (or is retried), but the user is told first.
+    """
+    engine = _engine(context)
+    try:
+        outbound = engine.handle(message)
+    except ProtocolError as error:
+        # The message itself is broken: retrying cannot help, so it is dead-lettered.
+        report = _incident_envelope(
+            context,
+            message,
+            severity=FATAL if "unknown run_id" in str(error) else BYPASS,
+            action="rejected",
+            error=str(error),
+            error_type=type(error).__name__,
+            impact="这条消息无法处理，已进死信；发送方收不到回执",
+            next_step="需人工介入：确认发送方与 run 状态" if "unknown run_id" in str(error) else "无需操作",
+        )
+        return HandlerResult(
+            outbound=[context.outbound(report, f"incident:{report.message_type}")],
+            disposition="reject",
+            reason=str(error),
+        )
+    except Exception as error:  # noqa: BLE001 - a bug or an unreadable state, worth one more try
+        report = _incident_envelope(
+            context,
+            message,
+            severity=RETRYABLE,
+            action="retrying",
+            error=f"{type(error).__name__}: {error}",
+            error_type=type(error).__name__,
+            impact="流程这一步没处理成功，稍后重试",
+            next_step="无需操作；若反复出现请查 run 状态文件",
+        )
+        return HandlerResult(
+            outbound=[context.outbound(report, f"incident:{report.message_type}")],
+            disposition="retry",
+            reason=f"{type(error).__name__}: {error}",
+        )
+
+    return HandlerResult(
+        outbound=[
+            context.outbound(item, f"{index}:{item.recipient}:{item.message_type}")
+            for index, item in enumerate(outbound)
+        ],
+        disposition="ack",
+    )
+
+
+def _add_flow_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--coordinator", default="mainAgent")
+    parser.add_argument("--optimizer", default="SE")
+    parser.add_argument("--baseline-executor", default="BASELINE_EXEC")
+    parser.add_argument("--eval-initializer", default="EVAL_INIT")
+    parser.add_argument("--experimenter", default=DEFAULT_EXPERIMENTER)
+    parser.add_argument("--code-puller", default=DEFAULT_CODE_PULLER)
+    parser.add_argument("--eval-module", default=DEFAULT_EVAL_MODULE)
+    parser.add_argument("--experience-module", default=DEFAULT_EXPERIENCE_MODULE)
+    parser.add_argument("--resource-module", default=DEFAULT_RESOURCE_MODULE)
+    parser.add_argument("--compare-module", default=DEFAULT_COMPARE_MODULE)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m rsi.flow")
+    parser.add_argument("--runs-root", default=os.environ.get("RSI_FLOW_RUNS_ROOT", DEFAULT_RUNS_ROOT))
+    parser.add_argument("--mailbox", default=os.environ.get("RSI_MAILBOX_ROOT", ".rsi/mailbox"))
+    parser.add_argument("--handlers", default=os.environ.get("RSI_HANDLERS_FILE", "handlers.json"))
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    start_cmd = sub.add_parser("start", help="create a run and emit SELECT_WORKDIR to mainAgent")
+    start_cmd.add_argument("--run-id", help="optional explicit run_id")
+    _add_flow_options(start_cmd)
+
+    status_cmd = sub.add_parser("status", help="print persisted run state")
+    status_cmd.add_argument("--run-id", required=True)
+
+    incidents_cmd = sub.add_parser("incidents", help="print what went wrong in a run")
+    incidents_cmd.add_argument("--run-id", required=True)
+    incidents_cmd.add_argument("--all", action="store_true", help="include incidents the user already acknowledged")
+    incidents_cmd.add_argument(
+        "--severity", choices=["fatal", "retryable", "bypass"], help="only this severity"
+    )
+
+    drive_cmd = sub.add_parser("drive", help="keep the workflow mailbox draining (start once per workspace)")
+    drive_cmd.add_argument("--interval", type=float, default=5.0, help="seconds between two looks at the mailbox")
+
+    args = parser.parse_args(argv)
+    handlers = Path(args.handlers).resolve()
+    # Same resolution as the handler: a relative runs_root is relative to handlers.json's directory.
+    runs_root = _runs_root(handlers, {"runs_root": args.runs_root})
+    engine = FlowEngine(runs_root=runs_root)
+
+    if args.command == "start":
+        state, outbound = engine.create_and_start(
+            run_id=args.run_id,
+            coordinator=args.coordinator,
+            optimizer=args.optimizer,
+            baseline_executor=args.baseline_executor,
+            eval_initializer=args.eval_initializer,
+            experimenter=args.experimenter,
+            code_puller=args.code_puller,
+            eval_module=args.eval_module,
+            experience_module=args.experience_module,
+            resource_module=args.resource_module,
+            compare_module=args.compare_module,
+        )
+        bus = MessageBus(FileMailbox(args.mailbox), config_file=args.handlers)
+        emitted = []
+        for msg in outbound:
+            receipt = bus.send(msg)
+            emitted.append(
+                {
+                    "message_id": msg.message_id,
+                    "to": msg.recipient,
+                    "type": msg.message_type,
+                    "interaction_kind": msg.payload.get("interaction_kind"),
+                    "triggered": receipt.triggered,
+                }
+            )
+        print(
+            json.dumps(
+                {
+                    "run_id": state["run_id"],
+                    "stage": state["stage"],
+                    "roles": state["roles"],
+                    "emitted": emitted,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.command == "status":
+        state = engine.get_state(args.run_id)
+        print(json.dumps(state, ensure_ascii=False, indent=2))
+        unhandled = _unhandled_incidents(runs_root, args.run_id, state)
+        if unhandled:
+            # The state dump is long; what went wrong belongs at the end where it cannot be missed.
+            print(
+                json.dumps(
+                    {
+                        "unhandled_incidents": len(unhandled),
+                        "summary": [Incident.from_dict(item).summary() for item in unhandled],
+                        "hint": f"python -m rsi.flow incidents --run-id {args.run_id}",
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        return 0
+
+    if args.command == "incidents":
+        state = engine.get_state(args.run_id)
+        records = _unhandled_incidents(runs_root, args.run_id, state, include_acked=args.all)
+        if args.severity:
+            records = [item for item in records if item.get("severity") == args.severity]
+        print(
+            json.dumps(
+                {
+                    "run_id": args.run_id,
+                    "count": len(records),
+                    "incidents": records,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.command == "drive":
+        drive(mailbox_root=args.mailbox, handlers_file=args.handlers, runs_root=runs_root, interval=args.interval)
+        return 0
+
+    return 1
+
+
+def _unhandled_incidents(
+    runs_root: Path, run_id: str, state: dict[str, Any], *, include_acked: bool = False
+) -> list[dict[str, Any]]:
+    """Every incident of the run the user has not acknowledged yet (durable log wins over state)."""
+    records = IncidentLog(runs_root / run_id / "incidents.jsonl").read()
+    if not records:
+        records = list(state.get("incidents") or [])
+    if include_acked:
+        return records
+    acked = {str(item) for item in (state.get("incident_acks") or [])}
+    return [item for item in records if str(item.get("incident_id")) not in acked]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

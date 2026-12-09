@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rsi.local/schemas/message.schema.json",
+  "title": "RSI interaction message envelope",
+  "type": "object",
+  "required": [
+    "protocol_version",
+    "message_id",
+    "kind",
+    "message_type",
+    "payload_version",
+    "run_id",
+    "actor",
+    "recipient",
+    "created_at",
+    "payload"
+  ],
+  "properties": {
+    "protocol_version": {"type": "string", "pattern": "^rsi\\.message\\.v1(?:\\.\\d+)?$"},
+    "message_id": {"type": "string", "minLength": 1},
+    "kind": {"enum": ["ACTION", "COMPLETION", "COMMAND", "EVENT", "TASK_MESSAGE", "DIRECT"]},
+    "message_type": {"type": "string", "pattern": "^[^.]+\\..+$"},
+    "payload_version": {"type": "integer", "minimum": 1},
+    "run_id": {"type": "string", "minLength": 1},
+    "task_id": {"type": ["string", "null"]},
+    "session_id": {"type": ["string", "null"]},
+    "correlation_id": {"type": ["string", "null"]},
+    "causation_id": {"type": ["string", "null"]},
+    "sequence": {"type": ["integer", "null"], "minimum": 1},
+    "state_version": {"type": ["integer", "null"], "minimum": 0},
+    "actor": {"$ref": "#/$defs/roleName"},
+    "recipient": {
+      "oneOf": [
+        {"$ref": "#/$defs/roleName"},
+        {"const": "*", "description": "broadcast marker used by state events; never delivered to a mailbox"}
+      ]
+    },
+    "created_at": {"type": "string", "format": "date-time"},
+    "status": {"enum": ["succeeded", "failed", "cancelled", null]},
+    "payload": {"type": "object"},
+    "artifacts": {"type": "array", "items": {"$ref": "#/$defs/artifactRef"}},
+    "extensions": {"type": "object"}
+  },
+  "additionalProperties": true,
+  "allOf": [
+    {
+      "if": {"properties": {"kind": {"const": "COMPLETION"}}},
+      "then": {
+        "required": ["task_id", "correlation_id", "state_version", "status"],
+        "properties": {
+          "task_id": {"type": "string", "minLength": 1},
+          "correlation_id": {"type": "string", "minLength": 1},
+          "state_version": {"type": "integer", "minimum": 0},
+          "status": {"enum": ["succeeded", "failed", "cancelled"]}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"kind": {"const": "TASK_MESSAGE"}}},
+      "then": {
+        "required": ["task_id"],
+        "properties": {"task_id": {"type": "string", "minLength": 1}}
+      }
+    },
+    {
+      "if": {"properties": {"kind": {"const": "COMMAND"}}},
+      "then": {
+        "required": ["extensions"],
+        "properties": {
+          "extensions": {
+            "type": "object",
+            "required": ["idempotency_key"],
+            "properties": {"idempotency_key": {"type": "string", "minLength": 1}}
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "roleName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[\\w.-]+$",
+      "description": "Unicode letters, digits, underscore, dot and hyphen; no path separators, no leading or trailing dot, no reserved device name"
+    },
+    "artifactRef": {
+      "type": "object",
+      "required": ["kind", "uri"],
+      "properties": {
+        "kind": {"type": "string", "minLength": 1},
+        "uri": {"type": "string", "minLength": 1},
+        "media_type": {"type": ["string", "null"]},
+        "sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+        "size_bytes": {"type": ["integer", "null"], "minimum": 0},
+        "extensions": {"type": "object"}
+      },
+      "additionalProperties": true
+    }
+  }
+}

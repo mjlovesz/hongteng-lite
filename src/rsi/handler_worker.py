@@ -1,0 +1,361 @@
+"""Generic one-shot worker for recipient-named Python message handlers."""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import sys
+import traceback
+from pathlib import Path
+from typing import Any, Callable
+
+from .handler import HandlerContext, HandlerResult, ModuleFailure, PermanentMessageError, stable_message_id
+from .incident import BYPASS, FATAL, RETRYABLE, Incident, IncidentLog
+from .mailbox import FileMailbox
+from .messages import MessageEnvelope, MessageKind
+from .post_send import MessageBus, PostSendRegistry
+from .filelock import FileLock
+
+
+def _load_entrypoint(entrypoint: str) -> Callable[..., HandlerResult]:
+    module_name, function_name = entrypoint.split(":", 1)
+    function = getattr(importlib.import_module(module_name), function_name)
+    if not callable(function):
+        raise TypeError(f"handler entrypoint is not callable: {entrypoint}")
+    return function
+
+
+def _failure_envelope(source: MessageEnvelope, error: Any, error_type: str | None = None) -> MessageEnvelope:
+    """Tell the requester its call failed, so it never waits for a reply that will not come."""
+    if isinstance(error, BaseException):
+        error_type = error_type or type(error).__name__
+        error = str(error)
+    payload: dict[str, Any] = {"error": str(error), "error_type": error_type or "Error"}
+    token = source.payload.get("call_id") if isinstance(source.payload, dict) else None
+    if isinstance(token, str) and token:
+        payload["call_id"] = token
+    return MessageEnvelope(
+        kind=MessageKind.EVENT,
+        message_type=f"{source.message_type}.failed",
+        run_id=source.run_id,
+        task_id=source.task_id,
+        session_id=source.session_id,
+        correlation_id=source.message_id,
+        causation_id=source.message_id,
+        actor=source.recipient,
+        recipient=source.actor,
+        payload=payload,
+    )
+
+
+def _record(
+    mailbox: FileMailbox,
+    *,
+    severity: str,
+    source: str,
+    action: str,
+    error: str,
+    error_type: str,
+    impact: str,
+    next_step: str,
+    message: MessageEnvelope | None = None,
+    attempt: int | None = None,
+    max_attempts: int | None = None,
+    detail: dict[str, Any] | None = None,
+) -> Incident:
+    """Write what the engine cannot see: crashes, dead letters, startup failures.
+
+    A module failure is *not* recorded here — it is answered to the requester, and the
+    requester (the engine) decides what it means and tells the user itself.
+    """
+    return IncidentLog(mailbox.root / "incidents.jsonl").append(
+        Incident(
+            severity=severity,  # type: ignore[arg-type]
+            source=source,
+            action=action,
+            error=error,
+            error_type=error_type,
+            impact=impact,
+            next_step=next_step,
+            run_id=message.run_id if message else None,
+            message_type=message.message_type if message else None,
+            call_id=str(message.payload.get("call_id") or "") or None if message else None,
+            attempt=attempt,
+            max_attempts=max_attempts,
+            detail=dict(detail or {}),
+        )
+    )
+
+
+def _validated_outbound(source: MessageEnvelope, outbound: list[MessageEnvelope]) -> None:
+    for message in outbound:
+        key = message.extensions.get("handler_key")
+        if not isinstance(key, str) or not key:
+            raise RuntimeError("outbound messages must be created with HandlerContext.outbound")
+        if message.causation_id != source.message_id:
+            raise RuntimeError("outbound causation_id must reference the source message")
+        if message.message_id != stable_message_id(source.message_id, key):
+            raise RuntimeError("outbound message_id is not replay-stable")
+
+
+def _error(message: str, **details: Any) -> None:
+    print(json.dumps({"error": message, **details}, ensure_ascii=False), file=sys.stderr)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m rsi.handler_worker")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--mailbox-root", required=True)
+    parser.add_argument("--recipient", required=True)
+    parser.add_argument("--max-message-bytes", type=int, required=True)
+    args = parser.parse_args(argv)
+
+    config_file = Path(args.config).resolve()
+    mailbox = FileMailbox(args.mailbox_root, max_message_bytes=args.max_message_bytes)
+    try:
+        return _run(args, config_file, mailbox)
+    except Exception as error:  # noqa: BLE001 - a crashed worker must still leave a trace
+        # The worker died before or between messages: the mailbox keeps the message, but
+        # nobody would ever know why it is not moving. Say so, then fail loudly.
+        try:
+            _record(
+                mailbox,
+                severity=RETRYABLE,
+                source=args.recipient,
+                action="worker_crashed",
+                error=f"{type(error).__name__}: {error}",
+                error_type=type(error).__name__,
+                impact="该模块的这条消息没有被处理，仍在邮箱里等待",
+                next_step="无需操作，下次触发会重试；反复出现请查 handler.log",
+                detail={"traceback": traceback.format_exc()[-4000:]},
+            )
+        except OSError:
+            pass
+        _error("worker crashed", recipient=args.recipient, detail=f"{type(error).__name__}: {error}")
+        return 3
+
+
+def _run(args: argparse.Namespace, config_file: Path, mailbox: FileMailbox) -> int:
+    registry = PostSendRegistry.from_file(config_file)
+    registration = registry.get(args.recipient)
+    if registration is None:
+        _record(
+            mailbox,
+            severity=FATAL,
+            source=args.recipient,
+            action="rejected",
+            error=f"recipient {args.recipient} is not registered in {config_file.name}",
+            error_type="UnregisteredRecipient",
+            impact="发给这个邮箱的消息永远不会被处理",
+            next_step="需人工介入：检查 handlers.json 里的注册名",
+        )
+        _error("recipient is not registered", recipient=args.recipient)
+        return 2
+    try:
+        handler = _load_entrypoint(registration.entrypoint)
+    except Exception as error:  # noqa: BLE001 - import errors are the most common startup failure
+        _record(
+            mailbox,
+            severity=FATAL,
+            source=args.recipient,
+            action="rejected",
+            error=f"handler {registration.entrypoint} could not be loaded: {type(error).__name__}: {error}",
+            error_type=type(error).__name__,
+            impact="这个模块每次启动都会失败，消息会一直堆在邮箱里",
+            next_step="需人工介入：修正 entrypoint 或其依赖",
+        )
+        _error("handler entrypoint could not be loaded", recipient=args.recipient, detail=str(error))
+        return 2
+    bus = MessageBus(mailbox, registry, config_file)
+    lock_path = mailbox.root / args.recipient / ".handler.lock"
+    processed: list[dict[str, Any]] = []
+
+    with FileLock(lock_path, timeout=registration.timeout):
+        while True:
+            # Invalid records are dead-lettered by the mailbox so one bad record
+            # can never block the queue head.
+            pending = mailbox.peek(args.recipient, limit=1, on_invalid="dead_letter")
+            if not pending:
+                break
+            message = pending[0]
+            attempt = mailbox.record_attempt(args.recipient, message.message_id)
+            if attempt > registration.max_attempts:
+                # Retrying is over: tell the requester, so it stops waiting, and say why.
+                _answer_failure(
+                    mailbox,
+                    bus,
+                    message,
+                    f"exceeded max_attempts={registration.max_attempts}",
+                    "MaxAttemptsExceeded",
+                    registration,
+                    attempt,
+                )
+                mailbox.reject(
+                    args.recipient,
+                    message.message_id,
+                    f"exceeded max_attempts={registration.max_attempts}",
+                    handler=registration.entrypoint,
+                )
+                processed.append({"message_id": message.message_id, "disposition": "reject", "reason": "max_attempts"})
+                continue
+            context = HandlerContext(
+                bus=bus,
+                mailbox=mailbox,
+                recipient=args.recipient,
+                source=message,
+                settings=dict(registration.settings),
+                config_file=config_file,
+                attempt=attempt,
+            )
+            try:
+                result = handler(message, context)
+                if not isinstance(result, HandlerResult):
+                    raise TypeError("handler must return HandlerResult")
+                _validated_outbound(message, result.outbound)
+                for outbound in result.outbound:
+                    bus.send(outbound)
+            except ModuleFailure as error:
+                # The request was fine; the attempt failed. Answer the requester instead of
+                # dead-lettering, otherwise it waits forever for a reply that never comes.
+                reply = _failure_envelope(message, str(error), type(error).__name__)
+                bus.send(context.outbound(reply, f"failure:{reply.recipient}:{reply.message_type}"))
+                mailbox.acknowledge(args.recipient, message.message_id)
+                processed.append(
+                    {
+                        "message_id": message.message_id,
+                        "disposition": "failed",
+                        "error": str(error),
+                        "outbound": [reply.message_id],
+                    }
+                )
+                continue
+            except PermanentMessageError as error:
+                # The message itself is broken, but somebody may still be waiting for a reply.
+                _answer_failure(mailbox, bus, message, str(error), type(error).__name__, registration, attempt)
+                mailbox.reject(
+                    args.recipient,
+                    message.message_id,
+                    str(error),
+                    handler=registration.entrypoint,
+                )
+                processed.append({"message_id": message.message_id, "disposition": "reject"})
+                continue
+            except Exception as error:  # handler failure leaves the message retryable
+                mailbox.record_error(args.recipient, message.message_id, f"{type(error).__name__}: {error}")
+                _record(
+                    mailbox,
+                    severity=RETRYABLE,
+                    source=args.recipient,
+                    action="retrying",
+                    error=f"{type(error).__name__}: {error}",
+                    error_type=type(error).__name__,
+                    impact="这条消息处理失败，仍在邮箱里等待重试",
+                    next_step="无需操作；重试次数用尽后会通知请求方",
+                    message=message,
+                    attempt=attempt,
+                    max_attempts=registration.max_attempts,
+                )
+                _error(
+                    "handler failed",
+                    recipient=args.recipient,
+                    message_id=message.message_id,
+                    attempt=attempt,
+                    detail=f"{type(error).__name__}: {error}",
+                )
+                return 1
+
+            if result.disposition == "reject":
+                _answer_failure(
+                    mailbox,
+                    bus,
+                    message,
+                    result.reason or "handler rejected message",
+                    "HandlerRejected",
+                    registration,
+                    attempt,
+                )
+                mailbox.reject(
+                    args.recipient,
+                    message.message_id,
+                    result.reason or "handler rejected message",
+                    handler=registration.entrypoint,
+                )
+                processed.append({"message_id": message.message_id, "disposition": "reject"})
+                continue
+            if result.disposition == "retry":
+                mailbox.record_error(args.recipient, message.message_id, result.reason or "handler requested retry")
+                _record(
+                    mailbox,
+                    severity=RETRYABLE,
+                    source=args.recipient,
+                    action="retrying",
+                    error=result.reason or "handler requested retry",
+                    error_type="HandlerRetry",
+                    impact="这条消息处理失败，仍在邮箱里等待重试",
+                    next_step="无需操作；重试次数用尽后会通知请求方",
+                    message=message,
+                    attempt=attempt,
+                    max_attempts=registration.max_attempts,
+                )
+                _error(
+                    "handler requested retry",
+                    recipient=args.recipient,
+                    message_id=message.message_id,
+                    attempt=attempt,
+                    detail=result.reason,
+                )
+                return 1
+            mailbox.acknowledge(args.recipient, message.message_id)
+            processed.append(
+                {
+                    "message_id": message.message_id,
+                    "disposition": "ack",
+                    "outbound": [item.message_id for item in result.outbound],
+                }
+            )
+
+    print(json.dumps({"processed": processed, "remaining": mailbox.unread_count(args.recipient)}, ensure_ascii=False))
+    return 0
+
+
+def _answer_failure(
+    mailbox: FileMailbox,
+    bus: MessageBus,
+    message: MessageEnvelope,
+    reason: str,
+    error_type: str,
+    registration: Any,
+    attempt: int,
+) -> None:
+    """A dead-lettered message produces no reply at all — so answer before rejecting.
+
+    Whoever sent it is waiting for something that will never arrive; without this the
+    caller hangs and the user sees a stalled run instead of a failure.
+    """
+    severity = FATAL if error_type == "MaxAttemptsExceeded" else BYPASS
+    try:
+        _record(
+            mailbox,
+            severity=severity,
+            source=message.recipient,
+            action="dead_lettered",
+            error=reason,
+            error_type=error_type,
+            impact="这条消息已进死信，不会再被处理",
+            next_step="需人工介入：修好发送方或消息内容后重发" if severity == FATAL else "无需操作",
+            message=message,
+            attempt=attempt,
+            max_attempts=registration.max_attempts,
+        )
+    except OSError:
+        pass
+    try:
+        reply = _failure_envelope(message, reason, error_type)
+        bus.send(reply)
+    except Exception as error:  # noqa: BLE001 - never let the report hide the reject
+        _error("could not answer the requester", recipient=message.recipient, detail=str(error))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

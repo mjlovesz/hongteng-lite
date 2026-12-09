@@ -1,0 +1,1825 @@
+# RSI AI 服务化推理调优系统设计方案
+
+> **阅读提示（2026-12-08）**：第 1–16 章为早期总体草案，第 17 章为已落地的 `msg` 核心通信与 `handlers.json` v2 规范；**最新已对齐的简化路线设计、模块高内聚/低耦合边界与起步/基线流程共识见第 19 章**，与前文冲突之处以第 17 章和第 19 章为准。
+
+## 1. 设计目标
+
+构建一个可持续运行的推理调优框架。主 Agent、Python workflow、SE Agent 和 Exec Agent 通过持久化文件邮箱交换结构化消息，完成：
+
+- 立项信息对齐并固化契约；
+- 建立可复现的性能基线并采集 prof；
+- 内环持续分析、提案、开发、评估和总结；
+- 外环沉淀经验、限时等待人评并进入下一轮；
+- 达标或人工停止；
+- 经验经最终人评后才能进入 Git；
+- 后续可接入 vLLM、不同硬件拓扑、评估工具和知识库实现。
+
+首版设计的重点是核心控制框架，而不是一次实现所有后端。真实环境和模拟环境实现同一组接口，保证主流程无需随后端变化。
+
+## 2. 核心设计原则
+
+### 2.1 流程控制权与智能决策权分离
+
+Python WorkflowEngine 独占以下权力：
+
+- 状态流转与循环次数；
+- 评估流程与 P50 计算；
+- 提案是否有效；
+- 是否更新或回滚基线；
+- 是否达到停止条件；
+- 经验是否具备 Git 发布资格。
+
+Agent 负责：
+
+- 主 Agent：与人对齐并生成立项契约；
+- SE Agent：分析、提出提案、开发、声明精度风险、总结经验；
+- Exec Agent：在受控执行器上完成环境和测试操作。
+
+Agent 不得通过返回一段“成功”文本绕过评估器或人评门控。
+
+### 2.2 一次实验是一笔事务
+
+每轮内环都从明确的基线版本开始：
+
+1. 记录基线版本、环境快照和代码/配置快照；
+2. 创建独立实验上下文；
+3. 开发并执行最终评估；
+4. 有效且新 prof 采集成功后，原子提升为新基线；
+5. 无效则恢复原基线环境；
+6. 基础设施错误单独标记，不伪装成“优化无效”；
+7. 无论优化是否有效，都形成实验记录和经验。
+
+### 2.3 一切结论可追溯
+
+性能数字必须能追溯到原始请求结果、评估配置、数据集版本、服务配置和日志。经验必须能追溯到产生它的实验，基线必须能追溯到前一版本和提案。
+
+## 3. 总体模块架构
+
+### 3.1 控制面
+
+**WorkflowEngine、FileMailbox 与各角色 Runtime**
+
+- 每个角色只有自己的持久化收件箱和独立未读游标；
+- WorkflowEngine 消费 Completion、Command、Event 和会话消息，执行固定状态迁移并产生出站消息；
+- MainAgentRuntime 消费 Action，负责用户交互、启动 subagent 和回答问题；
+- SubagentRuntime 消费任务与答案，返回问题或 Completion；
+- 事务边界、重试、超时和停止控制由 Python 固定实现；
+- 运行状态、邮箱历史与未读游标均持久化，支持进程重启；
+- 内环使用同一个 SE Agent Session，跨轮重新创建；
+- 人类指令由主 Agent 结构化后投递到 workflow 邮箱；
+- 不依赖具体模型、服务器或推理引擎，不存在 `next` 接口。
+
+**Policy Engine**
+
+首版提供固定策略，后续可替换：
+
+- 提案选择策略：默认选择优先级最高的一个；
+- 有效判定策略：精度门控、SLO 门控、QPS 提升；
+- 停止策略：达到目标、人停、达到最大轮数；
+- 评估预算：限制每轮中间评估次数和超时。
+
+### 3.2 Agent 面
+
+**MainAgentPort**
+
+- 收集工程、环境、场景、约束和目标；
+- 输出 Contract YAML；
+- 契约冻结后，主流程不再依赖自然语言解析。
+
+**SEAgentPort**
+
+- `analyze`：输入当前基线、prof、历史经验和上一轮上下文；
+- `propose`：输出多个结构化提案；
+- `develop`：同一个 Agent 实例继续开发，可申请中间评估；
+- `summarize`：分别输出执行经验与优化经验。
+
+**ExecAgentPort**
+
+- 将环境准备、服务启动、测试和 prof 采集任务转为受控执行计划；
+- 不直接决定评估结论；
+- 所有命令和产物通过执行后端留痕。
+
+### 3.3 执行面
+
+定义可插拔接口，而非在主流程里写死 vLLM 命令：
+
+- `EnvironmentProvider`：容器、依赖、数据集、资源锁；
+- `ServingBackend`：服务启动、健康检查、停止、配置与状态恢复；
+- `BenchmarkBackend`：aiperf 性能测试；
+- `AccuracyBackend`：evalscope 精度测试；
+- `ProfilerBackend`：单并发和临界多并发 prof；
+- `ArtifactStore`：日志、prof、评估原始结果和代码 diff。
+
+首版优先实现 vLLM 适配器；单机、多卡和多机通过不同 EnvironmentProvider 扩展，不改变 WorkflowEngine。
+
+### 3.4 数据面
+
+- Contract Store：冻结的立项 YAML；
+- Run Store：运行状态、实验、事件和停止信号；
+- Baseline Store：不可变基线版本及当前指针；
+- Knowledge Store：初始 skills 与本地经验；
+- Review Store：人评任务、时限和最终结论；
+- Git Publisher：只发布已接受经验；
+- Event Bus：向 CLI、Web UI 和其他订阅者广播过程事件。
+
+## 4. 状态机设计
+
+### 4.1 状态列表
+
+```text
+CREATED
+  -> INIT_ALIGNED
+  -> BASELINE_PREPARING
+  -> BASELINE_EVALUATING
+  -> BASELINE_PROFILING
+  -> INNER_ANALYZING
+  -> INNER_PROPOSING
+  -> INNER_DEVELOPING
+  -> INNER_EVALUATING
+  -> INNER_SUMMARIZING
+  -> OUTER_REVIEWING
+  -> INNER_ANALYZING / STOPPED
+```
+
+任何活动状态都可能进入：
+
+- `FAILED`：不可恢复错误；
+- `WAITING_RESOURCE`：资源暂不可用；
+- `STOPPED`：人工停止或达到目标。
+
+每个状态进入和离开时都持久化。恢复时根据已完成的幂等步骤继续，不依靠内存中的 Agent 文本判断进度。
+
+### 4.2 立项阶段
+
+1. 主 Agent 与人对齐并生成契约；
+2. 校验契约并冻结版本；
+3. Exec 创建环境；
+4. 安装软件、准备数据集、启动服务可并行；
+5. 固定评估器依次测试并发 1、4、8 及配置的后续并发；
+6. 如果某并发已违反约束，默认停止继续增加并发，可配置补测；
+7. 可选执行精度评估；
+8. 采集单并发 prof；
+9. 选择满足约束的最高并发采集多并发 prof；没有满足约束的并发时，使用最接近约束的已测并发并明确标记；
+10. 保存基线版本和完整环境指纹。
+
+### 4.3 内环阶段
+
+1. 创建本轮 SE Agent，并加载匹配的知识；
+2. 输入基线、prof、历史实验和未解决问题；
+3. 输出顶层分析及多个结构化提案；
+4. Python 策略选择一个提案；
+5. SE 声明该提案是否可能影响精度；
+6. 同一个 SE 实例开发，可申请有限次数的中间评估；
+7. 最终评估必须经固定 EvaluationPipeline；
+8. 根据结果更新基线或恢复环境；
+9. 有效时先采集新 prof，再原子提升基线；
+10. 总结执行经验和优化经验，二者分开存储。
+
+### 4.4 外环阶段
+
+1. 对经验和本轮证据做一致性检查；
+2. 经验立即写入项目本地知识库，状态为 `pending_review`；
+3. 创建带截止时间的 Review 任务；
+4. 在时间窗口内接受或拒绝；
+5. 超时只代表“允许下一轮”，不代表“人评通过”；
+6. 下一轮可检索 pending 经验，但必须看到其未评审标记；
+7. 只有 `accepted` 经验可以进入 Git；
+8. `rejected` 经验保留审计记录，不再参与检索；
+9. 外环结束后检查目标，再决定下一轮或停止。
+
+## 5. 立项契约设计
+
+示例仅定义结构，不限定具体服务器和版本：
+
+```yaml
+schema_version: 1
+project:
+  name: demo
+  workdir: /path/to/project
+environment:
+  servers: []
+  devices: []
+  weights: /path/to/weights
+  image: ""
+  topology: auto
+engine:
+  name: vllm
+  version: ""
+  config: {}
+scenario:
+  isl: 1024
+  osl: 128
+  average_prefix_cache: 0.0
+  dataset: ""
+  seed: 42
+constraints:
+  ttft_p50_ms: 100
+  tpot_p50_ms: 20
+target:
+  qps: 100
+evaluation:
+  concurrencies: [1, 4, 8]
+  warmup_requests: 8
+  repeats: 3
+  min_qps_improvement_ratio: 0.03
+  stop_after_slo_breach: true
+  accuracy:
+    enabled_by_default: false
+    min_score: null
+    max_drop_from_baseline: 0.01
+execution:
+  max_cycles: 20
+  max_intermediate_evaluations: 2
+  evaluation_timeout_seconds: 1800
+review:
+  window_seconds: 1800
+  poll_interval_seconds: 5
+knowledge:
+  local_dir: .rsi/knowledge
+  skill_dirs: []
+  shared_repository: ""
+```
+
+### 5.1 契约指纹
+
+保存两个指纹：
+
+- `comparability_fingerprint`：模型、权重、硬件、镜像、引擎、场景、数据集、约束和评估方法；
+- `run_policy_fingerprint`：循环次数、人评窗口等运行策略。
+
+可用卡或服务资源变化时，记录新的环境快照。影响可比性的变化必须开启新的 baseline lineage，禁止和旧基线直接比较。
+
+## 6. 固定评估流程设计
+
+### 6.1 输入与输出
+
+输入：冻结契约、当前服务、当前基线（可选）、是否强制精度评估。
+
+输出：
+
+- 各并发、各重复轮次的原始结果；
+- TTFT P50、TPOT P50、实际 QPS；
+- 最佳有效并发及 goodput；
+- 精度结果及是否执行；
+- 结果状态与机器可读原因；
+- 原始日志和产物引用。
+
+### 6.2 P50 计算
+
+- 由 Python 对原始请求样本计算 P50，不直接相信 Agent 或外部摘要；
+- 每个并发执行配置的重复次数；
+- 每轮结果独立保存，聚合策略首版采用中位数；
+- 同一提案与基线使用相同数据集、随机种子和请求分布。
+
+### 6.3 有效判定
+
+默认策略：
+
+```text
+measurement_valid
+AND accuracy_passed（如被要求）
+AND 至少一个并发满足 TTFT/TPOT P50 约束
+AND best_valid_qps >= baseline_best_valid_qps × (1 + 最小提升比例)
+```
+
+目标达成：
+
+```text
+至少一个并发满足全部硬约束
+AND best_valid_qps >= target.qps
+AND 必需的精度检查通过
+```
+
+结果分类：
+
+- `EFFECTIVE`：满足有效判定；
+- `INEFFECTIVE`：测量有效，但优化未达到接受条件；
+- `INVALID`：测量不完整、缺少必需的精度结果等；
+- `INFRA_ERROR`：服务、机器、工具或资源异常。
+
+初始基线即使未达到 SLO 也允许保存，它是后续比较起点，不代表目标达成。
+
+### 6.4 精度触发
+
+- SE 在提案中显式声明 `may_affect_accuracy`；
+- 量化、算子替换等提案应声明为 true；
+- true 时最终评估强制运行 evalscope，缺失结果则判为 INVALID；
+- 声明及理由进入审计记录；
+- 契约仍可配置始终执行，或人工强制补测；
+- 有历史基线精度时，检查最大允许下降；无基线精度时使用绝对最低分要求，若两者都没有，则记录结果但不虚构通过标准。
+
+## 7. 基线与回滚设计
+
+基线不是单个 QPS 数字，而是不可变快照：
+
+```text
+baseline_id / parent_id / lineage_id
+contract 与 comparability fingerprint
+代码版本、配置 diff、镜像和权重标识
+硬件与服务拓扑快照
+性能、精度与评估原始结果引用
+单并发及多并发 prof 引用
+来源 experiment_id / proposal_id
+后端恢复所需的 opaque state
+创建时间
+```
+
+Baselines 只追加版本，通过原子操作切换 `current` 指针。
+
+- 提案无效：恢复 promotion 前的后端状态；
+- prof 失败：保留实验结果和旧 current，记为 INFRA_ERROR；
+- 进程崩溃：根据 run state 和实验事务记录决定继续、回滚或人工介入；
+- 禁止在无效提案的环境上直接开始下一轮。
+
+## 8. Agent 与后端扩展契约
+
+### 8.1 SE 输入上下文
+
+每轮包含：
+
+- 冻结契约；
+- 当前及上一基线；
+- 顶层 prof 产物和可查询接口；
+- 最近实验及其有效/无效原因；
+- 检索到的 skills 和经验及其评审状态；
+- 本轮资源、时间和中间评估预算。
+
+### 8.2 提案结构
+
+```yaml
+title: ""
+rationale: ""
+expected_effect: ""
+priority: 1
+may_affect_accuracy: false
+accuracy_rationale: ""
+changes: {}
+validation_plan: ""
+rollback_hint: ""
+```
+
+`changes` 是后端解释的结构化数据，不是自由 shell。需要代码修改时，通过受控 Workspace 接口完成并保存 diff。
+
+### 8.3 插件边界
+
+框架通过注册表加载实现：
+
+- `rsi.agents`：SE/Main/Exec Agent；
+- `rsi.serving`：vLLM 等推理服务；
+- `rsi.benchmarks`：aiperf；
+- `rsi.accuracy`：evalscope；
+- `rsi.profilers`：不同 prof 工具；
+- `rsi.environments`：本地、SSH、容器及多机资源；
+- `rsi.storage`：产物和知识库扩展。
+
+插件只实现明确的数据接口，不重写主循环。
+
+## 9. 知识库、人评和 Git 门控
+
+### 9.1 知识分类
+
+**初始 skills**
+
+- 相对稳定的通用方法；
+- 只读、带版本；
+- 可包含 vLLM、性能分析和评估方法。
+
+**执行经验**
+
+- 环境准备、命令、工具使用、故障处理；
+- 重点记录“怎样可靠完成”。
+
+**优化经验**
+
+- 模型/硬件/引擎适用条件；
+- 提案、证据、有效或无效原因；
+- 重点记录“什么优化在什么条件下有效”。
+
+原始实验记录不可改写；经验是对记录的引用和总结。
+
+### 9.2 经验状态机
+
+```text
+draft -> pending_review -> accepted
+                      -> rejected
+```
+
+- pending：默认进入下一轮本地检索，明确显示未评审；
+- accepted：可检索、可发布 Git；
+- rejected：不可检索、不可发布，保留审计；
+- 超时不会把 pending 自动改成 accepted。
+
+GitPublisher 必须再次检查状态，不能仅依赖调用方承诺。发布操作只提交 accepted 项；push 与本地 commit 分离，避免误发外部仓库。
+
+### 9.3 多项目共享
+
+- 每条经验有唯一 ID、来源项目、适用条件和不可变内容版本；
+- 共享仓库只接收 accepted 经验；
+- 项目固定所使用的共享知识版本，显式更新，不因其他项目提交而自动改变当前运行；
+- 本地评审状态与共享内容分离；
+- 不依赖一个全局可变索引文件，减少多项目写入冲突。
+
+## 10. 可视化与审计设计
+
+采用 append-only Event Log，所有视图都是事件投影，不让 UI 直接修改内部状态。
+
+核心事件：
+
+```text
+run_started / stage_entered / stage_exited
+environment_task_started / environment_task_finished
+evaluation_started / request_metrics_ready / evaluation_finished
+profile_started / profile_finished
+analysis_ready / proposals_ready / proposal_selected
+development_progress / experiment_finished
+baseline_promoted / baseline_restored
+experience_created / review_requested / review_finished / review_timed_out
+stop_requested / run_stopped / run_failed
+```
+
+每个事件包含 run、cycle、stage、时间、关联对象 ID 和结构化 payload。
+
+首版视图：
+
+- 总流程及当前阶段；
+- 每步输入、动作、输出、耗时和状态；
+- 当前基线与目标差距；
+- 各提案及评估对比；
+- GPU、服务和任务状态；
+- 待人评、超时和 Git 发布资格；
+- 原始日志和产物链接。
+
+UI 只通过两个受控命令影响运行：提交 Review、请求 Stop。
+
+## 11. 建议运行目录
+
+```text
+.rsi/
+  runs/<run_id>/
+    contract.yaml
+    state.json
+    events.jsonl
+    report.html
+    STOP
+    experiments/<experiment_id>.json
+    reviews/<review_id>.json
+    baselines/
+      current.json
+      versions/<baseline_id>.json
+    artifacts/
+  knowledge/
+    experiences/<experience_id>.md
+    reviews/<experience_id>.json
+```
+
+知识 Markdown 保存给人阅读的内容，结构化元数据与实验引用由配套元数据维护。运行原始事件和经验文件分开，避免经验总结覆盖事实记录。
+
+## 12. vLLM 后端落地结构
+
+真实后端按以下顺序接入：
+
+1. `VLLMServingBackend`：配置生成、启动、健康检查、停止和恢复；
+2. `AIPerfBackend`：固定请求集、并发扫描、原始样本解析；
+3. `EvalScopeBackend`：精度任务及结果解析；
+4. `ProfilerBackend`：单/多并发采集及产物归档；
+5. `SSHDockerEnvironment`：远程命令、容器和资源锁；
+6. 多机拓扑 Provider：后续按同一接口扩展。
+
+环境信息暂不全并不阻碍框架设计；这些后端通过契约补齐配置，主流程不需要修改。
+
+## 13. 可靠性与安全边界
+
+- 每轮开发使用独立 workspace、分支或配置快照；
+- 远程命令通过受控 Runner，记录命令、退出码、stdout/stderr 和超时；
+- 评估期间获取资源锁，避免其他任务污染结果；
+- 每轮结束释放临时服务；异常时执行 best-effort cleanup；
+- 人停是协作式停止：在当前受控步骤的安全边界停止，必要时终止测试进程；
+- Agent 不能自行修改冻结契约、提高评估预算或发布 Git；
+- 所有文件写入采用临时文件加原子替换，避免中断留下半个状态。
+
+## 14. 实施分期与验收
+
+### 阶段 A：核心框架
+
+- Contract、状态机、Run/Experiment/Baseline 存储；
+- EvaluationPipeline 和 P50 判定；
+- SE/Exec/后端接口；
+- 本地经验、人评超时、Git 状态门控；
+- Event Log、CLI 和基础 HTML 报告；
+- Simulation 后端跑通完整流程。
+
+验收：模拟运行至少覆盖有效提案、无效提案回滚、精度强制评估、人评超时、拒绝后不可发布、达标停止和人停。
+
+### 阶段 B：真实单机 vLLM
+
+- 接入容器、服务、aiperf、prof；
+- 完成真实基线和一次端到端调优；
+- 校验环境指纹、产物和恢复能力。
+
+### 阶段 C：完整人评与共享知识
+
+- Review UI、GitPublisher、共享知识版本；
+- 多项目检索和适用条件过滤；
+- 经验撤回和审计。
+
+### 阶段 D：多机与高级策略
+
+- 多机资源、并行实验和调度；
+- 更丰富的提案选择与统计判定；
+- 更多推理引擎和 Prof 工具。
+
+## 15. 建议默认决策
+
+为避免框架过度发散，建议首版采用：
+
+1. 一轮只正式实验一个提案，不并行争抢评估资源；
+2. 无效提案必须恢复环境后再进入下一轮；
+3. 新基线提升与新 prof 采集构成一个事务；
+4. 人评超时只放行循环，不放行 Git；
+5. pending 经验可在本项目下一轮使用，但不自动共享；
+6. 初始有效策略使用“P50 硬约束 + goodput 提升”，后续再扩展其他策略；
+7. 状态、事件、实验和基线先使用本地文件持久化，接口保留数据库实现空间；
+8. 先用 Simulation 验证控制框架，再接真实 vLLM，避免把流程错误和环境错误混在一起。
+
+## 16. 模块详细设计
+
+### 16.1 模块分层与依赖规则
+
+系统划分为五层：
+
+| 层 | 模块 | 主要职责 |
+|---|---|---|
+| 接入层 | CLI、Web、人评接口 | 接收用户命令、展示状态，不包含业务判定 |
+| 控制层 | Orchestration | 状态机、循环、实验事务、恢复、预算 |
+| 领域层 | Evaluation、Baseline、Knowledge、Review | 固定评估和核心领域规则 |
+| 端口层 | Agents、Execution、Storage Ports | 定义可替换能力的抽象接口 |
+| 适配层 | vLLM、Simulation、SSH、Git、本地文件 | 实现端口，不修改主流程 |
+
+依赖规则：
+
+1. Domain 不依赖任何适配器、CLI 或 Web；
+2. WorkflowEngine 只依赖 Domain 和 Ports；
+3. Evaluation 不依赖 vLLM、aiperf 的具体命令；
+4. 适配器可以依赖 Ports 和 Domain，不得反向控制 WorkflowEngine；
+5. UI 只读取投影并提交命令，不能直接修改 Baseline、Experience 或 Run State；
+6. 模块之间通过结构化对象交互，不通过自然语言文本传递关键状态。
+
+### 16.2 建议 Python 工程结构
+
+以下是逻辑模块边界，首版可以合并部分文件，但不应合并职责：
+
+```text
+src/rsi/
+  domain/
+    models.py             # 跨模块领域对象与 ID
+    states.py             # Run/Experiment/Review 状态
+    errors.py             # 领域错误分类
+  contract/
+    models.py             # 立项契约模型
+    loader.py             # YAML 加载与 schema 校验
+    fingerprint.py        # 可比性与运行策略指纹
+  orchestration/
+    runner.py             # 主状态机和内外环
+    transitions.py        # 合法状态迁移
+    experiment.py         # 实验事务
+    recovery.py           #  checkpoint 恢复和异常协调
+    policies.py           # 提案选择、停止和预算策略
+  agents/
+    ports.py              # Main/SE/Exec Agent 抽象
+    context.py            # Agent 输入上下文
+    session.py            # SE 会话生命周期和持久化
+  execution/
+    ports.py              # 环境、服务、命令和工作区接口
+    executor.py           # 受控执行、并行准备和超时
+    resources.py          # GPU/服务器资源锁
+    workspace.py          # 实验工作区和快照
+  evaluation/
+    pipeline.py           # 固定评估入口
+    sweep.py              # 并发扫描和重复测试
+    metrics.py            # P50、QPS 和聚合计算
+    decision.py           # 有效性与达标判定
+    models.py             # 请求样本和评估结果
+  baselines/
+    models.py             # Baseline 与环境快照
+    repository.py         # 不可变版本和 current 指针
+    service.py            # 提升、回滚和 lineage 管理
+  profiling/
+    service.py            # prof 采集流程
+    selector.py           # 单并发和临界多并发选择
+  knowledge/
+    models.py             # Skill、Experience、适用条件
+    service.py            # 经验生成后入库和检索
+    store.py              # 本地 Markdown 与元数据存储
+    retrieval.py          # 项目、引擎、硬件和状态过滤
+  review/
+    models.py             # ReviewTask 与结论
+    service.py            # 时间窗口、接受、拒绝和超时
+    git_publisher.py      # accepted 状态的 Git 门控
+  artifacts/
+    ports.py              # 产物存储抽象
+    local.py              # 本地产物实现
+    manifest.py           # 日志、prof、diff 的清单和校验
+  events/
+    models.py             # 标准事件与序号
+    recorder.py           # 追加事件和持久化
+    bus.py                # 订阅和广播隔离
+  visualization/
+    projector.py          # 事件到运行视图的投影
+    html.py               # 静态/实时 HTML 报告
+    console.py            # CLI 进度显示
+  plugins/
+    registry.py           # 插件注册和解析
+    loader.py             # entry point 动态加载
+    compatibility.py      # 插件 API 版本检查
+  adapters/
+    simulation/           # 可控模拟后端
+    vllm/                 # vLLM、aiperf、evalscope、prof
+    ssh/                  # SSH 与 Docker 环境
+    local/                # 本地文件、状态和 Git
+  cli.py                  # run/resume/stop/review/publish/show
+```
+
+### 16.3 Domain：公共领域模型模块
+
+**职责**
+
+定义跨模块传递的稳定对象，不承载远程命令、文件格式或 UI 逻辑。
+
+**核心对象**
+
+- `RunContext`：一次完整运行；
+- `CycleContext`：一轮内环和外环；
+- `Experiment`：一次正式提案实验；
+- `Proposal`：结构化优化提案；
+- `EvaluationResult`：固定评估器输出；
+- `Baseline`：不可变基线；
+- `Experience`：执行或优化经验；
+- `ReviewTask`：带截止时间的人评任务；
+- `ArtifactRef`：日志、prof、diff 等产物引用。
+
+**统一 ID 关系**
+
+```text
+run_id
+  └─ cycle_id
+      └─ experiment_id
+          ├─ evaluation_id
+          ├─ profile_id
+          ├─ candidate_baseline_id
+          └─ experience_id
+              └─ review_id
+```
+
+所有模块通过这些 ID 关联，禁止复制一份无法同步的状态。例如 ReviewTask 只引用 experience_id，不复制经验正文。
+
+### 16.4 Contract：立项契约模块
+
+**入口**
+
+- `load_and_validate(path)`；
+- `freeze(contract)`；
+- `comparability_fingerprint(contract, environment)`；
+- `validate_transition(old_contract, new_contract)`。
+
+**职责**
+
+- YAML schema 和跨字段校验；
+- 默认参数补全；
+- 契约冻结及版本迁移；
+- 判断两次评估是否可比；
+- 区分目标/约束变化与运行策略变化。
+
+**不负责**
+
+- 启动服务；
+- 解析 Agent 自然语言；
+- 判断提案是否有效。
+
+### 16.5 Orchestration：流程控制模块
+
+这是唯一允许决定完整生命周期迁移的模块，但它不主动调用 Agent。
+
+**核心组件**
+
+`WorkflowEngine`
+
+- 被动消费 Completion、Command 和需要影响流程的 Event；
+- 决定立项、基线、内环、外环和停止的状态迁移；
+- 只在状态实际变化时产生新的出站消息，空闲时不重复派发任务；
+- 在每个步骤前后保存 checkpoint；
+- 调用 Evaluation、Baseline、Knowledge、Review 的确定性领域逻辑；
+- 处理人停、人评超时和最大轮数；
+- 不负责读取邮箱、调度角色或转发普通问答。
+
+**Agent 执行与调度（非核心）**
+
+- 各角色自行决定常驻循环、事件唤醒或单次执行；
+- 角色实现自行决定如何处理 Action、如何回答问题和是否请求用户；
+- 主 Agent 与 subagent 的问答可直接写入对方邮箱，无需经过 workflow；
+- 核心只保证消息可靠投递、格式校验和 workflow 状态迁移。
+
+`FileMailbox`
+
+- 每个角色使用 append-only `inbox.jsonl` 和原子更新的 `read_cursor.json`；
+- 支持 nowait、wait、timeout、peek、history 和 unread_count；
+- 以 message_id 在目标邮箱内去重；
+- 使用操作系统文件锁协调多个进程，进程退出自动释放锁。
+
+`StateMachine`
+
+- 定义合法迁移；
+- 拒绝非法迁移，例如未评估直接提升基线；
+- 保存迁移原因和关联对象 ID。
+
+`ExperimentTransaction`
+
+- 固定 `begin -> develop -> evaluate -> profile -> commit/rollback`；
+- 只允许最终评估触发 commit；
+- 中间评估只返回数据，不改变 current baseline；
+- 记录回滚是否成功。
+
+`RecoveryManager`
+
+- 根据 checkpoint 和事务状态恢复；
+- 重建 Agent Session 上下文；
+- 区分可重试、需回滚和需人工介入的错误。
+
+`PolicyEngine`
+
+- 从多个提案中选择一个；
+- 限制每轮中间评估次数；
+- 判断达标、人停和最大轮数；
+- 策略可替换，但调用时机由 WorkflowEngine 固定。
+
+### 16.6 Agents：业务层参考接口（非通用内核）
+
+以下只是 RSI 业务实现可选的 Session 约束，不是核心框架要求，也不要求角色继承特定基类。
+
+**参考接口**
+
+```python
+class SEAgentSession(Protocol):
+    def analyze(self, context: AnalysisContext) -> Analysis: ...
+    def propose(self, analysis: Analysis) -> list[Proposal]: ...
+    def develop(
+        self,
+        context: DevelopmentContext,
+        evaluator: IntermediateEvaluator,
+    ) -> DevelopmentResult: ...
+    def summarize(self, context: SummaryContext) -> ExperiencePair: ...
+```
+
+**会话规则**
+
+- 每轮由 `SEAgentFactory` 创建一个 Session；
+- 分析、提案、开发和总结使用同一 Session；
+- 外环结束后 Session 关闭；
+- Session 的消息、工具调用和关键结论持久化；
+- 崩溃恢复时通过持久化记录重建上下文，不依赖进程内记忆。
+
+**IntermediateEvaluator**
+
+- 是正式 EvaluationPipeline 的受限代理；
+- 消耗本轮评估预算；
+- 返回与正式评估相同的数据结构；
+- 明确标记 `intermediate=true`；
+- 无 Baseline 提升权限。
+
+### 16.7 Execution：受控执行模块
+
+**端口拆分**
+
+```python
+EnvironmentProvider  # 容器、依赖、数据集、资源
+ServingBackend       # 启动、健康检查、配置、停止、恢复
+BenchmarkBackend     # 返回原始请求样本
+AccuracyBackend      # 返回精度原始结果
+ProfilerBackend      # 返回 prof 产物
+CommandRunner        # 本地/远程命令与日志
+Workspace            # 代码和配置快照、diff、恢复
+```
+
+**ExecutionFacade**
+
+向 WorkflowEngine 提供较粗粒度操作，内部处理：
+
+- 安装软件、准备数据集、启动服务并行；
+- 服务健康检查和启动超时；
+- 评估期间资源独占；
+- 命令、退出码和日志留痕；
+- 失败清理与后端状态恢复。
+
+**边界**
+
+BenchmarkBackend 只返回样本，不返回“有效”；ServingBackend 只返回服务状态，不返回“达标”。
+
+### 16.8 Evaluation：固定评估模块
+
+**内部流水线**
+
+```text
+EvaluationRequest
+  -> SweepRunner
+  -> BenchmarkBackend（原始样本）
+  -> MetricCalculator（P50/QPS）
+  -> AccuracyGate（按提案风险触发）
+  -> DecisionPolicy（有效/无效/达标）
+  -> EvaluationResult
+```
+
+**核心接口**
+
+```python
+class EvaluationPipeline:
+    def evaluate(self, request: EvaluationRequest) -> EvaluationResult: ...
+```
+
+**组件职责**
+
+- `SweepRunner`：并发顺序、重复次数、SLO breach 后停止；
+- `MetricCalculator`：唯一允许计算正式 P50 和聚合 QPS 的位置；
+- `AccuracyGate`：根据 SE 声明、契约和人工强制标记决定是否必须测试；
+- `DecisionPolicy`：纯函数，不访问远程环境；
+- `EvaluationResult`：同时保存机器结论和原始证据引用。
+
+**结果分类**
+
+`EFFECTIVE / INEFFECTIVE / INVALID / INFRA_ERROR`，并附原因码，例如：
+
+- `QPS_IMPROVEMENT_TOO_SMALL`；
+- `TTFT_P50_EXCEEDED`；
+- `ACCURACY_REQUIRED_BUT_MISSING`；
+- `ACCURACY_REGRESSION`；
+- `BENCHMARK_INCOMPLETE`；
+- `BACKEND_UNAVAILABLE`。
+
+### 16.9 Baseline：基线管理模块
+
+**核心接口**
+
+- `create_initial(evaluation, profiles, environment)`；
+- `promote(candidate, evaluation, profiles)`；
+- `restore(baseline_id)`；
+- `get_current(lineage_id)`；
+- `assert_comparable(left, right)`。
+
+**提升顺序**
+
+```text
+锁定 current
+  -> 校验候选实验从 current 派生
+  -> 校验 EFFECTIVE
+  -> 校验 prof 和必需产物完整
+  -> 写入新不可变 Baseline
+  -> 原子切换 current
+  -> 记录 baseline_promoted
+  -> 解锁
+```
+
+如果写入或 prof 失败，旧 current 保持不变。多进程运行时，BaselineRepository 需要锁和 compare-and-swap 能力。
+
+### 16.10 Profiling：Prof 采集模块
+
+**职责**
+
+- 采集单并发 prof；
+- 从评估结果中选择临界多并发；
+- 管理服务端和客户端采集同步；
+- 保存产物 manifest、参数、时间范围和环境指纹；
+- 将 prof 与产生它的 baseline/evaluation 绑定。
+
+**边界**
+
+Profiler 不选择优化提案，也不决定采集结果是否“有效”；它只保证产物完整性与关联关系。
+
+### 16.11 Knowledge：知识库模块
+
+**核心接口**
+
+- `append_experience(pair, experiment_ref)`；
+- `retrieve(query, allowed_statuses)`；
+- `mark_reviewed(experience_id, decision)`；
+- `load_skills(skill_refs)`。
+
+**检索条件**
+
+- 项目和共享范围；
+- 引擎、模型、硬件和场景；
+- 执行经验或优化经验；
+- pending/accepted/rejected 状态；
+- 知识版本和适用条件。
+
+**返回内容**
+
+不仅返回正文，还返回来源实验、有效/无效结果、评审状态和适用条件，防止 SE 把无效经验误当成推荐实践。
+
+### 16.12 Review：人评与 Git 发布模块
+
+**ReviewService**
+
+- `request(experience_ids, window)`；
+- `wait_until_decided_or_timeout(review_id)`；
+- `accept(review_id, reviewer, comment)`；
+- `reject(review_id, reviewer, comment)`；
+- `list_pending()`。
+
+**状态约束**
+
+- 超时只返回 `REVIEW_TIMEOUT`，不修改经验为 accepted；
+- 接受和拒绝记录 reviewer、时间和评论；
+- 拒绝后 Knowledge 检索立即排除；
+- 已被后续实验引用的 pending 经验若被拒绝，不删除历史，只增加审计事件。
+
+**GitPublisher**
+
+- 独立检查经验当前状态；
+- 非 accepted 一律拒绝；
+- 只复制不可变经验版本及元数据；
+- commit 和 push 分开；
+- 发布结果写回 publication 记录，不改写原始实验。
+
+### 16.13 Artifacts：产物管理模块
+
+**管理对象**
+
+- aiperf/evalscope 原始输出；
+- 请求级指标样本；
+- 服务和 Agent 日志；
+- 代码 patch、配置快照；
+- prof 文件；
+- 经验 Markdown 和发布元数据。
+
+**ArtifactRef 字段**
+
+`artifact_id / kind / uri / checksum / media_type / created_at / producer_id / metadata`。
+
+大型 prof 不必存入 Run Store，Run Store 只保存引用和完整性信息。
+
+### 16.14 Events：事件与审计模块
+
+**EventRecorder**
+
+- 为事件分配单调递增序号；
+- 先持久化，再向订阅者广播；
+- 订阅者异常不能中断主流程；
+- 支持按 run、cycle、experiment 和时间查询。
+
+**事件分类**
+
+- 生命周期事件；
+- 执行任务事件；
+- 评估和 prof 事件；
+- 提案和开发事件；
+- 基线事务事件；
+- 知识、人评和 Git 事件；
+- 停止和异常事件。
+
+关键业务写操作同时记录结构化事件，避免 UI 通过扫描日志猜状态。
+
+### 16.15 Visualization：可视化模块
+
+**RunProjector**
+
+将 Run State 与 Event Log 转为统一 `RunView`：
+
+- 当前阶段与进度；
+- 每步时间线和产物；
+- 当前基线、目标和差距；
+- 提案对比；
+- 经验、人评和发布状态；
+- 资源与服务状态。
+
+**ConsoleRenderer / HtmlRenderer / WebAPI**
+
+均消费同一个 RunView，避免三种界面各自实现业务逻辑。首版 HTML 与 CLI 共用投影，Web 实时推送作为后续增强。
+
+### 16.16 Plugins：插件管理模块
+
+**插件描述**
+
+每个插件声明：
+
+- 名称、类型和版本；
+- 支持的框架 API 版本；
+- 实现的端口；
+- 配置 schema；
+- 所需能力和权限；
+- 是否支持恢复、并发及多机。
+
+**加载规则**
+
+- 测试后端和真实后端使用同一注册路径；
+- 启动时校验 API 和配置；
+- 缺少能力时提前失败，例如后端不支持恢复却声明事务实验；
+- 不在 WorkflowEngine 中通过 `if engine == "vllm"` 分支扩展功能。
+
+### 16.17 一次内环的模块交互关系
+
+```text
+WorkflowEngine 状态变化 -> 返回 Action，由调用方投递到目标邮箱
+目标角色自行读取并处理 Action
+任意 subagent -> 直接投递 question 到所选回答者邮箱（可选，多次）
+回答者 -> 直接投递 answer 到原 subagent 邮箱
+任务执行者 -> 投递 Completion 到 workflow 邮箱
+外部调度者读取 workflow 邮箱并调用 WorkflowEngine
+WorkflowEngine -> MetricCalculator / DecisionPolicy
+WorkflowEngine -> Baseline / Knowledge / Review 状态迁移
+WorkflowEngine -> 返回下一 Action 或 Stop，由调用方投递
+```
+
+以上角色处理仅是一种业务实现示例，不属于核心。核心只规定消息和状态接口；workflow 内的状态迁移由 EventRecorder 留痕，UI 不参与调用链。
+
+### 16.18 首版模块裁剪建议
+
+**必须完整实现**
+
+- Contract；
+- Orchestration 与 ExperimentTransaction；
+- Evaluation；
+- Baseline；
+- Knowledge 与 Review 状态规则；
+- Events。
+
+CLI、HTML Projection、Simulation 和角色 Runtime 都是可选外围实现，不属于核心交付。
+
+**只定义端口并提供最小实现**
+
+- Agent Session 持久化；
+- ArtifactStore；
+- PluginRegistry；
+- GitPublisher；
+- ResourceLock。
+
+**首版不展开**
+
+- 多机调度；
+- 复杂 Web 推送；
+- 向量知识检索；
+- 多提案并行；
+- 多种统计判定策略。
+
+这样首版代码量可控，但评估、基线、人评和执行边界不会在后续扩展时被推翻。
+
+## 17. 核心交互协议与策略模式
+
+本节是核心控制方向的最终定义：所有角色通过文件邮箱交换消息，不存在 `next`。邮箱负责持久化投递和未读游标，策略负责格式校验，workflow 只处理影响流程的消息。角色会话、问答路由和执行循环均由外部实现。
+
+### 17.1 统一消息信封
+
+Action、Completion、Command、Event、TaskMessage 和 Direct 使用相同的信封字段。Direct 用于 `sendmsg.py --context` 这类自由上下文。传输层只校验通用信封，具体 payload 格式由消费者按 `message_type + payload_version` 校验：
+
+```yaml
+protocol_version: rsi.message.v1.0
+message_id: 01...             # 当前消息唯一 ID
+kind: ACTION                  # ACTION/COMPLETION/COMMAND/EVENT/TASK_MESSAGE/DIRECT
+message_type: subagent.task   # 可扩展的信息类型
+payload_version: 1
+run_id: run-...
+task_id: task-...             # 控制消息可为空
+session_id: se-cycle-1...     # 非会话消息可为空
+correlation_id: null          # 回答问题时引用 question message_id
+causation_id: null            # 导致当前消息的上一条消息
+sequence: 1                   # 会话内单调递增，非会话消息可为空
+state_version: 4              # Action/Completion 用于乐观并发控制
+actor: workflow               # 任意发送者标识，不限制角色集合
+recipient: mainAgent
+created_at: 2026-12-08T10:00:00Z
+status: null                  # Completion 使用 succeeded/failed/cancelled
+payload: {}
+artifacts: []
+extensions: {}                # 超时、优先级、幂等键、追踪等扩展信息
+```
+
+通用约束：
+
+- `message_id` 全局唯一；相同 ID 和相同内容重复投递会去重，相同 ID 携带不同内容会被拒绝；
+- `protocol_version` 管信封兼容，`payload_version` 管业务负载兼容；
+- 同一协议主版本的新增可选字段由旧进程保留并忽略，更高主版本显式拒绝；
+- `message_type + payload_version` 定位消费者侧交互策略；传输层不要求加载该策略；
+- `correlation_id` 建立请求/响应关系；
+- `causation_id` 建立审计链，标准 handler 输出必须引用输入消息；
+- `task_id + session_id + sequence` 可供业务层关联和排序会话，核心不规定具体问答流程；
+- payload 必须是 JSON 对象；消息默认最大 1 MiB，二进制和大型数据通过 `ArtifactRef` 引用；
+- `ArtifactRef` 最小结构为 `kind + uri`，可附 `media_type / sha256 / size_bytes / extensions`；
+- 消费者不识别的类型或 payload 版本必须显式报错，并可按永久失败进入死信。
+
+### 17.2 Python 给主 Agent 的 Action
+
+用户对齐示例：
+
+```yaml
+kind: ACTION
+message_type: user.interaction
+payload_version: 1
+payload:
+  interaction_kind: project.alignment
+  title: 对齐立项信息
+  questions:
+    - field: environment.weights
+      label: 模型权重位置
+      required: true
+  contract_draft: {}
+  response_type: project.alignment.answer
+```
+
+Subagent 任务示例：
+
+```yaml
+kind: ACTION
+message_type: subagent.task
+payload_version: 1
+task_id: task-analyze-1
+session_id: se-cycle-1
+payload:
+  role: SE
+  operation: analyze
+  objective: 分析当前基线和 prof
+  inputs:
+    baseline_id: base-1
+    prof_refs: []
+  output_type: se.analysis
+  allowed_tools: [prof.read, knowledge.search]
+  budget:
+    max_questions: 5
+    timeout_seconds: 1800
+```
+
+### 17.3 主 Agent 提交 Completion
+
+```yaml
+kind: COMPLETION
+message_type: subagent.task
+payload_version: 1
+correlation_id: 原Action message_id
+task_id: task-analyze-1
+session_id: se-cycle-1
+state_version: 原Action state_version
+status: succeeded
+payload:
+  output:
+    summary: 顶层分析结论
+    evidence_refs: []
+  session_closed: false
+```
+
+workflow 只有在 task、session、state version 和 payload schema 都匹配时才消费 Completion。相同 `message_id` 的重复提交不重复迁移，而是重放该输入对应的持久化出站消息；稳定出站 ID 保证重放不会重复投递。
+
+### 17.4 Subagent 向主 Agent 提问
+
+```yaml
+kind: TASK_MESSAGE
+message_type: subagent.question
+payload_version: 1
+task_id: task-develop-1
+session_id: se-cycle-1
+sequence: 3
+actor: se
+recipient: mainAgent
+payload:
+  question_kind: missing_context
+  target: mainAgent           # mainAgent 或 user
+  question: 当前服务是否允许重启？
+  context_refs: []
+  response_type: service.restart.answer
+  response_schema:
+    required: [allowed]
+    properties:
+      allowed: boolean
+      reason: string
+```
+
+主 Agent 回答：
+
+```yaml
+kind: TASK_MESSAGE
+message_type: subagent.answer
+payload_version: 1
+task_id: task-develop-1
+session_id: se-cycle-1
+sequence: 4
+correlation_id: 原question message_id
+actor: mainAgent
+recipient: se
+payload:
+  answer:
+    allowed: false
+    reason: 当前正在执行正式评估
+  source: mainAgent           # mainAgent 或 user
+  answer_refs: []
+```
+
+`target` 和 `source` 都是开放字符串。一种业务实现可以让主 Agent 在 `target=user` 时先向用户提问，再回复 subagent；也可以采用其他路由。核心不设置 WAITING_ANSWER 状态，也不阻止任务完成，这些规则由具体业务流程自行实现。
+
+### 17.5 人类流程指令
+
+```yaml
+kind: COMMAND
+message_type: run.stop
+payload_version: 1
+actor: user
+recipient: workflow
+payload:
+  reason: 人工停止
+  cancel_running_task: true
+extensions:
+  idempotency_key: user-stop-20261208-01
+```
+
+首版命令类型包括 `run.stop`、`run.pause`、`run.resume`、`environment.change`、`target.change` 和 `review.submit`。命令直接写入 workflow 邮箱，停止无需等待长任务自然完成。
+
+### 17.6 两层策略模式
+
+**PayloadStrategy：信息格式策略**
+
+```python
+class InteractionStrategy(Protocol):
+    message_type: str
+    payload_version: int
+
+    def validate(self, message: MessageEnvelope) -> None: ...
+    def normalize(self, message: MessageEnvelope) -> MessageEnvelope: ...
+```
+
+负责不同信息类型、版本和 Action/Completion/TaskMessage 的校验及规范化。新增 `review.experience`、`environment.confirm` 等类型只注册新策略，不修改信封和状态机。
+
+**角色处理策略（非核心）**
+
+具体角色可以自行实现 ActionHandler、QuestionResolver 或其他策略，但这些属于角色实现或业务流程插件，不进入文件邮箱与协议内核。核心不要求角色采用特定类名、继承关系或消息循环。
+
+`response_schema` 只是问答消息的可选格式元数据；是否执行跨消息的关联校验、何时允许完成任务，由具体业务流程决定，不通过核心 ConversationService 固化。
+
+### 17.7 注册与版本兼容
+
+- 内置策略与外部插件都通过 `InteractionRegistry` 注册；
+- 传输层不调用 `InteractionRegistry`；只有理解消息类型的消费者才做严格 payload 校验；
+- 插件加载是显式选项 `default_registry(load_plugins=True)`，默认不加载环境中的任意 entry point；
+- 相同类型和版本默认禁止覆盖；
+- 旧版本策略可并存，由 `payload_version` 选择；
+- 角色侧处理策略与 InteractionStrategy 解耦，同一 `user.interaction` 可以承载多种用户信息格式；
+- 核心状态机通过统一 `handle(message) -> list[MessageEnvelope]` 入口按 `kind` 路由，不暴露不断增长的公开处理方法。
+
+### 17.8 文件邮箱布局与可靠消费
+
+```text
+.rsi/mailbox/
+  <namespace>/             # 可选；按项目或环境隔离，不按 run_id 隔离
+    mainAgent/
+      inbox.jsonl          # 只追加的 MessageEnvelope，每行一条
+      read_cursor.json     # position + byte offset + 乱序已确认 ID，原子替换
+      index/<bucket>.jsonl # message_id → 内容 sha256 的去重索引，按 ID 哈希分 256 桶
+      attempts.json        # 未读消息的处理次数和最近错误
+      dead_letter.jsonl    # 永久失败消息、原因、handler、attempt、rejected_at
+      handler.log          # detached handler 的标准输出与错误
+      .mailbox.lock        # 操作系统文件锁
+    workflow/
+      ...
+```
+
+`FileMailbox` 提供明确的消费语义：
+
+```python
+send(message) -> bool
+peek(role, limit=None, wait=False, timeout=None, run_id=None, on_invalid="dead_letter")
+consume(role, limit=None, wait=False, timeout=None, run_id=None, on_invalid="dead_letter")
+acknowledge(role, message_id) -> None
+record_attempt(role, message_id, error=None) -> int
+reject(role, message_id | None, reason, handler=None) -> DeadLetter
+rebuild_index(role) -> int
+```
+
+**游标与性能**
+
+- 游标同时记录记录序号 `position` 和字节偏移 `offset`；读取未读消息时直接 `seek(offset)`，不再反序列化整个 `inbox.jsonl`。
+- `wait` 轮询先比较 `inbox.jsonl` 的文件大小，未增长时直接休眠，不取锁也不读文件。
+- `send` 的去重不再扫描全部历史消息，而是查询按 `message_id` 哈希分桶的小索引；索引丢失或损坏时自动从 inbox 重建，也可显式 `rebuild_index(role)`。
+- 旧版只含 `position` 的游标文件会被自动换算成 offset，无需迁移脚本。
+- 压测逐请求样本、prof、大段上下文等大 payload 必须走 `artifacts` 引用，禁止塞进信封（默认单条上限 1 MiB）。
+
+**消费语义**
+
+- `peek` 不移动游标，是可靠处理的标准入口；`consume` 读取即推进，只适合允许丢失的简单读取。
+- 可靠角色采用 `peek(limit=1) → process → send outbound → ack`。
+- 可重试失败不 ack，消息留在队首；永久失败使用 `reject` 进入死信并推进游标。
+- 读路径逐条解析：坏记录（非法信封或损坏 JSON）默认写入死信并推进游标，不再让整批读取失败；`on_invalid="raise"` 保留严格模式，抛出 `InvalidMessageError`。
+- 坏记录只有在它之前没有被保留的未读消息时才会被死信，避免跳过尚未消费的有效消息。
+- `run_id` 过滤只返回指定 run 的未读消息且不推进游标，用于多 run 共用邮箱时避免串台。
+- 确认顺序：**同一 run 内必须按邮箱顺序确认**（保证因果序），**不同 run 之间允许乱序确认**，这样一个停滞的 run 不会堵住另一个 run；乱序确认记录在游标的 `acked` 列表中。
+- 重复确认已处理的消息是幂等空操作。
+- 同一邮箱的 `message_id` 去重；同 ID 不同内容会报错，不静默覆盖。
+- namespace 是项目/环境隔离维度；同一项目的多个 run 仍共享角色邮箱，由信封 `run_id` 区分。
+
+**角色名规则**
+
+协议层与邮箱层共用 `validate_role_name`：允许 Unicode 字母、数字、下划线、点和连字符（中文角色名可用），拒绝空串、超过 128 字符、路径分隔符、控制字符、首尾点以及 Windows 保留设备名。信封的 `actor` 与 `recipient` 必须非空；`recipient` 额外允许广播标记 `*`（只用于状态事件，不会投递给邮箱）。
+
+命令示例：
+
+```bash
+python sendmsg.py --to mainAgent --context "请说明当前运行状态"
+python sendmsg.py --file envelope.json
+cat envelope.json | python sendmsg.py --file -
+python readmsg.py mainAgent nowait --limit 1          # 默认 peek，不推进游标
+python readmsg.py mainAgent wait --limit 1 --timeout 30
+python readmsg.py mainAgent nowait --run-id run-1     # 只看某个 run
+python readmsg.py mainAgent nowait --consume          # 读取即推进
+python readmsg.py mainAgent nowait --strict           # 遇坏记录直接失败
+python ackmsg.py mainAgent <message_id>
+python ackmsg.py mainAgent <message_id> --reject --reason "invalid payload"
+python ackmsg.py mainAgent --reject-head --reason "invalid envelope"
+```
+
+`readmsg` 默认 peek，读取不会推进游标，因此读到消息后崩溃不会丢消息；需要「读即消费」时显式传 `--consume`。默认容错模式下被死信的坏记录会在 stderr 报告 `evicted_invalid` 数量和死信文件路径。
+
+结构化文件模式只按信封 `recipient` 投递；同时传 `--to` 时必须与信封一致，不允许静默路由覆盖。
+
+### 17.9 角色调度边界
+
+核心不提供角色消息循环。每个角色可以独立选择常驻轮询、阻塞读取、事件唤醒或由人工触发；这些差异不会改变消息格式、邮箱布局或 workflow 的状态迁移接口。
+
+主 Agent 不读取 workflow 状态文件，workflow 不读取 subagent 进程内存。问题、答案和 Completion 全部通过邮箱传输；普通问答可以点对点发送，只有需要改变流程状态的消息才发送给 workflow。
+
+当前 RSI 业务流程需要协调者、执行者和优化者三类能力，但具体邮箱名称由契约配置，不绑定固定角色：
+
+```yaml
+roles:
+  coordinator: mainAgent
+  executor: EXEC
+  optimizer: SE
+```
+
+这些名称可以替换为任意合法邮箱标识。更多角色通过消息类型和业务流程扩展，不需要修改 FileMailbox 或 MessageEnvelope。
+
+### 17.10 统一消息总线与落盘后的 handler 触发
+
+所有发送路径（CLI、`sendmsg.py`、handler 出站、workflow 投递）统一经过 `MessageBus`。核心只有一条发送语义：**先落盘，再按接收方完整名字查询注册表并触发**。注册表以完整接收方名字为 key，不根据名称是否包含 `Agent` 推断，也不在发送命令中写死 workflow：
+
+```json
+{
+  "version": 2,
+  "handlers": {
+    "workflow": {
+      "entrypoint": "rsi.workflow_handler:handle",
+      "settings": {
+        "runs_root": ".rsi/runs",
+        "knowledge_root": ".rsi/knowledge",
+        "load_plugins": false
+      },
+      "timeout": 300,
+      "max_attempts": 5,
+      "mode": "sync"
+    }
+  }
+}
+```
+
+默认配置文件为项目根目录的 `handlers.json`，可通过 `--handlers <path>` 替换。配置是 `version: 2`，只接受 `package.module:function` 形式的 `entrypoint`、`settings` 对象、正数 `timeout`、正整数 `max_attempts`（默认 5）和 `mode`（`sync` 默认 / `detached`）；`version: 1` 的旧 `module/args` 配置视为无效。
+
+未注册接收方只接收持久化消息，由外部 Agent 或其他消费者自行读取；已注册接收方由 `python -m rsi.handler_worker` 启动一次性进程。`sync` 模式下发送端等待该进程退出，因此能报告处理失败，但不意味着 handler 常驻。
+
+**长耗时执行器用 `detached`**：压测、构建、evalscope 这类可能超过 `timeout` 的模块应注册为 `mode: detached`。发送端立即返回（`triggered=true`、`reason=detached`），worker 在后台运行并把输出写入 `<role>/handler.log`。邮箱仍然持久：detached worker 崩溃时消息保持未读，下一次发送到该接收方会重新触发。毫秒级状态流转模块（如 `WorkflowEngine`）应保持 `sync`，这样发送方能立刻拿到处理结果。
+
+#### 标准 handler 契约
+
+handler 只负责业务，不负责消费、ack 或投递：
+
+```python
+def handle(message: MessageEnvelope, context: HandlerContext) -> HandlerResult:
+    ...
+    return HandlerResult(outbound=[context.outbound(item, key="0:SE:action")])
+```
+
+- `HandlerResult.disposition` 取 `ack` / `retry` / `reject`；`reject` 必须带 `reason`，消息进入死信。
+- 抛出 `PermanentMessageError` 等价于 reject；其他异常等价于 retry，消息保持未读。
+- `HandlerContext` 提供 `bus`、`mailbox`、`recipient`、`source`、`settings`、`config_file`、`attempt`。
+- `context.outbound(message, key)` 生成重放稳定的出站消息：`message_id = sha256(source.message_id + key)`，`causation_id` 指向来源，`created_at` 继承来源，并写入 `extensions.handler_key`。worker 会校验这三点，绕过 `context.outbound` 构造的出站消息会被拒绝。
+- 稳定 ID 让 handler 重试或重复输入时出站消息可被邮箱去重，从而实现至少一次投递下的幂等。
+
+#### 处理语义
+
+```text
+MessageBus.send
+  -> FileMailbox.send（校验信封 + append + fsync）
+  -> 按 recipient 完整名字查 PostSendRegistry（懒加载）
+  -> 未注册：仅投递，返回 reason=recipient_not_registered
+  -> 已注册：启动 rsi.handler_worker
+       -> 持文件锁 peek(limit=1)
+       -> record_attempt
+       -> entrypoint handle(message, context)
+       -> 校验稳定 outbound -> MessageBus 发送
+       -> ack / retry / reject（reject 写 dead_letter.jsonl）
+       -> 队列清空后退出
+```
+
+- 注册表懒加载：即使 `handlers.json` 无效，消息也已落盘，发送方收到 `DeliveryError` 但 `delivered=true`，消息不会丢。
+- 同一邮箱的 invocation 由操作系统文件锁串行化；后到的触发会等待，已进入 worker 的循环会清空当前未读消息。
+- 调用链通过 `RSI_ACTIVE_RECIPIENTS` 传递活动接收方集合，避免自我调用或循环调用造成死锁；祖先 worker 会继续处理后来到达的消息。
+- handler 失败时 worker 返回非零，消息保持未读且 `attempts.json` 记录尝试次数；同一文件重发不会重复追加，却会再次触发处理。
+- 超过 `max_attempts` 的消息自动写入死信并推进游标，队头毒消息不会无限阻塞后续消息（包括人工急停指令）。
+- 非法信封或损坏 JSON 由邮箱读取时自动死信，worker 不需要特殊处理。
+- 该机制只负责非驻留 Python handler 的触发，不注册或调度 Agent 角色，也不规定 Agent 如何循环。
+
+#### 明确不实现：async handler
+
+当前版本只支持同步一次性 worker（`sync`）和后台一次性 worker（`detached`）。真正的 async handler 需要持久化 dispatch 状态与 reconcile 机制来保证崩溃恢复后的投递语义，留待后续版本设计，不在首版范围内。
+
+#### 已知边界
+
+- **单消费者假设**：邮箱没有租约或认领机制，两个消费者同时 `peek` 同一角色会拿到同一批消息。RSI 当前是「一个角色一个消费者」，若将来需要多消费者竞争同一邮箱，需要补充 claim/lease 设计。
+- **无身份边界**：`sendmsg.py --from` 可以任意填写，能执行 shell 的角色可以伪造 `actor` 或直接改写 `.rsi/mailbox/`。早期内部信任模式下可接受；若将来要求「评估不可被优化者绕过」，需要在邮箱层引入权限或令牌，或把 workflow 邮箱放到受控通道后面。
+- **急停没有独立优先通道**：人工 `run.stop` 仍走普通队列。`max_attempts` 保证了队头毒消息会在有限次尝试后被死信，因此阻塞是有界的；若需要即时抢占，需要为控制指令单独设计控制邮箱。
+- **去重索引是「先 inbox 后 index」**：进程在两次 fsync 之间崩溃时，索引可能缺少一条记录，此时重发同一 `message_id` 会追加重复消息。稳定输出 ID 与 workflow 的响应重放保证重复消息不会造成重复状态迁移；需要严格去重时调用 `rebuild_index(role)`。
+
+## 18. 核心首版实现映射
+
+当前实现聚焦核心框架，不包含真实 vLLM 远程适配器：
+
+| 实现文件 | 对应模块 |
+|---|---|
+| `src/rsi/messages.py` | 角色无关的统一信封、协议版本兼容、ArtifactRef、角色名规则、InteractionStrategy、InteractionRegistry |
+| `src/rsi/mailbox.py` | 任意名称邮箱、namespace、offset 游标、分桶去重索引、peek/consume、limit、run 过滤、ack/reject、attempt、死信 |
+| `src/rsi/handler.py` | 标准 handler 契约：HandlerResult、HandlerContext、stable_message_id |
+| `src/rsi/post_send.py` | MessageBus 统一发送门面、PostSendRegistry 注册表、DeliveryReceipt、sync/detached 触发 |
+| `src/rsi/handler_worker.py` | 一次性通用 worker：持锁、消费、校验出站、投递、ack/retry/reject、max_attempts 兜底 |
+| `src/rsi/workflow.py` | 统一 `handle(message) -> list[MessageEnvelope]`、RSI 状态迁移、重复输入重放 |
+| `src/rsi/workflow_handler.py` | workflow 的标准 handler entrypoint，settings 解析相对路径 |
+| `src/rsi/state.py` | 内存/文件 Repository、原子状态、响应重放记录、读路径持锁、操作系统文件锁和事件 |
+| `src/rsi/evaluation.py` | 原始样本 P50、精度门控、有效与达标判定 |
+| `src/rsi/knowledge.py` | 经验 Markdown、人评状态和 GitPublisher |
+| `src/rsi/report.py` | 可选的运行状态和事件 HTML 投影 |
+| `src/rsi/cli.py` | create/command/review/publish/show/report 管理入口（无 process，统一走 MessageBus） |
+| `src/rsi/message_cli.py` | readmsg / sendmsg / ackmsg 的 argparse 实现 |
+| `handlers.json` | 接收方完整名字到 entrypoint/settings/timeout 的 v2 注册配置 |
+| `readmsg.py` / `sendmsg.py` / `ackmsg.py` | 独立邮箱读取、发送与处理确认入口 |
+| `schemas/message.schema.json` | 跨进程、跨语言消息信封 JSON Schema |
+| `examples/messages/` | 可选的 subagent 问题与回答格式样例 |
+
+创建运行并投递第一条 Action：
+
+```bash
+python run_rsi.py create --contract examples/project.yaml
+```
+
+外部角色只需执行 `readmsg.py` 与 `sendmsg.py`，不需要导入 workflow：
+
+```text
+workflow 投递 Action -> 接收角色自行读取并处理
+任意角色提问 -> 直接写入目标角色邮箱 -> 目标角色直接回复
+任务 Completion -> workflow 邮箱 -> 按名字启动已注册的 handler entrypoint 消费
+```
+
+新增一种信息格式只需：
+
+1. 定义 `message_type` 和 `payload_version`；
+2. 实现或声明一个 `InteractionStrategy`；
+3. 注册到 `InteractionRegistry`（默认 `default_registry(load_plugins=False)`，插件需显式开启）；
+4. 由需要使用该消息的角色或业务流程实现处理逻辑。
+
+核心不注册 Agent 角色的业务处理函数，不保存额外问答副本，也不要求新增角色修改协议或邮箱代码。非驻留 Python handler 只通过接收方名字注册 entrypoint，与消息格式策略相互独立。
+
+当前 YAML 解析器是无第三方依赖的安全子集，支持立项契约所需的映射、列表、标量和 JSON；复杂 YAML 特性应通过后续替换完整解析器扩展，不影响核心协议。
+
+---
+
+## 19. 简化路线设计共识（2026-12-08 对齐基线）
+
+本节汇总当前已对齐的简化路线核心架构、高内聚/低耦合模块边界、起步与基线流程，以及单实验留痕规范。未在本节明确对齐的后续阶段（内环详细步骤、外环详细流转、SE Agent 实现、可视化等）暂不预设实现细节。
+
+### 19.1 总体路线与演进预留
+
+- **主干闭环**：`立项 → [内环 → 外环] 循环 → 停止`。
+- **核心角色与目标**：核心优化角色为 **SE**，核心优化目标为**单卡 QPS**（在 TTFT / TPOT 等约束内）。
+- **向重型治理演进的 3 个预留口子**：
+  1. 正式评估只认冻结产物（快照/目录留痕）；
+  2. 每步状态与关键事件原子落盘；
+  3. **初始基线（`baseline`）与当前最优（`champion`）分开保存**，不覆盖初始参照。
+
+### 19.2 所有 Agent 的统一结构（两块前置）
+
+每个 Agent 的前置上下文严格分成两块，且**每个角色只维护一份 `SKILL.md`**（不碎拆为多个子 skill）：
+
+1. **知识库（只读参考，不驱动动作）**：静态背景、工具/协议用法、领域知识与历史经验。
+   - 公共知识层全角色共享：`skills/shared/rsi-messaging/SKILL.md`（`msg` 邮箱收发与信封规范）、`skills/shared/rsi-overview/SKILL.md`（RSI 全局背景概览）。
+   - 完整 RSI 业务主流程可以作为只读背景放入知识库供沟通/答疑参考，**严禁**写入主 Agent 的「自己的业务流程」。
+2. **自己的业务流程（行为边界）**：只定义本角色「收到什么消息/任务做什么动作、回传什么结果」。
+
+### 19.3 职责边界与通信铁律
+
+- **流程控制权独占于 Python `workflow`**：阶段流转、契约固化、有效判定、基线（`champion`）更新、停止条件全归 `workflow`。
+- **主 Agent 业务无关**：不定义也不推进业务阶段，只做人机交互代理、subAgent 调度与生命周期管理、人类即时干预转 `COMMAND` 的协调网关。
+- **两条通信铁律**：
+  1. **调用任何非驻留 Python 模块（`workflow` / `eval` / `experience` 等）** → 统一走 **`msg` 文件邮箱 + `handlers.json` v2 注册**（短耗时状态流转/经验落盘用 `mode: "sync"`；长耗时压测/精度/prof 用 `mode: "detached"`，详见 §17.10）；
+  2. **`MainAgent ↔ subAgent` 交互** → 直接交互，**不走 `msg` 系统**。
+
+### 19.4 核心模块高内聚 / 低耦合分工（零直接 import）
+
+**核心原则：谁的数据谁管，模块间只通过 `msg` 接口协作，不互相 import 内部存储或读写对方内部文件。**
+
+| 模块 | 类型 | 唯一核心职责 | 明确不管什么 |
+|---|---|---|---|
+| **`workflow`** | Python 模块（`sync`） | 管宏观状态流转、保存 `contract.yaml`、分配实验号、派发任务、做有效/达标裁决、维护初始基线与 `champion`、管停止条件 | 不碰 `eval_env.yaml`（也不透传给 `EXEC`）、不直接读写 `experiences/*.md`、不管压测怎么跑 |
+| **`eval`** | Python 模块（`detached`） | 自管测压环境配置 `eval_env.yaml`（提供 `eval.env_save` / `eval.env_get` 等 `msg` 接口）；**严格作为场景无关的原子执行器**，按调用方显式传入的参数（端口、具体并发、`ISL/OSL/APC`、数据集、输出目录）执行单次 `perf`（`aiperf`）/ `accuracy`（`evalscope`）/ `prof` 并返回实测结果 | **不读 `contract.yaml`**、不管测试场景与并发探测策略、不做「有效/达标/更新基线」业务裁决（确保后续随时补测指定并发或换场景不受限） |
+| **`experience`** | Python 模块（`sync`） | 统一接收任意角色/阶段发来的经验（执行经验、优化经验等按 `kind` 分目录落盘 Markdown），提供查询检索与评审状态变更（`experience.submit / list / review`），作为外环输入；默认当次循环自动加入，除非人评明确拒绝 | 不管经验是谁在哪一步产生的，不参与流程状态机决策；谁有经验谁直接发 `msg` 给 `experience` |
+| **`eval_init-agent`** | subAgent | 一次性准备 `eval` 所需的测压端环境：问清用户测压端问题、备容器、装 `aiperf` 与 `evalscope`、准备数据集并实测核验 → **直接发 `msg`（`eval.env_save`）给 `eval` 保存**；有执行坑发 `msg` 给 `experience`；向 `MainAgent` 回报就绪 | 不管被测推理服务、不管业务调优目标 |
+| **`exec-agent`** | subAgent | 管被测推理服务侧现场落地与留痕：向 `experience` 查历史执行避坑 → 按单实验目录规范建目录并启停被测服务 → **掌握测试场景与探测策略**（如基线从 `1 → 4 → 8 → ...` 探至超约束、按契约/可选确定精度数据集、挑单并发与贴近约束多并发）并显式传参依次发 `msg` 调 `eval` → 写 `RESULT.md`，有坑发 `msg` 给 `experience` → 回报 `MainAgent` | 不管 `aiperf`/`evalscope` 内部实现、不管 `eval_env.yaml` 结构、不裁决全局基线是否更新 |
+
+- **不设 `tools/` 脚本库**：可复用的评估与采集动作统一收口进 Python `eval` 模块，不额外维护散落工具库。
+
+### 19.5 已对齐的起步与基线流程（先串行）
+
+1. **`SELECT_WORKDIR`（确定工作目录）**
+   - `workflow` 发起 `user.interaction`，主 Agent 问用户复用已有目录（`existing`）还是新建目录（`new`）。
+2. **`ALIGN_CONTRACT`（SE 对齐并保存契约）**
+   - 主 Agent 拉起 **SE subAgent**（前置 = `SE 知识库 + 对齐流程`）：若为 `existing` 目录先查看目录已有内容与已有 `contract.yaml`（只对齐缺项，不从头重来），若为 `new` 目录则从头开始；有未对齐项时经主 Agent 与人类对齐，完成后将结构化契约回传 `workflow` 固化为 `<workdir>/contract.yaml`。
+   - **立项契约覆盖 SE 所需全部核心项**：
+     - 目标与口径：`scenario(isl / osl / average_prefix_cache / dataset / seed)`、`constraints(ttft_ms / tpot_ms / percentile)`、`target(qps_per_card)`；
+     - 优化与精度边界：`optimization(allowed_surfaces / allow_lossy / allow_spec_decode / forbidden)`、`accuracy(enabled / dataset / max_drop)`；
+     - 工程与环境入口：`project(name / code_path)`、`environment(servers / devices / weights / image / extra_assets)`、`engine(name / version / start_cmd / config)`；
+     - 运行控制与备注：`execution(max_cycles)`、`notes`、`extra`。
+   - 机器可自行探测的硬件/模型细节开局不问用户。
+3. **`EVAL_INIT`（准备测压端环境，串行）**
+   - 拉起 `eval_init-agent` 检查/准备测压端容器、`aiperf`、`evalscope` 和测试数据集，验证通过后直接发 `eval.env_save` 给 `eval` 持久化 `<workdir>/eval_env.yaml`。
+4. **`BASELINE`（基线测试与采 prof，串行）**
+   - `workflow` 分配 `exp0`（`base_exp_dir = None`），拉起 `EXEC Agent` 建目录、启动被测推理服务，按基线策略依次调 `eval`：
+     - 性能：从并发 `1 → 4 → 8` 起步，未超约束则继续往上探直至首次超过约束；
+     - 精度：`contract.accuracy.enabled = true` 时必测，否则可选（卡空余时可测）；数据集优先取契约指定，若需测但未配置则经 `MainAgent` 向用户确认，不自编；
+     - prof：采集单并发（`c=1`）和贴近约束条件的多并发 prof。
+   - `EXEC` 完成 `RESULT.md` 留痕并回报 `MainAgent` → `workflow` 校验并记录基线；达标则停，否则准备进入后续内环。
+
+### 19.6 单实验目录与留痕规范（`EXEC` 遵循）
+
+每次基线或实验必须独占一个独立目录，命名为 `exp<N>_<YYYYMMDD>_<关键参数或拓扑>`（如 `exp0_20261208_baseline`、`exp7_20261113_rate084_c8`）：
+
+```text
+exp<N>_<日期>_<关键标签>/
+├── RESULT.md | REPORT.md   # 口径、指标表、结论、作废项、遗留项
+├── cmd/                    # 启动脚本（如 start_p / start_d / start_proxy）与调用记录
+├── aiperf/                 # 压测原始输出
+├── log/                    # 服务日志（启动前必须先 mkdir -p log）
+├── prof/                   # torch_npu / device prof 产物
+├── hostprof/               # service_host_profiling 的 *.jsonl
+├── parse/                  # 合并解析中间产物
+└── result/                 # 汇总表与精度输出
+```
+
+- **启动前必 `mkdir -p log`**：避免目录不存在导致外层重定向静默失败（表现为「没日志没进程」）。
+- **启动脚本继承**：基线实验（`exp0`）无前序参考实验，直接新建 `cmd/`；后续基于当前基准的新实验，**必须完整拷贝基准实验的 `cmd/` 目录到新实验目录下再针对性修改**，防止遗漏既有优化。
+- **结论版本化**：被推翻的旧数字必须在 `RESULT.md` 中显式声明作废（如 `696 ms 作废`、`29.9% → 40.31% 修正`），不留模糊数字。
+- **交接文档增量更新**：所有交接文档统一放 `handover/` 且文件名带时间戳，新实验补进已有交接文档对应章节，不每轮新建孤立文档。
+
+
+### 19.7 模块边界的代码落地（2026-12-08 高内聚/低耦合审查后）
+
+审查确认三个业务模块已做到零互相 import，但存在 5 处耦合/内聚问题，已全部收敛：
+
+| 问题 | 落地方式 |
+|---|---|
+| `engine.py` 混入 74 行指标计算与判定 | 新增 `src/rsi/flow/judge.py`，只放纯函数：`percentile` / `metric_value` / `device_count` / `qps_per_card` / `missing_profiles` / `summarize_runs`。`engine.py` 只调用它做状态分支，已删除 `math` / `median` import（646 → 569 行） |
+| `eval.perf` 输出与 `workflow` 输入字段断层，靠 LLM 转抄数字 | `run_perf` 新增 `device_count` 参数，产出固定字段的 `measured` 记录（`concurrency` / `qps_total` / `qps_per_card` / `ttft_ms` / `tpot_ms` / `ttft_source` / `tpot_source` / `extracted` / `extract_error`），同时落盘 `<exp_dir>/aiperf/c<N>/measured.json`。`workflow` 的 `output.runs` 直接透传 `results[].measured`，中间不再有 LLM 改写数字 |
+| `eval` 越界创建服务侧 `cmd/`、`log/` | `ensure_experiment_layout` 只建 `aiperf / prof / hostprof / parse / result`；`cmd/` 与 `log/` 归属 `exec-agent` |
+| 原子写抄 4 份、`deep_merge` 抄 2 份、回复信封构造抄 2 份 | 新增 `src/rsi/flow/common.py`：`atomic_write` / `deep_merge` / `reply_envelope` / `require_non_empty`。该模块不 import 任何业务模块，复用它不产生耦合 |
+| 模块邮箱名硬编码在 engine | `eval_module` / `experience_module` 进入 `state.roles`，`create_and_start()` 与 `python -m rsi.flow start` 均可覆盖 |
+
+**`eval` 的提取契约（不编造数字）**
+
+`extract_measured()` 从 `metrics.json`（聚合值）与 `profile_export.jsonl`（逐请求样本）按 `eval_env.tools.perf_metrics_map` 提取；样本优先于聚合值。任一指标定位失败时 `extracted=false` 并写明 `extract_error`，`raw_metrics` 保留原样，绝不补默认值。`perf_latency_scale` 用于把提取值换算成毫秒。
+
+**`experience` 去重索引**
+
+`submit()` 的 `source_message_id` 幂等改为查 `<workdir>/experiences/.source_index.json`（原子写 + 独立 `.lock` 文件）；索引丢失或损坏时自动全量扫描并自我修复，另提供 `python -m rsi.flow.experience rebuild-index`。损坏的 `.md` 不再让 `list()` / `find_by_source_message()` 整体抛异常。
+
+**`workflow` 侧的判定边界**
+
+`judge.summarize_runs()` 对坏数据不抛异常，而是返回 `INVALID` 并给出定位到具体条目的原因（如 `BENCHMARK_INCOMPLETE:run[0]:...`），由 `engine` 决定置 `FAILED`。profile 完整性同样由 `judge.missing_profiles()` 判定。
+
+---
+
+## 20. 外环设计（经验治理与人评，2026-12-09 已评审定稿；一、二期已实现）
+
+> 状态：**一期、二期已实现**（`experience` / `judge` / `engine` / `driver` / `contract` + skills 约定 + `tests/test_outer_loop.py` 20 项）；三期（流程改进类的 skills patch 落盘）未做。实现细节与偏差见 §20.9。
+> 前置说明：「红藤设计」在本仓库、历史会话与资料库中均未检索到，本节按需求点名的四个指标（命中率、引用→采纳率、误用率、过期条目）自行定义。若红藤有既定公式或阈值，以红藤为准，需回改本节。评审决策见 §20.7。
+
+### 20.1 定位与三条硬边界
+
+外环只做**经验治理**：把内环产生的经验变成「可信、可检索、会退休」的资产。它不参与内环判定——不改基线、不改 `champion`、不决定停止条件。
+
+职责落点（不新增模块）：
+
+| 谁 | 管什么 |
+|---|---|
+| `experience` 模块 | 经验数据、结构化、指标累计、裁决落库、提升与回退 |
+| `workflow` | 何时触发人评、人评窗口计时、把实验终态的采纳结果回灌经验 |
+| `judge`（纯函数） | 四个指标与退休建议的计算，不做 I/O |
+
+三条硬边界：
+
+1. **流程改进类经验不得自动改 skills**：只能生成 skills 修改提案，人评通过才落盘；人评超时**永远不**自动应用（改的是 subAgent 的行为边界）。
+2. **超时 = 项目内可用，但绝不提升（写死）**：超时后条目在项目内照常检索、照常复用，只是永远不进 hongteng 共享库（沿用 §9.2「超时不会把 pending 自动改成 accepted」）。这条不随 `review.auto_project_accept` 取值改变。
+3. **引用必须显式声明**：agent 回执必须带 `cited_experiences`；未声明的实验不计入任何指标，不猜、不按时间邻近归因。
+
+### 20.2 三类经验
+
+| `kind` | 名称 | 谁产生 | 应用方式 | 门控 |
+|---|---|---|---|---|
+| `process` | 流程改进经验 | SE 或任意 agent 发现流程本身有问题 | 生成 **skills 修改提案**（改 `skills/transaction/*` 或 `skills/knowledge/*`）→ 人评 accept → 落 hongteng 仓库 | 最严：必须人评，不接受超时默认 |
+| `execution` | 执行改进经验 | 基线 / 实验 / 环境准备 agent 在开发、启动、测试推理框架中反复踩的坑 | 经验条目，检索注入到 `baseline` / `init-eval-env` / `develop-experiment` / `wrap-up` | 项目内含未评，全部可检索复用；共享需 accept |
+| `optimization` | 调优经验 | SE 与实验 agent 的模型调优结论 | 经验条目，SE 规划与复盘时检索 | 项目内含未评，全部可检索复用；共享需 accept |
+
+`kind` 校验从现在的 `^[a-z][a-z0-9_-]*$` 收紧为枚举 `{process, execution, optimization}`，其他值直接拒（避免库里出现无法归类的条目）。
+
+**项目内检索范围（三类一致，含执行类）**：`accepted`、`pending_review`、超时后的 `project_accepted` 一律在项目内可检索、可复用——**执行类也一样，不再只给 `accepted`**。只有 `rejected` 与 `retired` 不进检索。放宽后的配套要求：返回条目带 `unreviewed` 标记、未评条目排在已评之后，skill 里要求 agent 对未评条目「先验证再用，不当结论」。
+
+### 20.3 预处理（监控与退休）
+
+**触发**：① 每个实验进入终态后自动跑一次（只处理本轮新增 + 全部未评）；② 人类手动触发时对全量未评跑一次。
+
+**五步**：
+
+1. **结构化**：把自由文本补齐为经验卡字段——`conclusion`（结论）/ `reason`（原因）/ `evidence`（证据，指向 `RESULT.md`、日志、测试记录）/ `applies_when`（适用条件）/ `not_applies_when`（不适用条件）/ `source`（来源 run/exp/role）/ `owner`（责任人）/ `valid_until`（有效期）。**缺的字段标 `incomplete`，绝不编造**。
+2. **去重合并**：同 `kind` + 适用条件相同 + 标题/标签相似 → 合并为一条，保留来源列表，防止库只增不减。
+3. **冲突检测**：与已有 accepted 条目结论相反 → 标 `conflict`，人评必须显式裁决（保留新的 / 保留旧的 / 两条并存并写清适用条件）。
+4. **指标计算**（纯函数放 `judge`，**按 `kind` 分别统计**，三类都算）：
+
+   | 指标 | 定义 | 用途 |
+   |---|---|---|
+   | 命中率 | 命中条目的检索次数 ÷ 检索总次数 | 长期偏低 → 覆盖有缺口，要补条目而不是改措辞 |
+   | 引用→采纳率 | 引用该条且实验被 `ADOPT` 的次数 ÷ 引用次数 | 调优类主指标；执行类作辅助（见下） |
+   | 同类故障复发率 | 引用该条后，同类故障再次发生的次数 ÷ 引用次数 | **执行类主指标**：衡量「这条避坑经验是否真的挡住了坑」 |
+   | 误用率 | 被**显式标记**误用的引用次数 ÷ 引用次数 | 超阈值 → 建议退休或收窄适用条件 |
+   | 过期条目 | 超过 `valid_until` 未复核，或适用条件与当前契约（引擎版本 / 硬件 / 场景）不再匹配 | 进复核队列，不直接删 |
+
+   **执行类的采纳率会被优化本身好坏污染**：一条执行经验被引用后实验仍 `REJECT`，往往是优化本身无效，而不是经验错。所以执行类以「同类故障复发率」为主指标，采纳率照算但只作辅助，不单独用来触发退休。
+
+   **「引用后失败」单列为弱信号，不等于误用**：实验失败可能是实现问题而非经验错误；误用只认显式标记（`experience.misuse`），避免把噪声算成经验错误。
+
+5. **退休建议**：命中高但采纳低、误用超阈值、或已过期 → 建议 `retire`，交人评确认。**退休是归档不是删除**，保留可追溯与可恢复。
+
+**采集要求（当前完全没有，需新增）**：
+
+- `experience.list` 每次调用记一条检索事件（查询条件 + 命中 id 列表）→ 命中率；
+- agent 回执**必须**带 `cited_experiences: [experience_id]`（`wrap_up` / `plan_round` / `review_round` / `develop_experiment`）→ 引用；字段缺失**不阻塞流程**，只在 SE 复盘时提示「本轮有 N 个实验未声明引用」；
+- `experience.misuse` 事件（agent 或人标记某条不适用 / 误导）→ 误用；
+- workflow 在实验终态把 `compare` 判定（`ADOPT` / `REJECT`）与该实验的 `cited_experiences` 一起回灌 `experience` → 引用→采纳率；
+- 执行类另需故障归类：agent 收尾时对本次踩到的坑打 `failure_tag`（可复用经验条目的 tag），用于算同类故障复发率。
+
+### 20.4 人评
+
+- **自动触发**：每个实验进入终态（`_finish_work`）后，workflow 发一条 `user.interaction`（`interaction_kind = "experience.review"`）给 `mainAgent`，携带「本轮新增 + 全部未评」的预处理摘要（结构化结果、冲突、指标、退休建议）。
+- **手动触发**：人类随时可让主 Agent 发 `COMMAND experience.review.request`，加载**全部**未评经验（不受本轮范围限制）。
+- **裁决**：`accept` / `reject` / `retire` / `edit`（改内容后 accept）。
+- **窗口**：契约新增 `review` 段——`window_seconds`（人评窗口，默认 `1800`）与 `auto_project_accept`（超时是否项目内可用，默认 `true`）。超时 → 条目在项目内可检索可复用，但**写死永不提升**到 hongteng 库。
+- **幂等**：按 `review_id + decision` 去重，重复提交不重复迁移。
+
+### 20.5 两个库与状态机
+
+- **项目经验库** `<workdir>/experiences/`：当前项目立即可用。**含未评条目**（`pending_review` 与超时后的 `project_accepted`），三类 `kind` 一律可检索、可复用；只有 `rejected` / `retired` 不进检索。
+- **hongteng 经验库**：共享库，只收 `accepted`；项目固定引用其版本，不因其他项目提交而自动改变当前运行（沿用 §9.3）。位置定为 `skills/knowledge/experience-library/`，后续如需跨仓库共享再换独立 git 仓。
+
+```text
+submitted ──预处理──▶ pending_review ──accept──▶ accepted ──提升──▶ hongteng 经验库
+                          │
+                          ├──reject───▶ rejected   （项目经验库回退，不再检索）
+                          ├──retire───▶ retired    （归档，不检索，可恢复）
+                          ├──edit─────▶ pending_review（改后重走人评）
+                          └──超时─────▶ project_accepted（项目内可用，不提升）
+```
+
+状态拆成两个维度，避免一个 `status` 混两件事：**项目内可见性**（`project_visible`）与 **共享状态**（`shared_status`）。项目内检索只看前者，提升只看后者。
+
+### 20.6 接口增量（`experience` 模块）
+
+| 消息 | 变化 | 说明 |
+|---|---|---|
+| `experience.submit` | 收紧 | `kind` 限三类；新增结构化字段（可缺，缺则 `incomplete`） |
+| `experience.list` | 扩展 | 默认返回项目内可见的全部（含未评），条目带 `unreviewed` 标记、已评在前；记检索事件 |
+| `experience.preprocess` | 新增 | 返回评审包：结构化结果、去重合并、冲突、指标、退休建议 |
+| `experience.cite` | 新增 | 登记引用（`run_id` / `exp_id` / `role` / `experience_ids`）；agent 回执必须带 `cited_experiences`，缺失不阻塞 |
+| `experience.misuse` | 新增 | 标记误用（`experience_id` + `reason`） |
+| `experience.review` | 扩展 | 裁决从 accept/reject 扩为 accept/reject/retire/edit，并执行提升或回退 |
+| `experience.review.request` | 新增 | 人类手动触发全量未评 |
+| `experience.metrics` | 新增 | 返回四指标快照（按 `kind` / 条目） |
+
+### 20.7 评审决策（2026-12-09 全部已定）
+
+- **hongteng 经验库位置**：`skills/knowledge/experience-library/`（本仓库共享库）；后续如需跨仓库共享再换独立 git 仓，接口不变。
+- **流程改进类的落盘粒度**：段落级 patch + 保留原文，便于人评对比；不做整文件替换。
+- **误用只认显式标记**：误用率只统计 `experience.misuse`，「引用后失败」单列为弱信号（避免把实现问题算成经验错误）。
+- **`cited_experiences` 要**：agent 回执必须声明本轮实际引用了哪些 `experience_id`（检索命中 ≠ 引用，所以必须显式）。缺失不阻塞流程，只在 SE 复盘时提示。
+- **超时写死「不提升」**：超时 = 项目内可检索可复用，永不进共享库；不随 `review.auto_project_accept` 改变。
+- **检索范围放宽到三类一致（含执行类）**：未评条目在项目内默认带上并复用，不再只给 `accepted`；评过的（`accepted`）才提升到 hongteng 库。配套：返回带 `unreviewed` 标记、未评排在已评之后、skill 要求「先验证再用」。
+- **执行类也要看采纳率**：指标按 `kind` 分别统计，三类都算引用→采纳率；执行类另加「同类故障复发率」为主指标（采纳率对执行类会被优化本身好坏污染，只作辅助）。
+- **契约新增 `review` 段**：`window_seconds`（默认 1800）+ `auto_project_accept`（默认 true）。
+
+### 20.8 分期
+
+- **一期**：三类 `kind` + 结构化字段 + 人评触发 / 超时 / 回退 + 两库分离（**不含指标**）。✅ 已实现
+- **二期**：引用登记 + 四指标 + 退休建议。✅ 已实现
+- **三期**：流程改进类的 skills patch 提案与落盘流程。⬜ 未做（`process` 类经验现在只存提案并标 `patch_pending`）
+
+### 20.9 实现记录（2026-12-09）
+
+**落在哪**
+
+| 位置 | 内容 |
+|---|---|
+| `flow/contract.py` | `review` 段：`window_seconds`（1800）、`auto_project_accept`（true）+ 四个退休阈值 |
+| `flow/judge.py` | 纯函数：`hit_rate` / `adoption_stats` / `recurrence_stats` / `misuse_stats` / `citation_declaration_stats` / `is_expired` / `condition_mismatch` / `similarity` / `duplicate_candidates` / `conflict_candidates` / `entry_metrics` / `retire_suggestion` / `experience_metrics` / `review_thresholds` |
+| `flow/experience.py` | 三类 `kind`、结构化字段 + `incomplete`、五态状态机 + `project_visible` / `shared_status`、检索/引用/误用事件（append-only jsonl）、`preprocess` / `metrics` / `review`（accept/reject/retire/edit）/ `expire_reviews`、共享库提升与回退、CLI |
+| `flow/engine.py` | 引用采集与回灌、实验终态触发 `experience.cite` + `experience.preprocess`、人评通知（EVENT，不需回执）、窗口超时、`experience.review` / `experience.review.request` 命令、`citation_report` 给 SE 复盘 |
+| `flow/driver.py` | `review_due_run_ids`：人评窗口到期时叫醒 workflow（**包括已结束的 run**） |
+| `handlers.json` | `experience.settings.experience_library = skills/knowledge/experience-library` |
+| `skills/**` | 检索范围改为项目内可见（含未评，先验证再用）、各事务回执必须带 `cited_experiences`、收尾带 `failure_tags`、主 Agent 人评事件与命令 |
+
+**与设计的偏差 / 需要知道的实现选择**
+
+1. **阈值也进了契约 `review` 段**（`min_citations`、`misuse_retire_threshold`、`adoption_retire_threshold`、`recurrence_retire_threshold`）——设计只写了两个字段；按「门槛在契约里、不写死在技能里」的既有约定补的。
+2. **冲突检测是启发式候选，不判定「相反」**：同 `kind` + 主题相似 + 结论文本不同 → 标 `conflict` 并写明 `detection: heuristic`，由人评显式裁决。不做语义判定，避免编造。
+3. **条件过期只比对结构化条件**（`metadata.conditions` 的 engine / engine_version / scenario / hardware）；自由文本 `applies_when` 不解析。
+4. **共享库路径未配置时 `accept` 不提升**，回执 `promotion_skipped` 明确报 `library_root_not_configured`（避免测试或误配把文件写进仓库）。提升是**写副本**，回退（reject / retire / edit）只改副本状态，**从不删除**。
+5. **外环调用带 `outer` 标记**：回执照样按 `call_id` 认领，但**不阻塞**阶段推进、停止判定与后续实验；人评通知是 EVENT（不需要 COMPLETION），裁决走 workflow 的 COMMAND。
+6. **同时只保留一个 open 的人评窗口**：后续实验终态的评审包会并入同一个 `review_id`（发 `experience.review.updated`），不重置 deadline。
+7. **评审包落盘**：`experiences/.reviews/<review_id>.json` 存完整包，消息里只带摘要 + `detail_path`（邮箱单条上限 1 MiB）。
+8. **引用声明不阻塞流程**：缺失只在 `citation_report` 里报给 SE 复盘；`experience.cite` 以 `source_message_id`（无则 `run_id:exp_id:role`）幂等。
+9. **超时永不提升是写死的**：`expire_reviews` 只在项目内改状态（`project_accepted` 或仅打 `review_expired` 标记），`shared_status` 恒为 `project_only`，与 `auto_project_accept` 无关。
+10. **已知边界**：driver 只在 deadline 已过时才为 review 叫醒（每轮一次，不刷状态）；`command_responses` 仍随 wake 增长（既有问题，未在本轮处理）。
+
+---
+
+## 21. 模块失败必须回执（2026-12-09 已实现）
+
+**问题**：模块 handler 失败时抛 `PermanentMessageError` → `handler_worker` 走 `reject` → 消息进死信 → **请求方收不到任何回执**。而 engine 的 `pending_modules` 只在收到回执时删除，没有任何超时，于是 eval 失败一次（服务没起来 / aiperf 挂了 / 超时 / SSH 不通——真实压测里的高频事件）就让 run 永久卡在 `final` 步骤，且此时卡还处于 active，**不会释放**。实测：eval 回执不到达时连续 3 次 `workflow.wake` 均产生 0 条消息。
+
+**语义划分**（新增 `rsi.handler.ModuleFailure`）：
+
+| 异常 | 含义 | worker 行为 | 请求方收到 |
+|---|---|---|---|
+| `PermanentMessageError` | **消息本身坏了**（缺字段、类型错、未知 `message_type`），重试无意义 | `reject` → 死信 | 无 |
+| `ModuleFailure` | **消息被理解，但这次执行失败了**（服务没起来、工具缺失、超时、环境未就绪） | 回 `<message_type>.failed` 事件（带原 `call_id` + `error`）并 `ack` | 失败回执 |
+
+**engine 侧**（`_on_module_failure`）：
+
+- 内环调用失败 → work 标 `final_status=failed`、记 `error`、转 `winding`，走与 subAgent 失败相同的收尾路径（`wrap_up` 停服务 → `resource.release` 释放卡 → `_finish_work`），**一个实验失败不会让 run 失败**；
+- 基线失败 → run `FAILED`（没有基线可依赖）；
+- `resource.update` 失败且无实验可归因 → run `FAILED`（没有卡池无法开始）；
+- 外环（`experience.*` 或带 `outer` 标记）失败 → 只记录，**绝不阻塞内环**。
+
+**各模块的划分**：`eval` 的 6 处执行失败（`run_final` / `perf` / `accuracy` / `prof` / `env_save` 落盘 / 记录不可用 / `eval_env` 未就绪）与 `compare` / `resource` / `experience` 的执行失败改抛 `ModuleFailure`；纯协议校验（`_require_str`、未知 `message_type`、`payload` 类型检查）保持 `PermanentMessageError`。
+
+**测试**：`tests/test_outer_loop.py::ModuleFailureTests` 4 项——失败回执不再让 run 干等、失败实验走完收尾并归还卡、外环失败不影响 run、`_failure_envelope` 的信封形状。外环共 28 项全绿。
+
+---
+
+## 22. 异常分级与用户感知（2026-12-09 已实现）
+
+**问题**：§21 让"模块失败"不再卡死，但**用户仍然感知不到**。此前的异常只有 run 级失败会经 `control.stop` 通知协调者，其余全部静默：实验级失败只写进 `work["error"]` 等 SE 复盘时间接看到；外环经验失败被 `_on_module_failure` 直接 `return []` 丢弃；死信无人看；worker 崩溃 / OOM / detached 进程消失时没有任何回执，表现为"卡住"而不是"失败"。
+
+**原则**：异常不落盘不算处理完；落盘必须同时推给协调者；等待中的调用必须有终点。
+
+### 22.1 三类分级（按"能否继续"划分）
+
+| 级别 | 判定依据 | 处理 |
+|---|---|---|
+| `fatal` | 后续步骤**依赖其产物且无法替代** | 中止相关范围、释放资源，**等用户决定** |
+| `retryable` | 失败是**瞬时的**（超时、进程崩、锁争用、连接断） | 自动重试 + 退避；耗尽后按影响升级 |
+| `bypass` | 产物**可缺失或有替代**，不影响主目标 | 记录并继续，但**仍要告知用户** |
+
+| 异常 | 级别 | 动作 |
+|---|---|---|
+| 基线失败 / 无卡池 / 契约无法对齐 / `state.json` 损坏 / 未知 `run_id` / 工作目录不可用 | `fatal` | `run_failed` |
+| **模块调用超时**（pending 超过 deadline）/ worker 崩溃 / handler 非协议异常 / 锁超时 | `retryable` | `retrying`（重发同一 `call_id`，新 `message_id`） |
+| 重试耗尽（`attempt > max_attempts`） | 升级 | 基线/卡池 → `fatal`；实验级 → `work_failed` |
+| 外环经验调用失败 / 单个非基线实验失败 / `eval` 指标未取到 / 经验文件损坏被跳过 / 人评通过但未提升 / 陌生回执 / 重复消息 | `bypass` | `ignored` / `work_failed` / `degraded` |
+
+**升级规则**（`incident.escalate`）：同一 `source` 连续 `bypass` 达阈值（默认 3）→ 升为 `retryable`；一次成功即清零（`failure_streaks`）。
+
+### 22.2 感知通道
+
+```
+异常源 ─┬─ 模块 handler ──→ ModuleFailure ──┐
+        ├─ worker 顶层 ──→ 崩溃/死信/重试 ──┼─→ Incident
+        ├─ engine 内部 ──→ 状态/协议异常 ────┤     ├─ <run>/incidents.jsonl（append-only + fsync）
+        ├─ driver 巡检 ──→ 死信/坏状态 ──────┤     ├─ state["incidents"]（最近 200 条）
+        └─ 模块降级 ─────→ warnings ────────┘     └─ EVENT workflow.incident → coordinator
+```
+
+`workflow.incident` 的 payload：`severity / source / action / error / error_type / impact / next / run_id / exp_id / stage / step / message_type / call_id / attempt / max_attempts / detail`。`impact` 说影响，`next` 说"要不要人做点什么"。
+
+协调者（`main-coordination` 技能 §5c）**必须向用户复述**级别、影响、下一步：`fatal` 停下来问用户；`retryable` 告知正在重试、不干预；`bypass` 告知什么被跳过、无需操作。用户确认后发 `COMMAND incident.ack`（`incident_ids` 或 `all`），不再重复提示。
+
+### 22.3 为此新增的机制
+
+1. **engine 侧模块调用 deadline**：`pending_modules` 增加 `sent_at` / `deadline` / `attempts`，`_advance` 检查超时。超时 → 重发同一 `call_id`（迟到回执仍能匹配）的新消息（邮箱按 `message_id` 去重，所以必须换 id）；耗尽 → 按 `_on_module_failure` 的真实影响处理。deadline 与 `max_attempts` 取自 `handlers.json` 的 `timeout` / `max_attempts`。
+2. **worker 崩溃兜底**：`handler_worker.main` 顶层捕获所有异常（含 entrypoint import 失败、注册缺失），写 `<mailbox_root>/incidents.jsonl` 并以非零码退出。
+3. **死信必须回执**：消息进死信前先给请求方发 `<message_type>.failed`，否则请求方永久等待。`_answer_failure` 覆盖 `max_attempts` 超限、`PermanentMessageError`、handler 主动 `reject` 三条路径。
+4. **driver 巡检**：`forward_worker_incidents`（转发 worker 日志，按行游标去重）、`report_broken_runs`（state 不可读的 run 此前对 driver 永久隐形）、`report_dead_letters`（按 key 去重）。driver 自身异常也写 incident。
+5. **模块降级上报**：`experience` 的损坏文件与 `promotion_skipped`、`eval` 的 `problems` / 未取到指标 / 精度无分数，在回执里带 `warnings`，engine 转成 `degraded` 事件。
+6. **engine 自身异常**：`flow/handler.handle` 捕获 `ProtocolError`（→ `reject` + 事件）与其它异常（→ `retry` + 事件），不再直接进死信。
+7. **CLI**：`python -m rsi.flow status` 末尾输出未处理 incident 摘要；新增 `python -m rsi.flow incidents --run-id X [--all] [--severity ...]`。
+
+### 22.4 边界
+
+- 重试是**幂等假设**下的重发：模块侧按 `call_id` 自行去重；若某模块重发会重复执行，需要它自己识别同一 `call_id`。
+- worker 崩溃到 driver 下一次巡检之间仍有窗口；engine 侧 deadline 是兜底，不依赖 driver 存活。
+- `bypass` 的即时推送会产生噪音（尤其 `eval` 指标缺失），但异常本就该让人看到；需要时用 `incident.ack` 收敛。
+- driver 的死信巡检按 `(role, message_id)` 去重，游标文件丢失时会重新报告一轮。
+
+**测试**：`tests/test_incident.py` 25 项——记录与升级规则、engine 三类分级、超时重试与耗尽、迟到回执仍能匹配、外环失败不再被丢弃、连续失败升级、`incident.ack`、worker 崩溃/死信回执、driver 三种巡检、engine 协议异常上报。其余 78 项无回归；`tests/test_flow.py` 的 5 项失败为改动前既有的旧串行模型漂移（`state["pending_action"]` 单数键），与本轮无关。

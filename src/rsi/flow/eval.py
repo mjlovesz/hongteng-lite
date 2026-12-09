@@ -1,0 +1,1004 @@
+"""Fixed Python evaluation module (`eval`) — high-cohesion, scenario-agnostic executor.
+
+职责范围（只做测试和采 prof，自己的数据自己管）：
+- 管：自己的测压环境配置 `<workdir>/eval_env.yaml`（`eval.env_save` / `eval.env_get`）；
+  按调用方显式传的参数执行一次测量并如实返回——`eval.perf`（aiperf）、`eval.accuracy`
+  （evalscope）、`eval.prof`（prof）；最终测试 `eval.final`（每个并发点预热后正式测多次），
+  记录存到 `<workdir>/eval_records/<exp_id>.json`；`eval.record_get` 给出某实验记录的统计视图。
+- 不管：不读 `contract.yaml`，不知道约束与目标；不决定测哪些并发、何时停（由调用方传）；
+  不做“是否采纳 / 是否达标”的判定（归 `compare` 与 workflow）；不启动、不停止被测服务。
+
+`eval.perf` returns a fixed-shape `measured` record (concurrency / qps_total /
+qps_per_card / ttft_ms / tpot_ms) and persists it as `measured.json`, so consumers get the
+same structure without any agent retyping numbers. When a metric cannot be located the
+record says so; no number is ever invented.
+
+Replies for `eval.final` / `eval.record_get` carry a *view* of the record (per-run
+statistics, no raw samples); the raw samples stay in the record file, which only `eval` reads.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+from pathlib import Path
+from statistics import median, stdev
+from typing import Any, Callable
+
+from .. import simpleyaml as yaml
+from ..handler import HandlerContext, HandlerResult, ModuleFailure, PermanentMessageError
+from ..messages import MessageEnvelope, utc_now
+from .common import atomic_write, deep_merge, eval_record_path, percentile, reply_envelope, require_non_empty
+from .judge import spread
+
+EVAL_ENV_FILENAME = "eval_env.yaml"
+
+# Candidate keys (dotted paths) probed inside aiperf output when extracting the
+# standardized measured record. Override via `eval_env.tools.perf_metrics_map`.
+DEFAULT_PERF_METRIC_MAP: dict[str, list[str]] = {
+    "qps_total": ["request_throughput", "requests_per_second", "qps", "throughput"],
+    "ttft_ms": ["time_to_first_token", "ttft", "ttft_ms"],
+    "tpot_ms": ["time_per_output_token", "tpot", "tpot_ms"],
+}
+
+DEFAULT_EVAL_ENV: dict[str, Any] = {
+    "schema_version": 1,
+    "runner": {
+        "mode": "local",          # local | ssh | docker
+        "host": "",               # SSH host when mode=ssh
+        "user": "",               # SSH user (optional)
+        "container": "",          # Docker container name when mode=docker (or ssh+docker)
+        "workdir": "",            # Working directory on the eval host/container
+        "env_vars": {},           # Extra environment variables for eval commands
+    },
+    "tools": {
+        "aiperf_cmd": "aiperf",
+        "evalscope_cmd": "evalscope",
+        "prof_trigger_cmd": "",   # Optional profiling trigger command template
+        "prof_parse_cmd": "",     # Optional profiling parse command template
+        "perf_metrics_map": DEFAULT_PERF_METRIC_MAP,
+        "perf_profile_file": "profile_export.jsonl",  # Per-request export read for latency samples
+        "perf_latency_scale": 1.0,  # Multiply extracted latencies to convert them to milliseconds
+    },
+    "datasets": {
+        "root": "",               # Prepared dataset root directory
+        "perf_dataset": "",       # Default dataset path/name for aiperf
+        "accuracy_dataset": "",   # Default dataset path/name(s) for evalscope
+    },
+    "defaults": {
+        "timeout_seconds": 1800,
+        "final_measured_runs": 3,  # measured runs per concurrency point in a final test
+        "final_warmup_runs": 1,  # discarded warm-up runs per concurrency point in a final test
+    },
+    "notes": "",
+    "verified_at": "",
+}
+
+CommandRunner = Callable[[list[str], Path | None, dict[str, str] | None, float], subprocess.CompletedProcess[str]]
+
+
+class EvalError(RuntimeError):
+    """Raised when evaluation execution fails."""
+
+
+# ----------------------------------------------------------------------
+# eval_env.yaml management (owned exclusively by `eval`)
+# ----------------------------------------------------------------------
+
+
+def normalize_eval_env(raw: dict[str, Any] | None = None) -> dict[str, Any]:
+    env = deep_merge(DEFAULT_EVAL_ENV, raw or {})
+    if env["schema_version"] != 1:
+        raise ValueError("only eval_env schema_version=1 is supported")
+    mode = str(env["runner"].get("mode") or "local").lower()
+    if mode not in {"local", "ssh", "docker"}:
+        raise ValueError("eval_env.runner.mode must be local, ssh, or docker")
+    env["runner"]["mode"] = mode
+    if not str(env["tools"].get("aiperf_cmd") or "").strip():
+        raise ValueError("eval_env.tools.aiperf_cmd must be non-empty")
+    if not str(env["tools"].get("evalscope_cmd") or "").strip():
+        raise ValueError("eval_env.tools.evalscope_cmd must be non-empty")
+    return env
+
+
+def validate_eval_env(raw: dict[str, Any]) -> dict[str, Any]:
+    env = normalize_eval_env(raw)
+    missing: list[str] = []
+    mode = env["runner"]["mode"]
+    if mode == "ssh" and not str(env["runner"].get("host") or "").strip():
+        missing.append("runner.host")
+    if mode == "docker" and not str(env["runner"].get("container") or "").strip():
+        missing.append("runner.container")
+    if not str(env["datasets"].get("root") or "").strip() and not str(env["datasets"].get("perf_dataset") or "").strip():
+        missing.append("datasets.root (or datasets.perf_dataset)")
+    if missing:
+        raise ValueError(f"eval_env missing required fields: {', '.join(missing)}")
+    if not env.get("verified_at"):
+        env["verified_at"] = utc_now()
+    return env
+
+
+def eval_env_path(workdir: str | Path) -> Path:
+    return Path(workdir) / EVAL_ENV_FILENAME
+
+
+def load_eval_env(workdir_or_file: str | Path) -> dict[str, Any]:
+    path = Path(workdir_or_file)
+    if path.is_dir():
+        path = path / EVAL_ENV_FILENAME
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ValueError("eval_env YAML root must be a mapping")
+    return normalize_eval_env(raw)
+
+
+def save_eval_env(eval_env: dict[str, Any], workdir_or_file: str | Path) -> Path:
+    target = Path(workdir_or_file)
+    if target.is_dir() or target.suffix not in {".yaml", ".yml"}:
+        target = target / EVAL_ENV_FILENAME
+    validated = validate_eval_env(eval_env)
+    text = yaml.safe_dump(validated, allow_unicode=True, sort_keys=False)
+    return atomic_write(target, text)
+
+
+def ensure_experiment_layout(exp_dir: str | Path) -> Path:
+    """Create the directories `eval` itself owns.
+
+    Service-side directories (`cmd/`, `log/`) belong to the executor that starts
+    the inference service and are intentionally not created here.
+    """
+    root = Path(exp_dir)
+    for sub in ("aiperf", "prof", "hostprof", "parse", "result"):
+        (root / sub).mkdir(parents=True, exist_ok=True)
+    return root
+
+
+# ----------------------------------------------------------------------
+# Command wrapping & execution
+# ----------------------------------------------------------------------
+
+
+def _default_runner(
+    argv: list[str], cwd: Path | None, extra_env: dict[str, str] | None, timeout: float
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    if extra_env:
+        env.update({str(k): str(v) for k, v in extra_env.items()})
+    return subprocess.run(
+        argv,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _wrap_command(inner_cmd: list[str], eval_env: dict[str, Any]) -> list[str]:
+    runner = eval_env["runner"]
+    mode = runner["mode"]
+    container = str(runner.get("container") or "").strip()
+    host = str(runner.get("host") or "").strip()
+    user = str(runner.get("user") or "").strip()
+    remote_cwd = str(runner.get("workdir") or "").strip()
+
+    cmd = list(inner_cmd)
+    if container and mode in {"docker", "ssh"}:
+        docker_prefix = ["docker", "exec"]
+        if remote_cwd:
+            docker_prefix.extend(["-w", remote_cwd])
+        cmd = [*docker_prefix, container, *cmd]
+
+    if mode == "ssh":
+        target = f"{user}@{host}" if user else host
+        shell_str = " ".join(shlex.quote(part) for part in cmd)
+        if remote_cwd and not container:
+            shell_str = f"cd {shlex.quote(remote_cwd)} && {shell_str}"
+        return ["ssh", target, shell_str]
+
+    return cmd
+
+
+def _endpoint_url(endpoint: str) -> str:
+    value = endpoint.strip()
+    if not value:
+        raise EvalError("endpoint must be non-empty (e.g. http://127.0.0.1:8000 or 8000)")
+    if value.isdigit():
+        return f"http://127.0.0.1:{value}"
+    if "://" not in value:
+        return f"http://{value}"
+    return value.rstrip("/")
+
+
+def _read_json_if_exists(path: Path) -> Any:
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+# ----------------------------------------------------------------------
+# Standardized measured-record extraction (measurement only, no verdict)
+# ----------------------------------------------------------------------
+
+
+def _resolve_path(data: Any, path: str) -> Any:
+    current = data
+    for part in path.split("."):
+        if not isinstance(current, dict) or part not in current:
+            return None
+        current = current[part]
+    return current
+
+
+def _pick_metric(data: Any, candidates: list[str]) -> Any:
+    for candidate in candidates:
+        value = _resolve_path(data, candidate)
+        if value is not None:
+            return value
+    return None
+
+
+def _as_number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, dict):
+        for key in ("avg", "mean", "p50", "value", "total"):
+            number = _as_number(value.get(key))
+            if number is not None:
+                return number
+    return None
+
+
+def _read_profile_samples(path: Path, candidates: list[str]) -> list[float]:
+    """Read per-request latency samples from an aiperf profile export, if present."""
+    if not path.exists():
+        return []
+    samples: list[float] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        number = _as_number(_pick_metric(record, candidates))
+        if number is not None:
+            samples.append(number)
+    return samples
+
+
+def _scaled(value: Any, scale: float) -> Any:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return round(float(value) * scale, 4)
+    if isinstance(value, dict):
+        scaled = {k: round(float(v) * scale, 4) for k, v in value.items() if _as_number(v) is not None}
+        return scaled or None
+    return None
+
+
+def extract_measured(
+    *,
+    raw_metrics: Any,
+    profile_file: Path,
+    concurrency: int,
+    device_count: int | None,
+    metric_map: dict[str, list[str]],
+    latency_scale: float,
+    raw_file: str | None,
+) -> dict[str, Any]:
+    """Build the fixed-shape measured record consumed by the workflow.
+
+    `eval` only reports measured values — it never applies SLO limits or decides
+    whether a run is valid. When a metric cannot be located the record stays
+    `extracted=False` with the reason, and `raw_metrics` is preserved by the
+    caller; no number is ever invented.
+    """
+    measured: dict[str, Any] = {
+        "concurrency": concurrency,
+        "device_count": device_count,
+        "qps_total": None,
+        "qps_per_card": None,
+        "ttft_ms": None,
+        "tpot_ms": None,
+        "ttft_source": None,
+        "tpot_source": None,
+        "raw_file": raw_file,
+        "extracted": False,
+        "extract_error": None,
+    }
+    problems: list[str] = []
+
+    qps_total = _as_number(_pick_metric(raw_metrics, metric_map.get("qps_total", [])))
+    if qps_total is None:
+        problems.append("qps_total")
+    else:
+        measured["qps_total"] = round(qps_total, 6)
+        if device_count:
+            measured["qps_per_card"] = round(qps_total / int(device_count), 6)
+
+    for field, source_key in (("ttft_ms", "ttft_source"), ("tpot_ms", "tpot_source")):
+        candidates = metric_map.get(field, [])
+        samples = _read_profile_samples(profile_file, candidates)
+        if samples:
+            measured[field] = [round(value * latency_scale, 4) for value in samples]
+            measured[source_key] = "samples"
+            continue
+        aggregate = _scaled(_pick_metric(raw_metrics, candidates), latency_scale)
+        if aggregate is None:
+            problems.append(field)
+            continue
+        measured[field] = aggregate
+        measured[source_key] = "aggregate"
+
+    if problems:
+        measured["extract_error"] = f"missing metrics in aiperf output: {', '.join(problems)}"
+    else:
+        measured["extracted"] = True
+    return measured
+
+
+# ----------------------------------------------------------------------
+# Scenario-agnostic atomic eval primitives
+# ----------------------------------------------------------------------
+
+
+def run_perf(
+    *,
+    endpoint: str,
+    concurrency: int,
+    exp_dir: str | Path,
+    eval_env: dict[str, Any],
+    isl: int | None = None,
+    osl: int | None = None,
+    apc: float | None = None,
+    dataset: str | None = None,
+    extra_args: list[str] | None = None,
+    device_count: int | None = None,
+    run_tag: str | None = None,
+    dry_run: bool = False,
+    runner: CommandRunner = _default_runner,
+) -> dict[str, Any]:
+    """Run `aiperf` once for the exact parameters supplied by caller.
+
+    The returned record carries a fixed-shape `measured` block (measured values
+    only, no SLO verdict) that the workflow consumes verbatim. It is also
+    persisted as `<out_dir>/measured.json` so the numbers never have to be
+    retyped by an agent.
+    """
+    if concurrency <= 0:
+        raise EvalError("concurrency must be a positive integer")
+    exp_root = ensure_experiment_layout(exp_dir)
+    url = _endpoint_url(endpoint)
+    dataset_ref = dataset or eval_env["datasets"].get("perf_dataset") or ""
+    aiperf_bin = shlex.split(str(eval_env["tools"]["aiperf_cmd"]))
+    timeout = float(eval_env["defaults"].get("timeout_seconds", 1800))
+    extra_env = eval_env["runner"].get("env_vars") or {}
+
+    out_dir = exp_root / "aiperf" / (run_tag or f"c{concurrency}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    result_json = out_dir / "metrics.json"
+    measured_json = out_dir / "measured.json"
+
+    inner = [*aiperf_bin, "--url", url, "--concurrency", str(concurrency), "--output-dir", str(out_dir)]
+    if isl is not None:
+        inner.extend(["--isl", str(int(isl))])
+    if osl is not None:
+        inner.extend(["--osl", str(int(osl))])
+    if apc is not None:
+        inner.extend(["--apc", str(float(apc))])
+    if dataset_ref:
+        inner.extend(["--dataset", str(dataset_ref)])
+    if extra_args:
+        inner.extend(str(a) for a in extra_args)
+    wrapped = _wrap_command(inner, eval_env)
+
+    record: dict[str, Any] = {
+        "endpoint": url,
+        "concurrency": concurrency,
+        "isl": isl,
+        "osl": osl,
+        "apc": apc,
+        "dataset": dataset_ref,
+        "output_dir": str(out_dir),
+        "command": wrapped,
+        "dry_run": dry_run,
+        "raw_metrics": None,
+        "raw_file": str(result_json) if result_json.exists() else None,
+        "measured": None,
+        "measured_file": None,
+    }
+    if not dry_run:
+        completed = runner(wrapped, exp_root, extra_env, timeout)
+        record["returncode"] = completed.returncode
+        (out_dir / "stdout.log").write_text(completed.stdout or "", encoding="utf-8")
+        (out_dir / "stderr.log").write_text(completed.stderr or "", encoding="utf-8")
+        if completed.returncode != 0:
+            record["error"] = (completed.stderr or completed.stdout).strip()[-1000:]
+        else:
+            raw = _read_json_if_exists(result_json)
+            if raw is not None:
+                record["raw_metrics"] = raw
+                record["raw_file"] = str(result_json)
+            tools = eval_env["tools"]
+            record["measured"] = extract_measured(
+                raw_metrics=raw if raw is not None else {},
+                profile_file=out_dir / str(tools.get("perf_profile_file") or "profile_export.jsonl"),
+                concurrency=concurrency,
+                device_count=device_count,
+                metric_map=tools.get("perf_metrics_map") or DEFAULT_PERF_METRIC_MAP,
+                latency_scale=float(tools.get("perf_latency_scale", 1.0)),
+                raw_file=record["raw_file"],
+            )
+            record["measured_file"] = str(atomic_write(measured_json, json.dumps(record["measured"], ensure_ascii=False, indent=2)))
+    return record
+
+
+def run_accuracy(
+    *,
+    endpoint: str,
+    datasets: list[str],
+    exp_dir: str | Path,
+    eval_env: dict[str, Any],
+    extra_args: list[str] | None = None,
+    dry_run: bool = False,
+    runner: CommandRunner = _default_runner,
+) -> dict[str, Any]:
+    """Run `evalscope` once for the exact datasets supplied by caller."""
+    if not datasets:
+        raise EvalError("datasets must be a non-empty list")
+    exp_root = ensure_experiment_layout(exp_dir)
+    url = _endpoint_url(endpoint)
+    evalscope_bin = shlex.split(str(eval_env["tools"]["evalscope_cmd"]))
+    out_dir = exp_root / "result" / "accuracy"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    result_file = out_dir / "score.json"
+
+    inner = [*evalscope_bin, "--api-url", url, "--work-dir", str(out_dir), "--datasets", *datasets]
+    if extra_args:
+        inner.extend(str(a) for a in extra_args)
+    wrapped = _wrap_command(inner, eval_env)
+
+    record: dict[str, Any] = {
+        "endpoint": url,
+        "datasets": list(datasets),
+        "command": wrapped,
+        "output_dir": str(out_dir),
+        "dry_run": dry_run,
+        "score": None,
+        "details": None,
+    }
+    if not dry_run:
+        timeout = float(eval_env["defaults"].get("timeout_seconds", 1800))
+        completed = runner(wrapped, exp_root, eval_env["runner"].get("env_vars") or {}, timeout)
+        record["returncode"] = completed.returncode
+        (out_dir / "stdout.log").write_text(completed.stdout or "", encoding="utf-8")
+        (out_dir / "stderr.log").write_text(completed.stderr or "", encoding="utf-8")
+        if completed.returncode != 0:
+            record["error"] = (completed.stderr or completed.stdout).strip()[-1000:]
+        else:
+            data = _read_json_if_exists(result_file)
+            if isinstance(data, dict):
+                record["score"] = data.get("score")
+                record["details"] = data
+    return record
+
+
+def collect_prof(
+    *,
+    endpoint: str,
+    concurrency: int,
+    exp_dir: str | Path,
+    eval_env: dict[str, Any],
+    label: str = "",
+    isl: int | None = None,
+    osl: int | None = None,
+    apc: float | None = None,
+    extra_args: list[str] | None = None,
+    dry_run: bool = False,
+    runner: CommandRunner = _default_runner,
+) -> dict[str, Any]:
+    """Collect prof once for the exact parameters supplied by caller."""
+    if concurrency <= 0:
+        raise EvalError("concurrency must be a positive integer")
+    exp_root = ensure_experiment_layout(exp_dir)
+    url = _endpoint_url(endpoint)
+    tag = f"{label}_c{concurrency}" if label else f"c{concurrency}"
+    prof_out = exp_root / "prof" / tag
+    hostprof_out = exp_root / "hostprof" / tag
+    parse_out = exp_root / "parse" / tag
+    prof_out.mkdir(parents=True, exist_ok=True)
+    hostprof_out.mkdir(parents=True, exist_ok=True)
+    parse_out.mkdir(parents=True, exist_ok=True)
+
+    trigger_tpl = str(eval_env["tools"].get("prof_trigger_cmd") or "").strip()
+    parse_tpl = str(eval_env["tools"].get("prof_parse_cmd") or "").strip()
+    timeout = float(eval_env["defaults"].get("timeout_seconds", 1800))
+    extra_env = eval_env["runner"].get("env_vars") or {}
+
+    subst = {
+        "endpoint": url,
+        "concurrency": str(concurrency),
+        "label": label or f"c{concurrency}",
+        "prof_dir": str(prof_out),
+        "hostprof_dir": str(hostprof_out),
+        "parse_dir": str(parse_out),
+        "exp_dir": str(exp_root),
+        "isl": "" if isl is None else str(int(isl)),
+        "osl": "" if osl is None else str(int(osl)),
+        "apc": "" if apc is None else str(float(apc)),
+    }
+
+    if trigger_tpl:
+        inner = shlex.split(trigger_tpl.format(**subst))
+    else:
+        aiperf_bin = shlex.split(str(eval_env["tools"]["aiperf_cmd"]))
+        inner = [*aiperf_bin, "--url", url, "--concurrency", str(concurrency), "--profile", "--output-dir", str(prof_out)]
+        if isl is not None:
+            inner.extend(["--isl", str(int(isl))])
+        if osl is not None:
+            inner.extend(["--osl", str(int(osl))])
+        if apc is not None:
+            inner.extend(["--apc", str(float(apc))])
+    if extra_args:
+        inner.extend(str(a) for a in extra_args)
+    wrapped = _wrap_command(inner, eval_env)
+
+    record: dict[str, Any] = {
+        "endpoint": url,
+        "concurrency": concurrency,
+        "label": label,
+        "prof_dir": str(prof_out),
+        "hostprof_dir": str(hostprof_out),
+        "parse_dir": str(parse_out),
+        "command": wrapped,
+        "dry_run": dry_run,
+    }
+    if not dry_run:
+        completed = runner(wrapped, exp_root, extra_env, timeout)
+        record["returncode"] = completed.returncode
+        (prof_out / "stdout.log").write_text(completed.stdout or "", encoding="utf-8")
+        (prof_out / "stderr.log").write_text(completed.stderr or "", encoding="utf-8")
+        if completed.returncode != 0:
+            record["error"] = (completed.stderr or completed.stdout).strip()[-1000:]
+        elif parse_tpl:
+            parse_cmd = _wrap_command(shlex.split(parse_tpl.format(**subst)), eval_env)
+            parsed = runner(parse_cmd, exp_root, extra_env, timeout)
+            record["parse_command"] = parse_cmd
+            record["parse_returncode"] = parsed.returncode
+    return record
+
+
+# ----------------------------------------------------------------------
+# Final test and per-experiment record (measurement only, no verdict)
+# ----------------------------------------------------------------------
+
+
+def load_record(workdir: str | Path, exp_id: str) -> dict[str, Any]:
+    """Load the stored final-test record of one experiment."""
+    path = eval_record_path(workdir, exp_id)
+    if not path.exists():
+        raise EvalError(f"eval record not found: {exp_id}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise EvalError(f"invalid eval record: {path}")
+    return data
+
+
+def _latency_stats(raw: Any) -> Any:
+    """Compact latency statistics of one run: percentiles of the sample list, or the aggregate as is."""
+    if isinstance(raw, list):
+        return {"p50": percentile(raw, "p50"), "p99": percentile(raw, "p99"), "n": len(raw)} if raw else None
+    return raw
+
+
+def record_view(record: dict[str, Any]) -> dict[str, Any]:
+    """Reply-sized view of a final-test record: per-run statistics only, no raw samples.
+
+    `compare` and the workflow judge from this view; the raw samples stay in the
+    record file, which only `eval` reads.
+    """
+    points = []
+    for point in record.get("points") or []:
+        runs = []
+        for run in point.get("runs") or []:
+            measured = run.get("measured") or {}
+            runs.append(
+                {
+                    "run_tag": run.get("run_tag"),
+                    "returncode": run.get("returncode"),
+                    "ok": bool(run.get("ok")),
+                    "qps_per_card": measured.get("qps_per_card"),
+                    "ttft_ms": _latency_stats(measured.get("ttft_ms")),
+                    "tpot_ms": _latency_stats(measured.get("tpot_ms")),
+                }
+            )
+        points.append(
+            {"concurrency": point.get("concurrency"), "runs": runs, "qps_per_card": dict(point.get("qps_per_card") or {})}
+        )
+    accuracy = record.get("accuracy")
+    return {
+        "exp_id": record.get("exp_id"),
+        "created_at": record.get("created_at"),
+        "endpoint": record.get("endpoint"),
+        "device_count": record.get("device_count"),
+        "scenario": record.get("scenario"),
+        "concurrencies": record.get("concurrencies"),
+        "measured_runs": record.get("measured_runs"),
+        "warmup_runs": record.get("warmup_runs"),
+        "exp_dir": record.get("exp_dir"),
+        "complete": record.get("complete"),
+        "problems": record.get("problems") or [],
+        "points": points,
+        "accuracy": (
+            {"datasets": accuracy.get("datasets"), "score": accuracy.get("score")} if isinstance(accuracy, dict) else None
+        ),
+        "record_file": record.get("record_file"),
+    }
+
+
+def run_final(
+    *,
+    workdir: str | Path,
+    exp_id: str,
+    endpoint: str,
+    exp_dir: str | Path,
+    eval_env: dict[str, Any],
+    device_count: int | None = None,
+    concurrencies: list[int] | None = None,
+    isl: int | None = None,
+    osl: int | None = None,
+    apc: float | None = None,
+    dataset: str | None = None,
+    accuracy_datasets: list[str] | None = None,
+    measured_runs: int | None = None,
+    warmup_runs: int | None = None,
+    dry_run: bool = False,
+    runner: CommandRunner = _default_runner,
+) -> dict[str, Any]:
+    """Run the final test of one experiment and store it as `<workdir>/eval_records/<exp_id>.json`.
+
+    Every concurrency point gets `warmup_runs` discarded runs followed by `measured_runs`
+    measured runs. Raw per-request samples stay in the record file; replies carry
+    `record_summary` only. No SLO or improvement verdict is produced here.
+    """
+    defaults = eval_env.get("defaults") or {}
+    runs_total = int(measured_runs or defaults.get("final_measured_runs") or 3)
+    warmups = int(defaults.get("final_warmup_runs", 1) if warmup_runs is None else warmup_runs)
+    if runs_total < 1:
+        raise EvalError("measured_runs must be >= 1")
+    if warmups < 0:
+        raise EvalError("warmup_runs must be >= 0")
+    if not concurrencies:
+        raise EvalError("concurrencies must be a non-empty list")
+
+    exp_root = ensure_experiment_layout(exp_dir)
+    url = _endpoint_url(endpoint)
+    points: list[dict[str, Any]] = []
+    problems: list[str] = []
+    for raw_concurrency in concurrencies:
+        concurrency = int(raw_concurrency)
+        common = {
+            "endpoint": url,
+            "concurrency": concurrency,
+            "exp_dir": exp_root,
+            "eval_env": eval_env,
+            "isl": isl,
+            "osl": osl,
+            "apc": apc,
+            "dataset": dataset,
+            "device_count": device_count,
+            "dry_run": dry_run,
+            "runner": runner,
+        }
+        for index in range(1, warmups + 1):
+            run_perf(**common, run_tag=f"final_c{concurrency}_warmup{index}")
+        runs: list[dict[str, Any]] = []
+        for index in range(1, runs_total + 1):
+            tag = f"final_c{concurrency}_run{index}"
+            result = run_perf(**common, run_tag=tag)
+            measured = result.get("measured")
+            ok = bool(measured) and measured.get("extracted") is True and result.get("returncode", 0) == 0
+            if not ok:
+                detail = result.get("error") or (measured or {}).get("extract_error") or "metrics not extracted"
+                problems.append(f"c{concurrency}/{tag}: {detail}")
+            runs.append(
+                {
+                    "run_tag": tag,
+                    "returncode": result.get("returncode"),
+                    "ok": ok,
+                    "measured_file": result.get("measured_file"),
+                    "measured": measured,
+                }
+            )
+        values = [
+            float(run["measured"]["qps_per_card"])
+            for run in runs
+            if run["ok"] and (run["measured"] or {}).get("qps_per_card") is not None
+        ]
+        points.append({"concurrency": concurrency, "runs": runs, "qps_per_card": spread(values)})
+
+    accuracy: dict[str, Any] | None = None
+    if accuracy_datasets:
+        accuracy = run_accuracy(
+            endpoint=url,
+            datasets=list(accuracy_datasets),
+            exp_dir=exp_root,
+            eval_env=eval_env,
+            dry_run=dry_run,
+            runner=runner,
+        )
+        if accuracy.get("score") is None:
+            problems.append(f"accuracy: {accuracy.get('error') or 'no score returned'}")
+
+    record = {
+        "schema_version": 1,
+        "exp_id": exp_id,
+        "created_at": utc_now(),
+        "endpoint": url,
+        "device_count": device_count,
+        "scenario": {"isl": isl, "osl": osl, "apc": apc, "dataset": dataset},
+        "concurrencies": [int(item) for item in concurrencies],
+        "measured_runs": runs_total,
+        "warmup_runs": warmups,
+        "exp_dir": str(exp_root),
+        "points": points,
+        "accuracy": accuracy,
+        "problems": problems,
+        "complete": not problems,
+    }
+    record["record_file"] = str(
+        atomic_write(eval_record_path(workdir, exp_id), json.dumps(record, ensure_ascii=False, indent=2))
+    )
+    return record
+
+
+# ----------------------------------------------------------------------
+# Standard msg-core handler entrypoint (`rsi.flow.eval:handle`)
+# ----------------------------------------------------------------------
+
+
+def _require_str(payload: dict[str, Any], key: str) -> str:
+    return require_non_empty(payload, key, error=PermanentMessageError)
+
+
+def _parse_datasets(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    if isinstance(raw, str) and raw.strip():
+        return [part.strip() for part in raw.split(",") if part.strip()]
+    return []
+
+
+def handle(message: MessageEnvelope, context: HandlerContext) -> HandlerResult:
+    """Standard msg handler for the `eval` mailbox (`handlers.json` -> `rsi.flow.eval:handle`).
+
+    Accepted message_types:
+      - `eval.env_save`: validate and persist `<workdir>/eval_env.yaml`
+      - `eval.env_get`:  check whether `<workdir>/eval_env.yaml` exists and return it
+      - `eval.perf`:     run `aiperf` for caller-specified concurrency & scenario parameters
+      - `eval.accuracy`: run `evalscope` for caller-specified datasets
+      - `eval.prof`:     collect prof for caller-specified concurrency & scenario parameters
+      - `eval.final`:    final test (warm-up + N measured runs per point), stored by `exp_id`
+      - `eval.record_get`: return the view (per-run statistics) of an experiment's stored record
+    """
+    payload = message.payload
+    msg_type = message.message_type
+    workdir = Path(_require_str(payload, "workdir"))
+
+    if msg_type == "eval.env_save":
+        raw_env = payload.get("eval_env")
+        if not isinstance(raw_env, dict):
+            raise PermanentMessageError("eval.env_save requires payload.eval_env object")
+        try:
+            saved_path = save_eval_env(raw_env, workdir)
+            loaded = load_eval_env(saved_path)
+        except (ValueError, OSError) as error:
+            raise ModuleFailure(f"eval_env could not be saved: {error}") from error
+        reply = reply_envelope(
+            message,
+            actor="eval",
+            reply_type="eval.env_saved",
+            payload={"workdir": str(workdir), "eval_env_file": str(saved_path), "eval_env": loaded},
+        )
+        return HandlerResult(outbound=[context.outbound(reply, f"0:{reply.recipient}:{reply.message_type}")])
+
+    if msg_type == "eval.env_get":
+        env_file = eval_env_path(workdir)
+        if env_file.exists():
+            try:
+                loaded = load_eval_env(env_file)
+                reply_payload: dict[str, Any] = {
+                    "initialized": True,
+                    "eval_env_file": str(env_file),
+                    "eval_env": loaded,
+                }
+            except ValueError as error:
+                reply_payload = {
+                    "initialized": False,
+                    "eval_env_file": str(env_file),
+                    "error": str(error),
+                    "eval_env_template": DEFAULT_EVAL_ENV,
+                }
+        else:
+            reply_payload = {
+                "initialized": False,
+                "eval_env_file": str(env_file),
+                "eval_env_template": DEFAULT_EVAL_ENV,
+            }
+        reply = reply_envelope(message, actor="eval", reply_type="eval.env_info", payload=reply_payload)
+        return HandlerResult(outbound=[context.outbound(reply, f"0:{reply.recipient}:{reply.message_type}")])
+
+    if msg_type == "eval.record_get":
+        exp_id = _require_str(payload, "exp_id")
+        try:
+            view = record_view(load_record(workdir, exp_id))
+        except (ValueError, EvalError, OSError) as error:
+            raise ModuleFailure(f"final-test record unavailable: {error}") from error
+        reply = reply_envelope(message, actor="eval", reply_type="eval.record", payload=view)
+        return HandlerResult(outbound=[context.outbound(reply, f"0:{reply.recipient}:{reply.message_type}")])
+
+    if msg_type == "eval.final":
+        exp_id = _require_str(payload, "exp_id")
+        endpoint = _require_str(payload, "endpoint")
+        exp_dir = _require_str(payload, "exp_dir")
+        concurrencies = payload.get("concurrencies")
+        scenario = {
+            "isl": payload.get("isl"),
+            "osl": payload.get("osl"),
+            "apc": payload.get("apc"),
+            "dataset": payload.get("dataset"),
+        }
+        accuracy_datasets = _parse_datasets(payload.get("accuracy_datasets"))
+        sweep_from = str(payload.get("sweep_from") or "").strip()
+        if sweep_from:
+            # Replay the sweep of an existing record so both sides measure the same thing.
+            try:
+                source = load_record(workdir, sweep_from)
+            except (ValueError, EvalError, OSError) as error:
+                raise ModuleFailure(f"sweep_from record unavailable: {error}") from error
+            if not concurrencies:
+                concurrencies = source.get("concurrencies")
+            for key in ("isl", "osl", "apc", "dataset"):
+                if scenario[key] is None:
+                    scenario[key] = (source.get("scenario") or {}).get(key)
+            if not accuracy_datasets:
+                accuracy_datasets = _parse_datasets((source.get("accuracy") or {}).get("datasets"))
+        try:
+            record = run_final(
+                workdir=workdir,
+                exp_id=exp_id,
+                endpoint=endpoint,
+                exp_dir=exp_dir,
+                eval_env=load_eval_env(workdir),
+                device_count=int(payload["device_count"]) if payload.get("device_count") else None,
+                concurrencies=[int(item) for item in concurrencies] if concurrencies else None,
+                accuracy_datasets=accuracy_datasets or None,
+                measured_runs=int(payload["measured_runs"]) if payload.get("measured_runs") else None,
+                warmup_runs=int(payload["warmup_runs"]) if payload.get("warmup_runs") is not None else None,
+                dry_run=bool(payload.get("dry_run", False)),
+                **scenario,
+            )
+        except (ValueError, EvalError, OSError, TypeError) as error:
+            raise ModuleFailure(f"final test failed: {error}") from error
+        view = record_view(record)
+        # A record with holes in it must not look like a clean one: say what is missing.
+        warnings = [f"最终测试未完成：{item}" for item in (record.get("problems") or [])]
+        reply = reply_envelope(
+            message,
+            actor="eval",
+            reply_type="eval.result",
+            payload={"operation": "final", **view, **({"warnings": warnings} if warnings else {})},
+        )
+        return HandlerResult(outbound=[context.outbound(reply, f"0:{reply.recipient}:{reply.message_type}")])
+
+    if msg_type not in {"eval.perf", "eval.accuracy", "eval.prof"}:
+        raise PermanentMessageError(f"unsupported eval message_type: {msg_type}")
+
+    endpoint = _require_str(payload, "endpoint")
+    exp_dir = _require_str(payload, "exp_dir")
+    dry_run = bool(payload.get("dry_run", False))
+    extra_args = payload.get("extra_args") if isinstance(payload.get("extra_args"), list) else None
+
+    try:
+        eval_env = load_eval_env(workdir)
+    except (OSError, ValueError) as error:
+        raise ModuleFailure(f"eval_env.yaml not ready under {workdir}: {error}") from error
+
+    try:
+        if msg_type == "eval.perf":
+            if "concurrency" in payload:
+                concs = [int(payload["concurrency"])]
+            elif isinstance(payload.get("concurrencies"), list) and payload["concurrencies"]:
+                concs = [int(c) for c in payload["concurrencies"]]
+            else:
+                raise PermanentMessageError("eval.perf requires payload.concurrency (int) or payload.concurrencies (list[int])")
+            isl = int(payload["isl"]) if payload.get("isl") is not None else None
+            osl = int(payload["osl"]) if payload.get("osl") is not None else None
+            apc = float(payload["apc"]) if payload.get("apc") is not None else None
+            device_count = int(payload["device_count"]) if payload.get("device_count") else None
+            results = [
+                run_perf(
+                    endpoint=endpoint,
+                    concurrency=conc,
+                    exp_dir=exp_dir,
+                    eval_env=eval_env,
+                    isl=isl,
+                    osl=osl,
+                    apc=apc,
+                    dataset=payload.get("dataset"),
+                    extra_args=extra_args,
+                    device_count=device_count,
+                    dry_run=dry_run,
+                )
+                for conc in concs
+            ]
+            reply_payload = {
+                "operation": "perf",
+                "exp_dir": exp_dir,
+                "endpoint": _endpoint_url(endpoint),
+                "device_count": device_count,
+                "results": results,
+            }
+        elif msg_type == "eval.accuracy":
+            datasets = _parse_datasets(payload.get("datasets") or payload.get("dataset") or eval_env["datasets"].get("accuracy_dataset"))
+            if not datasets:
+                raise PermanentMessageError("eval.accuracy requires non-empty payload.datasets")
+            res = run_accuracy(
+                endpoint=endpoint,
+                datasets=datasets,
+                exp_dir=exp_dir,
+                eval_env=eval_env,
+                extra_args=extra_args,
+                dry_run=dry_run,
+            )
+            reply_payload = {"operation": "accuracy", "exp_dir": exp_dir, **res}
+        else:
+            if "concurrency" not in payload:
+                raise PermanentMessageError("eval.prof requires payload.concurrency (positive int)")
+            isl = int(payload["isl"]) if payload.get("isl") is not None else None
+            osl = int(payload["osl"]) if payload.get("osl") is not None else None
+            apc = float(payload["apc"]) if payload.get("apc") is not None else None
+            res = collect_prof(
+                endpoint=endpoint,
+                concurrency=int(payload["concurrency"]),
+                exp_dir=exp_dir,
+                eval_env=eval_env,
+                label=str(payload.get("label") or ""),
+                isl=isl,
+                osl=osl,
+                apc=apc,
+                extra_args=extra_args,
+                dry_run=dry_run,
+            )
+            reply_payload = {"operation": "prof", "exp_dir": exp_dir, **res}
+    except (ValueError, EvalError, OSError, TypeError) as error:
+        raise ModuleFailure(f"{msg_type} failed: {error}") from error
+
+    # Degraded results (a run that produced no metrics, an accuracy run without a score)
+    # are reported instead of being passed off as a clean answer.
+    warnings: list[str] = []
+    if msg_type == "eval.perf":
+        for item in reply_payload.get("results") or []:
+            measured = (item or {}).get("measured") or {}
+            if measured.get("extracted") is not True:
+                warnings.append(
+                    f"c{item.get('concurrency')} 没取到指标：{measured.get('extract_error') or item.get('error') or 'metrics not extracted'}"
+                )
+    elif msg_type == "eval.accuracy" and reply_payload.get("score") is None:
+        warnings.append(f"精度测试没有分数：{reply_payload.get('error') or 'no score returned'}")
+    if warnings:
+        reply_payload = {**reply_payload, "warnings": warnings}
+
+    reply = reply_envelope(message, actor="eval", reply_type="eval.result", payload=reply_payload)
+    return HandlerResult(outbound=[context.outbound(reply, f"0:{reply.recipient}:{reply.message_type}")])

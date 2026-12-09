@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rsi-agent-flow"
+version = "0.7.0"
+description = "File-message-driven workflow core for recursive inference optimization"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+rsi = "rsi.cli:main"
+readmsg = "rsi.message_cli:readmsg_main"
+sendmsg = "rsi.message_cli:sendmsg_main"
+ackmsg = "rsi.message_cli:ackmsg_main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+rsi = ["py.typed"]

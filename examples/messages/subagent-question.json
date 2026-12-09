@@ -1,0 +1,31 @@
+{
+  "protocol_version": "rsi.message.v1.0",
+  "message_id": "msg-question-001",
+  "kind": "TASK_MESSAGE",
+  "message_type": "subagent.question",
+  "payload_version": 1,
+  "run_id": "run-demo",
+  "task_id": "task-develop-1",
+  "session_id": "se-cycle-1",
+  "correlation_id": null,
+  "causation_id": null,
+  "sequence": 3,
+  "state_version": null,
+  "actor": "SE",
+  "recipient": "mainAgent",
+  "created_at": "2026-12-08T10:00:00+00:00",
+  "status": null,
+  "payload": {
+    "question_kind": "execution.permission",
+    "target": "mainAgent",
+    "question": "开发阶段是否允许重启服务？",
+    "context_refs": [],
+    "response_type": "service.restart.answer",
+    "response_schema": {
+      "required": ["allowed"],
+      "properties": {"allowed": "boolean", "reason": "string"}
+    }
+  },
+  "artifacts": [],
+  "extensions": {}
+}
