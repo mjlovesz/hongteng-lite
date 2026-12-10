@@ -41,6 +41,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--out", help="快照输出目录（默认 <workdir>/web）")
     parser.add_argument("--run", dest="run_id", help="只看/只导出这个 run（默认取最新的那个）")
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="配合 --snapshot：常驻盯着 run，阶段/轮次/实验数变了就重写一遍静态站（默认 60 秒看一次）",
+    )
+    parser.add_argument("--interval", type=float, default=60.0, help="--watch 的轮询间隔秒数（默认 60）")
     parser.add_argument("--verbose", action="store_true", help="打印每条请求（默认安静）")
     args = parser.parse_args(argv)
 
@@ -56,6 +62,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[rsi-webui] 没有这个 run：{run_id}（有的：{', '.join(runs)}）", file=sys.stderr)
                 return 1
             out = Path(args.out) if args.out else Path(workspace.root) / "web"
+            if args.watch:
+                print(f"[rsi-webui] 常驻快照：{out}　每 {args.interval:g}s 检查一次（Ctrl-C 退出）", flush=True)
+                snapshot.watch_and_write(workspace, run_id, out, interval=args.interval, log=print)
+                return 0
             result = snapshot.write_snapshot(workspace, run_id, out)
             print(json.dumps({"ok": True, "run_id": run_id, **result}, ensure_ascii=False, indent=2))
             return 0

@@ -1432,6 +1432,28 @@ class SnapshotTests(unittest.TestCase):
         self.assertIn("结论：", next(raw.glob("experience--*.md")).read_text(encoding="utf-8"))
         self.assertGreater(self.result["pages"], 12)
 
+    def test_snapshot_key_tracks_stage_and_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_root, mailbox_root = workspace_roots(Path(tmp))
+            runs_root.mkdir(parents=True, exist_ok=True)
+            mailbox_root.mkdir(parents=True, exist_ok=True)
+            state, _outbound = FlowEngine(runs_root=runs_root).create_and_start(
+                workdir=tmp, run_id=RUN_ID + "-key"
+            )
+            workspace = facts.Workspace.open(tmp)
+            first = snapshot.snapshot_key(workspace, state["run_id"])
+            path = runs_root / state["run_id"] / "state.json"
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            stored["stage"] = "SE_REVIEW"
+            path.write_text(json.dumps(stored, ensure_ascii=False), encoding="utf-8")
+            self.assertNotEqual(first, snapshot.snapshot_key(workspace, state["run_id"]))
+
+    def test_watch_writes_one_round(self) -> None:
+        out = self.workdir / "web-watch"
+        result = snapshot.watch_and_write(self.workspace, self.run_id, out, interval=1.0, rounds=1)
+        self.assertEqual(1, result["rounds"])
+        self.assertTrue((out / "index.html").exists())
+
 
 class ReadOnlyTests(unittest.TestCase):
     FORBIDDEN_NAMES = {"atomic_write", "FlowEngine", "FileMailbox", "MessageBus", "handler_worker"}

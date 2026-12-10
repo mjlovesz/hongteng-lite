@@ -166,4 +166,52 @@ def write_snapshot(
     }
 
 
-__all__ = ["MAIN_PAGES", "SnapshotContext", "slug", "write_snapshot"]
+def snapshot_key(workspace: facts.Workspace, run_id: str) -> tuple[Any, ...]:
+    """"要不要重新生成"的判据：阶段/状态/轮次/实验数/文档数/经验数变了才刷。
+
+    不按文件指纹刷：一次快照要写十几 MB、七十多页，运行中的 run 每几秒就变一次，
+    照指纹刷等于给磁盘做压测。这里只在乎"页面上会出现新东西"的节点。
+    """
+    state, _error = workspace.read_state(run_id)
+    if not isinstance(state, dict):
+        return ("unreadable",)
+    return (
+        state.get("status"),
+        state.get("stage"),
+        state.get("round"),
+        len(state.get("experiments") or {}),
+        len(workspace.report_files()),
+        len(workspace.experience_files()),
+        len(state.get("incidents") or []),
+    )
+
+
+def watch_and_write(
+    workspace: facts.Workspace,
+    run_id: str,
+    out_dir: str | Path,
+    *,
+    interval: float = 60.0,
+    rounds: int = 0,
+    log: Any = None,
+) -> dict[str, Any]:
+    """盯着 run，变了就重写一遍静态站。`rounds>0` 时跑够这么多轮就退出（测试/演练用）。"""
+    import time
+
+    out = Path(out_dir)
+    last: tuple[Any, ...] | None = None
+    done = 0
+    while True:
+        key = snapshot_key(workspace, run_id)
+        if key != last:
+            result = write_snapshot(workspace, run_id, out)
+            last = key
+            done += 1
+            if log is not None:
+                log(f'[rsi-webui] 快照已更新 -> {result["index"]}（{result["pages"]} 页 / {result["files"]} 文件）')
+        if rounds and done >= rounds:
+            return {"rounds": done, "out": str(out)}
+        time.sleep(max(1.0, float(interval)))
+
+
+__all__ = ["MAIN_PAGES", "SnapshotContext", "slug", "snapshot_key", "watch_and_write", "write_snapshot"]
