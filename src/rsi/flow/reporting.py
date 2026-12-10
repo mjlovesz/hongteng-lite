@@ -1,4 +1,6 @@
-"""异常告知：出了什么事，都必须让用户看到。
+"""文件职责：把每一类出错都记成 incident 落盘并推给协调者，事故文案集中写在这里。
+
+异常告知：出了什么事，都必须让用户看到。
 
 职责范围（只管"把一件出错的事记下来、推给协调者"）：
 - 管：incident 落盘（`incidents.jsonl`）并记进 run 状态；同一个来源连续失败的计数；模块回执里的
@@ -39,7 +41,9 @@ def incident(
     max_attempts: int | None = None,
     detail: dict[str, Any] | None = None,
 ) -> Any:
-    """记下一条事故，并把它作为 `workflow.incident` 事件推给协调者。"""
+    """记一条事故：写 incidents.jsonl、追加进 run 状态，并作为 workflow.incident 事件发给协调者。做法：组装 Incident，尽力写盘并把写盘错误记进 detail，把记录追加到 state 的 incidents 且只保留最近若干条，最后经 ctx.send 推事件。
+
+    记下一条事故，并把它作为 `workflow.incident` 事件推给协调者。"""
     state = ctx.state
     record = Incident(
         severity=severity,  # type: ignore[arg-type]
@@ -70,18 +74,23 @@ def incident(
 
 
 def source_of(message_type: str) -> str:
-    """`eval.final` -> `eval`：这条消息属于哪个模块。"""
+    """从消息类型里取出模块名，例如 eval.final 归到 eval。
+
+    `eval.final` -> `eval`：这条消息属于哪个模块。"""
     return str(message_type or "").split(".", 1)[0] or "module"
 
 
 def note_failure(ctx: Any, source: str) -> int:
-    """同一个来源又失败了一次；返回连着失败了几次。"""
+    """把某个来源的连续失败次数加一并返回。
+
+    同一个来源又失败了一次；返回连着失败了几次。"""
     streaks = ctx.state.setdefault("failure_streaks", {})
     streaks[source] = int(streaks.get(source, 0)) + 1
     return streaks[source]
 
 
 def clear_failures(ctx: Any, source: str) -> None:
+    """清掉某个来源的连续失败计数。"""
     ctx.state.setdefault("failure_streaks", {}).pop(source, None)
 
 
@@ -100,7 +109,9 @@ def spec_violation(
     exp_id: str | None = None,
     step: str | None = None,
 ) -> Any:
-    """一条消息的定义不符（请求或回执），记成事故。"""
+    """把一条不符合步骤定义的消息（请求或回执）记成事故。做法：按 direction 区分请求与回执，组装错误文案和 violations 明细后交给 incident。
+
+    一条消息的定义不符（请求或回执），记成事故。"""
     side = "回执" if direction == "output" else "请求"
     return incident(
         ctx,
@@ -133,7 +144,9 @@ def module_warnings(
     step: str | None,
     call_id: str | None,
 ) -> list[Any]:
-    """模块降级完成了，但必须说清楚它跳过了什么。
+    """把模块降级回执里的 warnings 以及 eval 未声明的不完整记录转成事故。做法：先清掉该来源的失败计数，逐条 warnings 记 bypass 事故；eval.final 里 complete 为 false 又没 warnings 时再补一条不完整记录事故。
+
+    模块降级完成了，但必须说清楚它跳过了什么。
 
     这里沉默是最坏的结果：流程带着一个洞往下走，而用户永远不知道少了一个数、跳了一个文件。
     """
@@ -192,7 +205,9 @@ def module_warnings(
 def outer_loop_failed(
     ctx: Any, *, source: str, error: str, error_type: str, severity: str, streak: int, scope: dict[str, Any]
 ) -> None:
-    """外环（经验治理）的一步没做成：内环不受影响，同一个来源连续失败才升级。"""
+    """外环一步没做成：内环不受影响，记录连续失败次数。
+
+    外环（经验治理）的一步没做成：内环不受影响，同一个来源连续失败才升级。"""
     incident(
         ctx,
         severity=severity,
@@ -214,7 +229,9 @@ def outer_loop_failed(
 def failure_after_conclusion(
     ctx: Any, *, exp_id: str, error: str, error_type: str, source: str, scope: dict[str, Any]
 ) -> None:
-    """实验已经有结论了，这个失败不再影响它（比如收尾之后还卡这一步没成）。"""
+    """实验已有结论后才到的失败：记录但不影响该实验。
+
+    实验已经有结论了，这个失败不再影响它（比如收尾之后还卡这一步没成）。"""
     incident(
         ctx,
         severity=BYPASS,
@@ -229,7 +246,9 @@ def failure_after_conclusion(
 
 
 def baseline_failed(ctx: Any, *, error: str, error_type: str, source: str, scope: dict[str, Any]) -> None:
-    """基线没建立起来：后面的实验没有可对比的参照。"""
+    """基线没建立起来：记为致命事故，后续实验无从对比。
+
+    基线没建立起来：后面的实验没有可对比的参照。"""
     incident(
         ctx,
         severity=FATAL,
@@ -254,7 +273,9 @@ def experiment_failed(
     streak: int,
     scope: dict[str, Any],
 ) -> None:
-    """一个实验的这一步没做成：只影响它自己，SE 复盘时会看到；同一个来源连续失败才升级。"""
+    """某个实验的一步没做成：只影响它自己，记录连续失败次数。
+
+    一个实验的这一步没做成：只影响它自己，SE 复盘时会看到；同一个来源连续失败才升级。"""
     incident(
         ctx,
         severity=severity,
@@ -272,7 +293,9 @@ def experiment_failed(
 def module_retrying(
     ctx: Any, *, message_type: str, timeout: float, scope: dict[str, Any]
 ) -> None:
-    """模块在期限内没回音：同一个调用已经重发。"""
+    """模块在期限内没回音、已重发：记一条可重试事故。
+
+    模块在期限内没回音：同一个调用已经重发。"""
     incident(
         ctx,
         severity=RETRYABLE,
@@ -289,7 +312,9 @@ def module_retrying(
 def task_retrying(
     ctx: Any, *, step_id: str, task_id: str, timeout: float, scope: dict[str, Any]
 ) -> None:
-    """agent 任务在期限内没回音，而这一步声明了重发是安全的：已经重新下发。"""
+    """agent 任务超时且这一步允许重发：记一条可重试事故。
+
+    agent 任务在期限内没回音，而这一步声明了重发是安全的：已经重新下发。"""
     incident(
         ctx,
         severity=RETRYABLE,
@@ -314,7 +339,9 @@ def task_timed_out(
     fatal: bool,
     scope: dict[str, Any],
 ) -> None:
-    """agent 任务到期限也没回音：run 自己的步骤和基线因此失败，单个实验只失败它自己。"""
+    """agent 任务到期没回执：按 fatal 决定是整个 run 失败还是只失败该实验。
+
+    agent 任务到期限也没回音：run 自己的步骤和基线因此失败，单个实验只失败它自己。"""
     incident(
         ctx,
         severity=FATAL if fatal else BYPASS,

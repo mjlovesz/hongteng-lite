@@ -1,4 +1,7 @@
-"""Standalone readmsg/sendmsg/ackmsg commands for the file mailbox transport."""
+"""文件职责：提供独立的 readmsg/sendmsg/ackmsg 命令行入口，直接操作文件邮箱收发与确认消息。
+
+Standalone readmsg/sendmsg/ackmsg commands for the file mailbox transport.
+"""
 
 from __future__ import annotations
 
@@ -17,14 +20,17 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _default_handlers() -> str:
+    """返回处理器注册表文件路径：优先环境变量 RSI_HANDLERS_FILE，否则用仓库根目录的 handlers.json。"""
     return os.environ.get("RSI_HANDLERS_FILE") or str(_REPO_ROOT / "handlers.json")
 
 
 def _print(messages: list[MessageEnvelope]) -> None:
+    """把消息列表按信封字典形式序列化成 JSON 数组打印到标准输出。"""
     print(json.dumps([message.to_dict() for message in messages], ensure_ascii=False, indent=2))
 
 
 def _mailbox_args(parser: argparse.ArgumentParser) -> None:
+    """给参数解析器加上 --root、--namespace 与 --max-message-bytes 三个公共选项。"""
     parser.add_argument(
         "--root",
         help="mailbox root, i.e. <workdir>/.rsi/mailbox; defaults to $RSI_MAILBOX_ROOT",
@@ -34,7 +40,10 @@ def _mailbox_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _mailbox_root(parser: argparse.ArgumentParser, args: argparse.Namespace) -> str:
-    """A mailbox root is never guessed: without one these commands would write next to the code."""
+    """取得邮箱根目录：来自 --root 或 RSI_MAILBOX_ROOT，都没有时报参数错误。
+
+    A mailbox root is never guessed: without one these commands would write next to the code.
+    """
     root = args.root or os.environ.get("RSI_MAILBOX_ROOT")
     if not root:
         parser.error("mailbox root is required: pass --root <workdir>/.rsi/mailbox or set RSI_MAILBOX_ROOT")
@@ -42,6 +51,8 @@ def _mailbox_root(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
 
 
 def readmsg_main(argv: list[str] | None = None) -> int:
+    """readmsg 命令入口：从指定角色邮箱读取未读消息并打印。做法：解析参数后据 --consume 选择 consume 或 peek；非 strict 模式先记录死信条数、读完再报告新增死信；遇到无效消息则输出错误 JSON 并返回 1。
+    """
     parser = argparse.ArgumentParser(prog="readmsg.py")
     parser.add_argument("role", help="mailbox role, for example mainAgent")
     parser.add_argument("mode", nargs="?", default="nowait", choices=["nowait", "wait"])
@@ -105,6 +116,8 @@ def readmsg_main(argv: list[str] | None = None) -> int:
 
 
 def ackmsg_main(argv: list[str] | None = None) -> int:
+    """ackmsg 命令入口：确认或拒绝指定角色邮箱中的一条消息。做法：先校验 --reject/--reason/--reject-head 与 message_id 的组合，再调用 reject 移入死信或调用 acknowledge 推进游标，最后打印结果 JSON。
+    """
     parser = argparse.ArgumentParser(prog="ackmsg.py")
     parser.add_argument("role")
     parser.add_argument("message_id", nargs="?")
@@ -133,6 +146,8 @@ def ackmsg_main(argv: list[str] | None = None) -> int:
 
 
 def sendmsg_main(argv: list[str] | None = None) -> int:
+    """sendmsg 命令入口：用 --context 或完整信封文件发送一条消息。做法：要求 context 与 file 二选一，context 模式构造 agent.message，file 模式解析信封并校验 --to 与收件人一致；最后经 MessageBus 投递，失败时打印回执与错误并返回 1。
+    """
     parser = argparse.ArgumentParser(prog="sendmsg.py")
     parser.add_argument("--to", help="destination mailbox; required with --context")
     parser.add_argument("--from", dest="sender", default="user")

@@ -1,4 +1,6 @@
-"""Pure experience-governance math for the RSI outer loop: no I/O, no mailbox, no run state.
+"""文件职责：用纯函数计算经验治理的四项指标、过期与条件失配判定、去重/冲突候选和退休建议（不读写文件）。
+
+Pure experience-governance math for the RSI outer loop: no I/O, no mailbox, no run state.
 
 职责范围（公共纯函数，谁都能调，不产生模块耦合）：
 - 管：外环经验治理的指标——命中率、引用→采纳率、同类故障复发率、误用率、未声明引用统计、
@@ -53,7 +55,10 @@ _TOKEN_CJK = re.compile(r"[\u4e00-\u9fff]")
 
 
 def review_thresholds(contract: dict[str, Any] | None) -> dict[str, Any]:
-    """Retirement thresholds from the contract's `review` section, defaults filled in."""
+    """从契约的 review 段读出退休门槛，缺的用默认值补齐。
+
+    Retirement thresholds from the contract's `review` section, defaults filled in.
+    """
     review = (contract or {}).get("review") or {}
     limits = dict(DEFAULT_REVIEW_THRESHOLDS)
     if isinstance(review, dict):
@@ -64,31 +69,44 @@ def review_thresholds(contract: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def _ratio(numerator: int, denominator: int) -> float | None:
-    """`numerator / denominator`, or None when there is nothing to divide by."""
+    """算 numerator/denominator 的比值（保留 6 位小数），分母不为正时返回 None。
+
+    `numerator / denominator`, or None when there is nothing to divide by.
+    """
     return None if denominator <= 0 else round(numerator / denominator, 6)
 
 
 def _ids(event: dict[str, Any], key: str) -> set[str]:
+    """把事件里 key 字段的列表整理成去掉空白项后的字符串集合。"""
     return {str(item) for item in (event.get(key) or []) if str(item).strip()}
 
 
 def _cited(citations: list[dict[str, Any]], experience_id: str) -> list[dict[str, Any]]:
+    """筛出引用列表里明确包含该经验 id 的事件。"""
     return [item for item in citations if experience_id in _ids(item, "experience_ids")]
 
 
 def _decision(citation: dict[str, Any]) -> str:
+    """取引用事件的裁决并统一成大写，缺失时返回空串。"""
     return str(citation.get("decision") or "").strip().upper()
 
 
 def hit_rate(retrievals: list[dict[str, Any]], ids: set[str]) -> dict[str, Any]:
-    """How often a retrieval returned at least one of `ids` (an entry, or a whole kind)."""
+    """统计检索事件中至少命中 ids 之一的比例（ids 可是一条经验，也可是一整个 kind）。
+
+    How often a retrieval returned at least one of `ids` (an entry, or a whole kind).
+    """
     total = len(retrievals)
     hits = sum(1 for item in retrievals if ids & _ids(item, "hit_ids"))
     return {"retrievals": total, "hits": hits, "rate": _ratio(hits, total)}
 
 
 def adoption_stats(citations: list[dict[str, Any]], experience_id: str) -> dict[str, Any]:
-    """Citation -> adoption: cited and the experiment was ADOPT, over citations that got a verdict.
+    """引用→采纳率：已给出裁决的引用里判为 ADOPT 的比例。
+
+    做法：先筛出该经验的引用，再只保留带 ADOPT/REJECT 裁决的，分子是其中 ADOPT 数、分母是已裁决数。
+
+    Citation -> adoption: cited and the experiment was ADOPT, over citations that got a verdict.
 
     Citations without a verdict (e.g. an SE-level citation) count as citations but stay out of
     the ratio — an experiment that never reached a decision says nothing about the experience.
@@ -105,7 +123,11 @@ def adoption_stats(citations: list[dict[str, Any]], experience_id: str) -> dict[
 
 
 def recurrence_stats(citations: list[dict[str, Any]], entry: dict[str, Any]) -> dict[str, Any]:
-    """Same-kind failure recurrence: cited, yet the run still hit a failure tagged like the entry.
+    """同类故障复发率：被引用了却仍出现与条目同 tag 故障的比例（execution 经验的主指标）。
+
+    做法：取该经验的引用事件，统计 failure_tags 与其 tags（小写去空白）有交集的条数，除以引用数。
+
+    Same-kind failure recurrence: cited, yet the run still hit a failure tagged like the entry.
 
     The main metric for `execution` experiences — an avoid-the-pitfall entry that was cited and
     the pit still happened did not do its job, whatever the optimization itself achieved.
@@ -124,7 +146,9 @@ def recurrence_stats(citations: list[dict[str, Any]], entry: dict[str, Any]) -> 
 def misuse_stats(
     citations: list[dict[str, Any]], misuses: list[dict[str, Any]], experience_id: str
 ) -> dict[str, Any]:
-    """Explicitly reported misuse over citations.
+    """误用率：显式 experience.misuse 次数除以该经验的被引用次数。
+
+    Explicitly reported misuse over citations.
 
     Only `experience.misuse` counts. "Cited and the experiment failed" is *not* misuse: the
     optimization may simply have been ineffective (a weak signal, kept out of this number).
@@ -135,7 +159,10 @@ def misuse_stats(
 
 
 def citation_declaration_stats(citations: list[dict[str, Any]]) -> dict[str, Any]:
-    """How many citation events actually declared experiences (missing declarations are reported)."""
+    """统计引用事件中真正声明了经验的比例，并列出未声明事件对应的 exp_id/run_id。
+
+    How many citation events actually declared experiences (missing declarations are reported).
+    """
     undeclared = [str(item.get("exp_id") or item.get("run_id") or "") for item in citations if not _ids(item, "experience_ids")]
     return {
         "events": len(citations),
@@ -146,6 +173,7 @@ def citation_declaration_stats(citations: list[dict[str, Any]]) -> dict[str, Any
 
 
 def _parse_time(value: Any) -> datetime | None:
+    """把时间值（datetime 或 ISO 字符串）解析成带时区的 datetime，解析失败返回 None。"""
     if isinstance(value, datetime):
         return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
     text = str(value or "").strip()
@@ -159,7 +187,10 @@ def _parse_time(value: Any) -> datetime | None:
 
 
 def is_expired(entry: dict[str, Any], now: Any = None) -> bool:
-    """True when the entry's `valid_until` has passed. An unparsable date is not "expired"."""
+    """判断条目的 valid_until 是否已过期；日期缺失或不可解析时不算过期。
+
+    True when the entry's `valid_until` has passed. An unparsable date is not "expired".
+    """
     deadline = _parse_time(entry.get("valid_until"))
     if deadline is None:
         return False
@@ -168,7 +199,11 @@ def is_expired(entry: dict[str, Any], now: Any = None) -> bool:
 
 
 def condition_mismatch(entry: dict[str, Any], contract: dict[str, Any] | None) -> list[str]:
-    """Structured applicability conditions that no longer match the contract.
+    """比较条目 metadata.conditions 与当前契约，列出不再匹配的条件原因码。
+
+    做法：依次比对 engine 名称、engine 版本、scenario 的 isl/osl/平均前缀缓存命中率和硬件，任一不一致就追加对应原因。
+
+    Structured applicability conditions that no longer match the contract.
 
     Only `metadata.conditions` is compared (engine / engine_version / scenario / hardware);
     the free-text `applies_when` is never parsed — a human reads that.
@@ -212,7 +247,10 @@ def condition_mismatch(entry: dict[str, Any], contract: dict[str, Any] | None) -
 
 
 def _tokens(text: Any) -> set[str]:
-    """Word tokens plus CJK bigrams; enough to compare short titles and conclusions."""
+    """把文本切成词 token 加中文二字组，够用于比较短标题和结论。
+
+    Word tokens plus CJK bigrams; enough to compare short titles and conclusions.
+    """
     lowered = str(text or "").lower()
     tokens = set(_TOKEN_WORD.findall(lowered))
     chars = _TOKEN_CJK.findall(lowered)
@@ -223,7 +261,10 @@ def _tokens(text: Any) -> set[str]:
 
 
 def similarity(left: Any, right: Any) -> float:
-    """Jaccard similarity of the token sets of two texts (0.0 when either is empty)."""
+    """两段文本 token 集合的 Jaccard 相似度，任一侧为空时返回 0.0。
+
+    Jaccard similarity of the token sets of two texts (0.0 when either is empty).
+    """
     first, second = _tokens(left), _tokens(right)
     if not first or not second:
         return 0.0
@@ -231,6 +272,7 @@ def similarity(left: Any, right: Any) -> float:
 
 
 def _tag_overlap(left: dict[str, Any], right: dict[str, Any]) -> float:
+    """两条经验 tags（小写去空白）的 Jaccard 重叠度，任一侧为空返回 0.0。"""
     first = {str(tag).strip().lower() for tag in (left.get("tags") or []) if str(tag).strip()}
     second = {str(tag).strip().lower() for tag in (right.get("tags") or []) if str(tag).strip()}
     if not first or not second:
@@ -239,11 +281,16 @@ def _tag_overlap(left: dict[str, Any], right: dict[str, Any]) -> float:
 
 
 def _normalized(value: Any) -> str:
+    """把值转成小写、去首尾空白并把连续空白压成一个空格，用于文本比较。"""
     return re.sub(r"\s+", " ", str(value or "").strip().lower())
 
 
 def duplicate_candidates(entries: list[dict[str, Any]], *, threshold: float = 0.6) -> list[dict[str, Any]]:
-    """Pairs that look like the same lesson: same kind, same applicability, similar title or tags.
+    """找出疑似同一条经验的对子：kind 相同、适用条件一致且标题或 tags 相似。
+
+    做法：两两组合同 kind 的条目，适用条件（applies_when）不同则跳过，再按标题相似度或 tags 重叠判为 TITLE_SIMILAR / TAGS_OVERLAP。
+
+    Pairs that look like the same lesson: same kind, same applicability, similar title or tags.
 
     Purely a suggestion for the review package — merging is a human decision.
     """
@@ -278,7 +325,11 @@ def duplicate_candidates(entries: list[dict[str, Any]], *, threshold: float = 0.
 def conflict_candidates(
     candidates: list[dict[str, Any]], accepted: list[dict[str, Any]], *, threshold: float = 0.5
 ) -> list[dict[str, Any]]:
-    """Unreviewed entries on the same topic as an accepted one but with a different conclusion.
+    """找出与已接受条目同主题但结论不同的未评审条目（只是候选，不判定真伪矛盾）。
+
+    做法：对每条有结论的未评审条目遍历同 kind 的已接受条目，主题相似（标题或 tags）而结论相似度低于门槛就记一对冲突候选。
+
+    Unreviewed entries on the same topic as an accepted one but with a different conclusion.
 
     `detection` is heuristic on purpose: whether two conclusions really contradict each other
     is not decided here. The pair is surfaced so the human review has to rule on it explicitly.
@@ -322,7 +373,10 @@ def entry_metrics(
     now: Any = None,
     contract: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """All four metrics plus expiry for one entry."""
+    """算单个条目的四项指标、是否过期以及适用条件是否失配。
+
+    All four metrics plus expiry for one entry.
+    """
     experience_id = str(entry.get("experience_id") or "")
     return {
         "experience_id": experience_id,
@@ -339,7 +393,11 @@ def entry_metrics(
 def retire_suggestion(
     entry: dict[str, Any], stats: dict[str, Any], thresholds: dict[str, Any] | None = None
 ) -> dict[str, Any] | None:
-    """Whether to *suggest* retiring an entry; a human confirms, nothing is retired here.
+    """判断某条目是否该“建议”退休（只建议不执行），返回原因清单或 None。
+
+    做法：按 kind 分别检查误用率、采纳率（optimization）与复发率（execution）是否达到门槛，再加上过期和条件失配原因，无原因则不返回。
+
+    Whether to *suggest* retiring an entry; a human confirms, nothing is retired here.
 
     `optimization` leans on the adoption rate, `execution` on the recurrence rate (its adoption
     rate is polluted by whether the optimization itself worked), and any kind on explicit
@@ -389,7 +447,12 @@ def experience_metrics(
     contract: dict[str, Any] | None = None,
     thresholds: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Metric snapshot: per entry, per kind (all three kinds are measured alike) and totals."""
+    """输出指标快照：逐条目、逐 kind、声明统计与退休建议。
+
+    做法：先逐条目算指标，再按 kind 聚合引用/已裁决/采纳/误用与过期数，最后收集退休建议。
+
+    Metric snapshot: per entry, per kind (all three kinds are measured alike) and totals.
+    """
     by_entry: dict[str, Any] = {}
     for entry in entries:
         stats = entry_metrics(entry, retrievals, citations, misuses, now=now, contract=contract)

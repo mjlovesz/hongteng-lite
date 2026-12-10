@@ -1,4 +1,6 @@
-"""RSI flow package: contract, eval, compare, resource, experience, workflow engine and driver.
+"""文件职责：workflow 包的门面——把各模块的 handler 与常用函数汇总导出，并说明各文件的职责分工。
+
+RSI flow package: contract, eval, compare, resource, experience, workflow engine and driver.
 
 Each module has its own responsibility and talks to the others only through `msg`:
 

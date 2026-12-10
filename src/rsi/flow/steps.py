@@ -1,4 +1,6 @@
-"""消息定义：每条消息一份定义文件，这里只负责加载和校验。
+"""文件职责：加载 `schemas/messages/` 下的消息定义，并据此严格校验 workflow 发出与收到的消息。
+
+消息定义：每条消息一份定义文件，这里只负责加载和校验。
 
 职责范围（只管"每条消息长什么样"，不管流程怎么走）：
 - 管：从 `schemas/messages/` 加载定义（一条消息一个文件）；发出前按定义组装并严格校验请求
@@ -86,6 +88,7 @@ class Violation:
     message: str
 
     def to_dict(self) -> dict[str, str]:
+        """把一条违规项转成 field / rule / message 三个键的字典。"""
         return {"field": self.field, "rule": self.rule, "message": self.message}
 
 
@@ -103,6 +106,8 @@ class Field:
     source: str = ""
 
     def to_dict(self) -> dict[str, Any]:
+        """把一个字段声明转成可序列化的字典。
+        只写非默认值：required 总是写，其余字段仅在偏离默认值时才带上。"""
         data: dict[str, Any] = {"name": self.name, "type": self.type, "required": self.required}
         if not self.allow_empty:
             data["allow_empty"] = False
@@ -151,6 +156,7 @@ class StepSpec:
     rule_names: Mapping[str, tuple[str, ...]] = dataclass_field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        """把一条消息定义完整序列化成可 JSON 落盘的字典。"""
         return {
             "step_id": self.step_id,
             "kind": self.kind,
@@ -185,6 +191,8 @@ RECORDS: dict[str, tuple[Field, ...]] = {}
 
 
 def _type_ok(value: Any, type_name: str) -> bool:
+    """判断一个值是否符合声明的类型名。
+    先剥掉 list[...] 外壳逐个递归检查元素，再依次识别记录名与 int / bool / number / dict / list / 字符串类类型，其中 bool 不算 int。"""
     name = type_name.strip()
     if name in ("any", ""):
         return True
@@ -211,6 +219,8 @@ def _type_ok(value: Any, type_name: str) -> bool:
 
 
 def _known_type(name: str) -> bool:
+    """判断类型名是否是已声明的类型（标量、list[...] 或 RECORDS 里的记录名）。
+    标量直接查表，list[...] 剥掉外壳递归判断内层，其余按记录名查 RECORDS。"""
     name = name.strip()
     if name in _SCALAR_TYPES:
         return True
@@ -220,13 +230,17 @@ def _known_type(name: str) -> bool:
 
 
 def _is_empty(value: Any) -> bool:
+    """判断字符串、列表、字典或元组是否为空（长度为 0）。"""
     return isinstance(value, (str, list, dict, tuple)) and len(value) == 0
 
 
 def check_fields(
     fields: Sequence[Field], payload: Mapping[str, Any], *, prefix: str = "", where: str = "payload"
 ) -> list[Violation]:
-    """Check one flat payload against a declared field table."""
+    """按声明的字段表检查一个平铺的 payload，返回全部违规项。
+    先确认 payload 是映射，再逐字段查缺失、null、类型、枚举与非空，遇到 list[记录名] 时按下标前缀递归检查每个元素。
+
+    Check one flat payload against a declared field table."""
     violations: list[Violation] = []
     if not isinstance(payload, Mapping):
         return [Violation(prefix or where, "type", f"{prefix or where} 必须是对象")]
@@ -257,6 +271,7 @@ def check_fields(
 
 
 def format_violations(message_id: str, violations: Sequence[Violation], *, where: str) -> str:
+    """把违规项列表拼成一条带消息名和违规位置的报错文本。"""
     return f"{message_id} 的{where}不符合定义 {message_id}.json：" + "; ".join(
         f"{item.field}: {item.message}" for item in violations
     )
@@ -271,12 +286,16 @@ RULES: dict[str, Check] = {}
 
 
 def _rule(check: Check) -> Check:
+    """把检查函数按函数名登记进 RULES 并原样返回，供定义文件按名引用。"""
     RULES[check.__name__] = check
     return check
 
 
 def _cards_must_match_round(output: Mapping[str, Any], context: Mapping[str, Any], key: str) -> list[Violation]:
-    """A round must come back with exactly the number of cards the contract asks for."""
+    """检查一轮回执里的卡片数量是否正好等于契约要求的一轮实验数。
+    从 context 取 experiments_per_round，卡片不是列表就放行，数量不符时报一条 card_count 违规。
+
+    A round must come back with exactly the number of cards the contract asks for."""
     expected = context.get("experiments_per_round")
     cards = output.get(key)
     if not isinstance(cards, list):
@@ -288,6 +307,7 @@ def _cards_must_match_round(output: Mapping[str, Any], context: Mapping[str, Any
 
 @_rule
 def contract_non_empty(output: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """要求 output.contract 是非空对象。"""
     contract = output.get("contract")
     if not isinstance(contract, dict) or not contract:
         return [Violation("contract", "non_empty", "契约必须是非空对象")]
@@ -296,6 +316,7 @@ def contract_non_empty(output: Mapping[str, Any], context: Mapping[str, Any]) ->
 
 @_rule
 def ready_must_be_true(output: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """要求 output.ready 严格为 true。"""
     if output.get("ready") is not True:
         return [Violation("ready", "must_be_true", "ready 必须为 true（先把测压环境存给 eval 模块）")]
     return []
@@ -303,6 +324,7 @@ def ready_must_be_true(output: Mapping[str, Any], context: Mapping[str, Any]) ->
 
 @_rule
 def code_repo_path_required(output: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """要求 output.code_repo.path 是非空路径。"""
     repo = output.get("code_repo")
     if not isinstance(repo, dict) or not str(repo.get("path") or "").strip():
         return [Violation("code_repo.path", "required", "code_repo.path 必须是非空路径")]
@@ -311,6 +333,7 @@ def code_repo_path_required(output: Mapping[str, Any], context: Mapping[str, Any
 
 @_rule
 def analysis_report_non_empty(output: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """要求 output.analysis_report 是非空路径字符串。"""
     report = output.get("analysis_report")
     if not isinstance(report, str) or not report.strip():
         return [Violation("analysis_report", "non_empty", "analysis_report 必须是非空路径")]
@@ -319,12 +342,16 @@ def analysis_report_non_empty(output: Mapping[str, Any], context: Mapping[str, A
 
 @_rule
 def experiment_card_count_matches_round(output: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """要求 experiment_cards 的张数与契约规定的一轮实验数一致。"""
     return _cards_must_match_round(output, context, "experiment_cards")
 
 
 @_rule
 def next_card_count_matches_round(output: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
-    """SE gives the next round's cards only when the run goes on; then it must be a full round."""
+    """要求继续跑时给出的下一轮卡片是一整轮。
+    next_cards 为 None 时按 context.require_next_cards 决定是否算缺失，有值时先查是不是数组，再按一轮的张数校验。
+
+    SE gives the next round's cards only when the run goes on; then it must be a full round."""
     if output.get("next_cards") is None:
         if context.get("require_next_cards"):
             return [Violation("next_cards", "required", "缺少必填字段 next_cards")]
@@ -336,6 +363,7 @@ def next_card_count_matches_round(output: Mapping[str, Any], context: Mapping[st
 
 @_rule
 def merge_experiment_is_card(output: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """要求 merge_experiment（若给出）是实验卡对象。"""
     merge = output.get("merge_experiment")
     if merge is not None and not isinstance(merge, dict):
         return [Violation("merge_experiment", "type", "merge_experiment 必须是实验卡对象")]
@@ -344,6 +372,7 @@ def merge_experiment_is_card(output: Mapping[str, Any], context: Mapping[str, An
 
 @_rule
 def exp_id_matches_task(output: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """要求回执里的 exp_id 与任务下发的 exp_id 一致。"""
     expected = context.get("exp_id")
     reported = output.get("exp_id")
     if expected and reported is not None and str(reported) != str(expected):
@@ -353,6 +382,7 @@ def exp_id_matches_task(output: Mapping[str, Any], context: Mapping[str, Any]) -
 
 @_rule
 def release_exactly_one_target(payload: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """要求 resource.release 的 alloc_id 与 request_id 恰好给一个。"""
     has_alloc = bool(str(payload.get("alloc_id") or "").strip())
     has_request = bool(str(payload.get("request_id") or "").strip())
     if has_alloc == has_request:
@@ -362,6 +392,7 @@ def release_exactly_one_target(payload: Mapping[str, Any], context: Mapping[str,
 
 @_rule
 def granted_needs_alloc_id(payload: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """status=granted 时必须带 allocation.alloc_id。"""
     if str(payload.get("status") or "") != "granted":
         return []
     allocation = payload.get("allocation")
@@ -372,6 +403,7 @@ def granted_needs_alloc_id(payload: Mapping[str, Any], context: Mapping[str, Any
 
 @_rule
 def queued_needs_request_id(payload: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """status=queued 时必须带 request_id。"""
     if str(payload.get("status") or "") == "queued" and not str(payload.get("request_id") or "").strip():
         return [Violation("request_id", "required", "queued 必须带 request_id")]
     return []
@@ -379,6 +411,7 @@ def queued_needs_request_id(payload: Mapping[str, Any], context: Mapping[str, An
 
 @_rule
 def denied_needs_reason(payload: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """status=denied 时必须带 reason。"""
     if str(payload.get("status") or "") == "denied" and not str(payload.get("reason") or "").strip():
         return [Violation("reason", "required", "denied 必须带 reason")]
     return []
@@ -386,6 +419,7 @@ def denied_needs_reason(payload: Mapping[str, Any], context: Mapping[str, Any]) 
 
 @_rule
 def exp_ids_non_empty(payload: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """要求 exp_ids 是非空数组。"""
     exp_ids = payload.get("exp_ids")
     if not isinstance(exp_ids, list) or not exp_ids:
         return [Violation("exp_ids", "non_empty", "exp_ids 必须是非空数组")]
@@ -394,6 +428,7 @@ def exp_ids_non_empty(payload: Mapping[str, Any], context: Mapping[str, Any]) ->
 
 @_rule
 def machines_non_empty(payload: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """要求 machines 是非空数组。"""
     machines = payload.get("machines")
     if not isinstance(machines, list) or not machines:
         return [Violation("machines", "non_empty", "machines 必须是非空数组")]
@@ -402,6 +437,7 @@ def machines_non_empty(payload: Mapping[str, Any], context: Mapping[str, Any]) -
 
 @_rule
 def incident_ids_or_all(payload: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """要求 incident_ids 非空，或显式给 all=true。"""
     if payload.get("all") is True:
         return []
     ids = payload.get("incident_ids")
@@ -412,6 +448,8 @@ def incident_ids_or_all(payload: Mapping[str, Any], context: Mapping[str, Any]) 
 
 @_rule
 def review_decision_valid(payload: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """校验评审命令的 decision 取值，以及 edit 时必须带 patch。
+    把 decision 归一成小写后要求属于 accept / reject / retire / edit，decision=edit 时再要求 patch 是对象。"""
     decision = str(payload.get("decision") or "").strip().lower()
     if decision not in {"accept", "reject", "retire", "edit"}:
         return [Violation("decision", "enum", "decision 必须是 accept / reject / retire / edit 之一")]
@@ -422,6 +460,7 @@ def review_decision_valid(payload: Mapping[str, Any], context: Mapping[str, Any]
 
 @_rule
 def workdir_non_empty(output: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """要求 output.workdir 是非空路径。"""
     if not str(output.get("workdir") or "").strip():
         return [Violation("workdir", "non_empty", "workdir 必须是非空路径")]
     return []
@@ -429,6 +468,7 @@ def workdir_non_empty(output: Mapping[str, Any], context: Mapping[str, Any]) -> 
 
 @_rule
 def mode_in_existing_new(output: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """要求 mode（若给出）只能是 existing 或 new。"""
     mode = str(output.get("mode") or "").strip().lower()
     if mode and mode not in {"existing", "new"}:
         return [Violation("mode", "enum", "mode 必须是 existing 或 new")]
@@ -439,19 +479,23 @@ NORMALIZERS: dict[str, Callable[[Mapping[str, Any]], dict[str, Any]]] = {}
 
 
 def _normalize(func: Callable[[Mapping[str, Any]], dict[str, Any]]) -> Callable[[Mapping[str, Any]], dict[str, Any]]:
+    """把归一化函数按函数名登记进 NORMALIZERS 并原样返回。"""
     NORMALIZERS[func.__name__] = func
     return func
 
 
 @_normalize
 def contract_unwrapped(output: Mapping[str, Any]) -> dict[str, Any]:
-    """The agent may return the contract itself or wrap it in `contract`; both are accepted."""
+    """统一 agent 回执里的契约写法：外面已包了 contract 就原样用，否则把整个 output 当成 contract。
+
+    The agent may return the contract itself or wrap it in `contract`; both are accepted."""
     if isinstance(output.get("contract"), dict):
         return dict(output)
     return {**dict(output), "contract": dict(output)}
 
 
 def _combine(rules: Sequence[Check]) -> Check | None:
+    """把多条规则合成一条依次执行的检查函数，没有规则时返回 None。"""
     if not rules:
         return None
     return lambda payload, context: [item for rule in rules for item in rule(payload, dict(context or {}))]
@@ -481,7 +525,9 @@ _DOCUMENT_KEYS = frozenset(
 
 
 def field_from_dict(data: Mapping[str, Any]) -> Field:
-    """Rebuild a field from its serialized form (a definition file or an in-flight snapshot)."""
+    """从序列化形式（定义文件或任务快照）还原一个字段声明。
+
+    Rebuild a field from its serialized form (a definition file or an in-flight snapshot)."""
     return Field(
         name=str(data.get("name") or ""),
         type=str(data.get("type") or "any"),
@@ -495,10 +541,13 @@ def field_from_dict(data: Mapping[str, Any]) -> Field:
 
 
 def _bad(where: str, problem: str) -> None:
+    """抛出一条带位置的 ProtocolError，表示消息定义文件有误。"""
     raise ProtocolError(f"消息定义文件有误（{where}）：{problem}")
 
 
 def _read_json(path: Path) -> dict[str, Any]:
+    """读一个 JSON 定义文件并确认顶层是对象。
+    读文件或解析失败都转成带文件名的定义错误，顶层不是对象同样报错。"""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
@@ -509,6 +558,8 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 
 def _load_fields(table: Any, where: str) -> tuple[Field, ...]:
+    """把一份字段名到定义的映射加载成 Field 元组，并校验字段键、类型名与 enum 用法。
+    逐字段检查有没有不认识的键，还原 Field 后要求类型名已知、type=enum 必须给取值、不是 enum 则不许给取值。"""
     if not isinstance(table, dict):
         _bad(where, "字段表必须是对象")
     fields: list[Field] = []
@@ -530,12 +581,14 @@ def _load_fields(table: Any, where: str) -> tuple[Field, ...]:
 
 
 def _load_types() -> None:
+    """加载 `_types.json`，把里面的每个记录类型登记进 RECORDS。"""
     types = _read_json(DEFINITIONS_DIR / "_types.json")
     for name, table in types.items():
         RECORDS[str(name)] = _load_fields(table, f"_types.json/{name}")
 
 
 def _rule_names(section: Any, where: str) -> tuple[str, ...]:
+    """读定义文件里的规则名数组，并确认每个名字都在 RULES 里。"""
     if section is None:
         return ()
     if not isinstance(section, list):
@@ -547,6 +600,8 @@ def _rule_names(section: Any, where: str) -> tuple[str, ...]:
 
 
 def _spec_from_file(name: str, data: dict[str, Any]) -> StepSpec:
+    """把一个定义文件解析成 StepSpec，并完成全部结构校验。
+    先查未知键、id 与文件名是否一致、kind、message_type 以及按 kind 必填的键，再校验 rules 分节、归一化钩子与超时字段，最后按字段表组装 StepSpec 并绑上组合好的规则。"""
     where = f"{name}.json"
     unknown = sorted(str(key) for key in data if key not in _DOCUMENT_KEYS)
     if unknown:
@@ -599,6 +654,8 @@ def _spec_from_file(name: str, data: dict[str, Any]) -> StepSpec:
 
 
 def _load() -> tuple[dict[str, StepSpec], dict[str, StepSpec]]:
+    """加载目录下全部定义文件，返回（全部定义，只有流程步骤的定义）。
+    先加载记录类型，再逐个读不以 `_` 开头的 json，按渠道检查 message_type 或 operation 不重名。"""
     if not DEFINITIONS_DIR.is_dir():
         raise ProtocolError(f"找不到消息定义目录：{DEFINITIONS_DIR}")
     _load_types()
@@ -640,7 +697,9 @@ _BY_HUMAN_TYPE: dict[str, StepSpec] = {spec.message_type: spec for spec in DEFIN
 
 
 def definition(name: str) -> StepSpec:
-    """The definition of one message, by its id (the file name without `.json`)."""
+    """按消息 id（定义文件名去掉 .json）取一条定义，找不到就报错。
+
+    The definition of one message, by its id (the file name without `.json`)."""
     spec = DEFINITIONS.get(str(name or ""))
     if spec is None:
         raise ProtocolError(f"没有这条消息的定义：schemas/messages/{name}.json")
@@ -648,29 +707,36 @@ def definition(name: str) -> StepSpec:
 
 
 def agent_spec(operation: str) -> StepSpec | None:
+    """按 subagent 任务的操作名取 agent_task 定义。"""
     return _BY_AGENT_OPERATION.get(str(operation or ""))
 
 
 def module_spec(message_type: str) -> StepSpec | None:
+    """按 message_type 取模块调用或外部调用的定义。"""
     return _BY_MODULE_TYPE.get(str(message_type or ""))
 
 
 def command_spec(message_type: str) -> StepSpec | None:
+    """按 message_type 取命令类消息定义。"""
     return _BY_COMMAND_TYPE.get(str(message_type or ""))
 
 
 def human_spec(message_type: str) -> StepSpec | None:
+    """按 message_type 取人工输入类消息定义。"""
     return _BY_HUMAN_TYPE.get(str(message_type or ""))
 
 
 def spec_for_action(message_type: str, operation: str = "") -> StepSpec | None:
-    """The spec of an outbound ACTION (a subAgent task or a human interaction)."""
+    """取一条外发动作消息的定义：subagent.task 按操作名找，其余按人工消息类型找。
+
+    The spec of an outbound ACTION (a subAgent task or a human interaction)."""
     if message_type == "subagent.task":
         return agent_spec(operation)
     return human_spec(message_type)
 
 
 def all_step_ids() -> list[str]:
+    """返回全部流程步骤 id 的排序列表。"""
     return sorted(REGISTRY)
 
 
@@ -680,7 +746,10 @@ def all_step_ids() -> list[str]:
 
 
 def build_request(spec: StepSpec, fields: Mapping[str, Any], *, where: str = "请求") -> dict[str, Any]:
-    """Build the payload of a message the workflow is about to send, strictly by its definition.
+    """按定义组装并严格校验 workflow 即将发出的一条消息的 payload。
+    先拒绝定义里没有的字段，再逐字段检查类型与条件规则，有任何违规就抛 MessageFormatError、不发出。
+
+    Build the payload of a message the workflow is about to send, strictly by its definition.
 
     The sender is the workflow itself, so anything that does not match the definition — a field
     the definition does not have, a missing or mistyped field, a value outside the enum — is a
@@ -700,7 +769,9 @@ def build_request(spec: StepSpec, fields: Mapping[str, Any], *, where: str = "�
 
 
 def check_agent_inputs(spec: StepSpec, payload: Mapping[str, Any]) -> list[Violation]:
-    """Check what the engine is about to hand to a subAgent."""
+    """检查引擎即将交给 subAgent 的 inputs 是否符合定义。
+
+    Check what the engine is about to hand to a subAgent."""
     inputs = payload.get("inputs") if isinstance(payload, Mapping) else None
     if not isinstance(inputs, Mapping):
         return [Violation("inputs", "type", "inputs 必须是对象")]
@@ -708,7 +779,10 @@ def check_agent_inputs(spec: StepSpec, payload: Mapping[str, Any]) -> list[Viola
 
 
 def check_agent_output(spec: StepSpec, output: Any, context: Mapping[str, Any] | None = None) -> list[Violation]:
-    """Check what a subAgent handed back."""
+    """检查 subAgent 交回的输出是否符合定义。
+    先按归一化钩子整理输出，再按 outputs 字段表与条件规则检查。
+
+    Check what a subAgent handed back."""
     ctx = dict(context or {})
     if not isinstance(output, Mapping):
         return [Violation("output", "type", "payload.output 必须是对象")]
@@ -722,6 +796,7 @@ def check_agent_output(spec: StepSpec, output: Any, context: Mapping[str, Any] |
 
 
 def check_module_request(spec: StepSpec, payload: Mapping[str, Any], context: Mapping[str, Any] | None = None) -> list[Violation]:
+    """按定义检查发给模块的请求。"""
     violations = check_fields(spec.inputs, payload, where="request")
     if spec.check_request is not None:
         violations += spec.check_request(payload, dict(context or {}))
@@ -729,6 +804,7 @@ def check_module_request(spec: StepSpec, payload: Mapping[str, Any], context: Ma
 
 
 def check_module_reply(spec: StepSpec, payload: Mapping[str, Any], context: Mapping[str, Any] | None = None) -> list[Violation]:
+    """按定义检查模块回来的回执。"""
     violations = check_fields(spec.outputs, payload, where="reply")
     if spec.check_reply is not None:
         violations += spec.check_reply(payload, dict(context or {}))
@@ -736,6 +812,7 @@ def check_module_reply(spec: StepSpec, payload: Mapping[str, Any], context: Mapp
 
 
 def check_command_payload(spec: StepSpec, payload: Mapping[str, Any], context: Mapping[str, Any] | None = None) -> list[Violation]:
+    """按定义检查一条命令消息的 payload。"""
     violations = check_fields(spec.inputs, payload, where="payload")
     if spec.check_request is not None:
         violations += spec.check_request(payload, dict(context or {}))
@@ -748,7 +825,10 @@ def check_command_payload(spec: StepSpec, payload: Mapping[str, Any], context: M
 
 
 def spec_from_dict(data: Mapping[str, Any], *, hooks: StepSpec | None = None) -> StepSpec:
-    """Rebuild a spec from its serialized form.
+    """从任务快照还原任务发出时的定义，让在途任务不受定义变更影响。
+    字段表、落键与期限全部取自快照，只有条件规则和归一化钩子取自当前定义（hooks）。
+
+    Rebuild a spec from its serialized form.
 
     The field tables and the write map come from the snapshot, so a definition change never
     turns an in-flight task into a violation. The conditional rules are code and therefore
@@ -785,6 +865,8 @@ def spec_from_dict(data: Mapping[str, Any], *, hooks: StepSpec | None = None) ->
 
 
 def _skeleton_value(spec: Field) -> Any:
+    """为一个字段生成随任务下发的骨架值。
+    枚举取第一个取值，list[...] 给空列表，数值给 0、bool 给 False、对象与记录给空 dict、字符串给空串，其余给 None。"""
     if spec.enum:
         return spec.enum[0]
     name = spec.type
@@ -802,7 +884,9 @@ def _skeleton_value(spec: Field) -> Any:
 
 
 def io_spec(spec: StepSpec) -> dict[str, Any]:
-    """The definition handed to the agent together with its task."""
+    """把定义渲染成随任务一起交给 agent 的 io_spec。
+
+    The definition handed to the agent together with its task."""
     return {
         "step_id": spec.step_id,
         "kind": spec.kind,
@@ -818,10 +902,12 @@ def io_spec(spec: StepSpec) -> dict[str, Any]:
 
 
 def _canonical(data: Any) -> str:
+    """把任意对象序列化成键排序、保留非 ASCII 的规范 JSON 文本，供计算指纹。"""
     return json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
 
 
 def io_spec_hash(value: StepSpec | Mapping[str, Any]) -> str:
+    """计算一条定义（或其字典形式）的 12 位 SHA-256 指纹。"""
     data = value.to_dict() if isinstance(value, StepSpec) else dict(value)
     return hashlib.sha256(_canonical(data).encode("utf-8")).hexdigest()[:12]
 
@@ -830,7 +916,10 @@ _SPEC_VERSION: str | None = None
 
 
 def spec_version() -> str:
-    """Fingerprint of the whole definition set; recorded in the run state for traceability."""
+    """计算整套定义的 12 位指纹，记进运行状态以便追溯。
+    首次调用时把全部定义规范化后取 SHA-256，之后用模块级缓存直接返回。
+
+    Fingerprint of the whole definition set; recorded in the run state for traceability."""
     global _SPEC_VERSION
     if _SPEC_VERSION is None:
         _SPEC_VERSION = hashlib.sha256(
@@ -840,7 +929,9 @@ def spec_version() -> str:
 
 
 def export(step_id: str | None = None) -> dict[str, Any]:
-    """Read-only export for people and the main agent."""
+    """只读导出定义：给 step_id 就导出一条，否则导出全部步骤与 spec_version。
+
+    Read-only export for people and the main agent."""
     if step_id:
         spec = REGISTRY.get(step_id)
         if spec is None:
@@ -850,7 +941,10 @@ def export(step_id: str | None = None) -> dict[str, Any]:
 
 
 def render_markdown(step_id: str | None = None) -> str:
-    """Read-only markdown rendering of the definitions."""
+    """把定义渲染成只读 markdown。
+    给 step_id 时只渲染那一步，否则带标题和导出说明列出全部步骤的输入输出表与落键。
+
+    Read-only markdown rendering of the definitions."""
     step_ids = [step_id] if step_id else all_step_ids()
     if step_id and step_id not in REGISTRY:
         raise KeyError(f"unknown step_id: {step_id}")

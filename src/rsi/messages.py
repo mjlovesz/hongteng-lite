@@ -1,4 +1,7 @@
-"""Stable message envelopes and versioned interaction strategies."""
+"""文件职责：定义稳定的消息信封结构、协议版本校验规则，以及按消息类型与版本注册的交互策略。
+
+Stable message envelopes and versioned interaction strategies.
+"""
 
 from __future__ import annotations
 
@@ -29,7 +32,10 @@ _RESERVED_ROLE_NAMES = frozenset(
 
 
 def validate_role_name(value: Any, *, field: str = "role") -> str:
-    """Validate a role/mailbox name used by both the protocol and the mailbox."""
+    """校验协议与邮箱共用的角色名/邮箱名，不合法时抛 ProtocolError。做法：依次检查类型与非空、长度上限、字符集、首尾点号，以及是否命中 Windows 保留设备名。
+
+    Validate a role/mailbox name used by both the protocol and the mailbox.
+    """
     if not isinstance(value, str) or not value:
         raise ProtocolError(f"{field} must be a non-empty string")
     if len(value) > MAX_ROLE_NAME_LENGTH:
@@ -44,10 +50,12 @@ def validate_role_name(value: Any, *, field: str = "role") -> str:
 
 
 def utc_now() -> str:
+    """返回当前 UTC 时间的 ISO 8601 字符串。"""
     return datetime.now(timezone.utc).isoformat()
 
 
 def new_id(prefix: str) -> str:
+    """用给定前缀加随机 UUID 十六进制串生成一个新标识符。"""
     return f"{prefix}-{uuid.uuid4().hex}"
 
 
@@ -82,6 +90,8 @@ class ArtifactRef:
     extensions: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        """校验引用各字段的类型与取值范围。做法：逐项检查 kind、uri、media_type、sha256、size_bytes 与 extensions，不合法即抛 ProtocolError。
+        """
         if not isinstance(self.kind, str) or not self.kind:
             raise ProtocolError("artifact kind must be a non-empty string")
         if not isinstance(self.uri, str) or not self.uri:
@@ -96,10 +106,13 @@ class ArtifactRef:
             raise ProtocolError("artifact extensions must be an object")
 
     def to_dict(self) -> dict[str, Any]:
+        """把引用展开成普通字典。"""
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ArtifactRef":
+        """从字典构造引用，并把不认识的键收进 extensions 的 _unknown_fields。做法：按 dataclass 字段名过滤出已知键，其余键归入 _unknown_fields 后随 extensions 一起交给构造函数。
+        """
         if not isinstance(data, Mapping):
             raise ProtocolError("artifact reference must be an object")
         known = {item.name for item in fields(cls)}
@@ -136,6 +149,8 @@ class MessageEnvelope:
     unknown_fields: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
+        """归一化字段类型并完成信封校验。做法：把 kind/status 字符串转成枚举、把字典形式的 artifacts 转成 ArtifactRef，再检查 extensions 与 unknown_fields 后调用 validate_envelope。
+        """
         if isinstance(self.kind, str):
             self.kind = MessageKind(self.kind.upper())
         if isinstance(self.status, str):
@@ -154,6 +169,8 @@ class MessageEnvelope:
         self.validate_envelope()
 
     def validate_envelope(self) -> None:
+        """校验信封的协议版本、必填字段以及不同消息类型的专属约束。做法：先核对协议主版本与 message_type 命名，再按 kind 分别要求 completion、task message 与 command 的额外字段。
+        """
         match = _PROTOCOL_PATTERN.fullmatch(self.protocol_version)
         if not match or int(match.group(1)) != PROTOCOL_MAJOR:
             raise ProtocolError(f"unsupported protocol_version: {self.protocol_version}")
@@ -184,6 +201,8 @@ class MessageEnvelope:
                 raise ProtocolError("command requires extensions.idempotency_key")
 
     def to_dict(self) -> dict[str, Any]:
+        """把信封转成可 JSON 序列化的字典，枚举取 value 并合回未知字段。做法：用 asdict 展开后弹出 unknown_fields，把 kind/status 换成字符串值，再更新回顶层。
+        """
         data = asdict(self)
         unknown = data.pop("unknown_fields")
         data["kind"] = self.kind.value
@@ -192,10 +211,13 @@ class MessageEnvelope:
         return data
 
     def to_json(self) -> str:
+        """序列化为键排序、不转义非 ASCII 的 JSON 字符串。"""
         return json.dumps(self.to_dict(), ensure_ascii=False, sort_keys=True)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "MessageEnvelope":
+        """从字典构造信封，未知键保留到 unknown_fields 以便再次输出时原样带回。做法：先按已知字段名过滤构造参数，剩余键整体作为 unknown_fields 传入。
+        """
         if not isinstance(data, Mapping):
             raise ProtocolError("message envelope must be an object")
         known = {item.name for item in fields(cls)} - {"unknown_fields"}
@@ -205,6 +227,7 @@ class MessageEnvelope:
 
     @classmethod
     def from_json(cls, raw: str) -> "MessageEnvelope":
+        """解析 JSON 字符串并构造信封。"""
         return cls.from_dict(json.loads(raw))
 
     @classmethod
@@ -222,6 +245,8 @@ class MessageEnvelope:
         payload_version: int = 1,
         deadline_at: str | None = None,
     ) -> "MessageEnvelope":
+        """构造一条 ACTION 信封，可选的截止时间放进 extensions.deadline_at。做法：deadline_at 非空时包成 extensions，再按调用方给出的字段实例化信封。
+        """
         extensions = {"deadline_at": deadline_at} if deadline_at else {}
         return cls(
             kind=MessageKind.ACTION,
@@ -247,6 +272,8 @@ class MessageEnvelope:
         payload: dict[str, Any],
         artifacts: list[ArtifactRef | dict[str, Any]] | None = None,
     ) -> "MessageEnvelope":
+        """基于被响应的 action 构造 COMPLETION 信封。做法：确认来源是 ACTION，再继承它的 message_type、run_id、task_id、session_id 与 state_version，把 correlation_id/causation_id 指向来源 message_id，收件人改为来源的 actor。
+        """
         if action.kind != MessageKind.ACTION:
             raise ProtocolError("completion must reference an action")
         return cls(
@@ -278,6 +305,7 @@ class MessageEnvelope:
         recipient: str,
         payload_version: int = 1,
     ) -> "MessageEnvelope":
+        """构造一条带幂等键的 COMMAND 信封。"""
         return cls(
             kind=MessageKind.COMMAND,
             message_type=message_type,
@@ -298,9 +326,11 @@ class InteractionStrategy(ABC):
 
     @abstractmethod
     def validate(self, message: MessageEnvelope) -> None:
+        """校验消息是否满足该交互类型的约束，子类必须实现，未实现时抛 NotImplementedError。"""
         raise NotImplementedError
 
     def normalize(self, message: MessageEnvelope) -> MessageEnvelope:
+        """返回规整后的消息，默认原样返回。"""
         return message
 
 
@@ -315,6 +345,8 @@ class SchemaInteractionStrategy(InteractionStrategy):
         required: Mapping[MessageKind | str, tuple[str, ...]] | None = None,
         validators: Mapping[MessageKind | str, Callable[[dict[str, Any]], None]] | None = None,
     ) -> None:
+        """保存消息类型、版本号，以及按消息种类拆分的必填字段和自定义校验器。做法：把 required 与 validators 中以字符串给出的消息种类统一转成 MessageKind，再存为实例属性。
+        """
         self.message_type = message_type
         self.payload_version = payload_version
         self.required = {MessageKind(k) if isinstance(k, str) else k: v for k, v in (required or {}).items()}
@@ -323,6 +355,8 @@ class SchemaInteractionStrategy(InteractionStrategy):
         }
 
     def validate(self, message: MessageEnvelope) -> None:
+        """检查消息类型与版本是否匹配，再校验必填字段并执行对应的自定义校验器。做法：类型或版本不符直接报错，缺失字段聚合成一条错误，最后按 message.kind 取校验器执行。
+        """
         if message.message_type != self.message_type or message.payload_version != self.payload_version:
             raise ProtocolError("strategy does not match message type/version")
         missing = [key for key in self.required.get(message.kind, ()) if key not in message.payload]
@@ -335,15 +369,19 @@ class SchemaInteractionStrategy(InteractionStrategy):
 
 class InteractionRegistry:
     def __init__(self) -> None:
+        """初始化一张以 (消息类型, 负载版本) 为键的交互策略表。"""
         self._strategies: dict[tuple[str, int], InteractionStrategy] = {}
 
     def register(self, strategy: InteractionStrategy, *, replace: bool = False) -> None:
+        """注册一条交互策略，重复注册默认报错，除非 replace 为真。"""
         key = (strategy.message_type, strategy.payload_version)
         if key in self._strategies and not replace:
             raise ProtocolError(f"interaction strategy already registered: {key}")
         self._strategies[key] = strategy
 
     def validate(self, message: MessageEnvelope) -> MessageEnvelope:
+        """先做通用信封校验，再找到匹配策略执行其校验与规整，返回规整后的消息。做法：按 (message_type, payload_version) 查表，找不到即报错，找到后依次调用策略的 validate 与 normalize。
+        """
         message.validate_envelope()
         key = (message.message_type, message.payload_version)
         strategy = self._strategies.get(key)
@@ -353,6 +391,8 @@ class InteractionRegistry:
         return strategy.normalize(message)
 
     def load_entry_points(self) -> None:
+        """从 rsi.interactions 入口点加载并注册第三方交互策略。做法：遍历该 entry point 组的每个入口，实例化后逐个注册。
+        """
         from importlib.metadata import entry_points
 
         for entry_point in entry_points(group="rsi.interactions"):
@@ -361,11 +401,13 @@ class InteractionRegistry:
 
 
 def _valid_questions(payload: dict[str, Any]) -> None:
+    """校验 payload 中的 questions 是非空列表。"""
     if not isinstance(payload["questions"], list) or not payload["questions"]:
         raise ProtocolError("questions must be a non-empty list")
 
 
 def _valid_subagent_action(payload: dict[str, Any]) -> None:
+    """校验子代理任务的 role、objective 是非空字符串且 inputs 是对象。"""
     if not isinstance(payload.get("role"), str) or not payload["role"]:
         raise ProtocolError("role must be a non-empty string")
     if not isinstance(payload.get("objective"), str) or not payload["objective"]:
@@ -375,11 +417,13 @@ def _valid_subagent_action(payload: dict[str, Any]) -> None:
 
 
 def _valid_subagent_completion(payload: dict[str, Any]) -> None:
+    """校验补全中的 output 若存在则必须是对象。"""
     if "output" in payload and not isinstance(payload["output"], dict):
         raise ProtocolError("completion output must be an object")
 
 
 def _valid_question(payload: dict[str, Any]) -> None:
+    """校验提问消息的 target、question 是非空字符串且 response_schema 是对象。"""
     if not isinstance(payload.get("target"), str) or not payload["target"]:
         raise ProtocolError("question target must be a non-empty string")
     if not isinstance(payload.get("question"), str) or not payload["question"]:
@@ -389,6 +433,7 @@ def _valid_question(payload: dict[str, Any]) -> None:
 
 
 def _valid_answer(payload: dict[str, Any]) -> None:
+    """校验回答的 answer 是对象且 source 是非空字符串。"""
     if not isinstance(payload["answer"], dict):
         raise ProtocolError("answer must be an object")
     if not isinstance(payload.get("source"), str) or not payload["source"]:
@@ -396,6 +441,8 @@ def _valid_answer(payload: dict[str, Any]) -> None:
 
 
 def default_registry(*, load_plugins: bool = False) -> InteractionRegistry:
+    """构造内置的交互策略注册表，按需追加插件提供的策略。做法：先逐个注册 user.interaction、subagent.*、控制类命令、agent.message 等内置策略，load_plugins 为真时再加载入口点插件。
+    """
     registry = InteractionRegistry()
     registry.register(
         SchemaInteractionStrategy(

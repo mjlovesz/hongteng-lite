@@ -1,4 +1,6 @@
-"""Unified message bus and recipient-named non-resident handler registry."""
+"""文件职责：统一发送入口与按收件人名注册的非常驻 handler 注册表——先落盘消息，再按注册决定是否拉起子进程处理。
+
+Unified message bus and recipient-named non-resident handler registry."""
 
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ class PostSendError(RuntimeError):
 
 class DeliveryError(PostSendError):
     def __init__(self, message: str, receipt: "DeliveryReceipt") -> None:
+        """记下投递失败对应的回执，供调用方判断消息是否已落盘。"""
         super().__init__(message)
         self.receipt = receipt
 
@@ -51,6 +54,7 @@ class DeliveryReceipt:
     reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        """把投递回执转成字典。"""
         return {
             "delivered": self.delivered,
             "appended": self.appended,
@@ -66,25 +70,32 @@ class PostSendRegistry:
     """Exact recipient-name registry; unregistered recipients are external consumers."""
 
     def __init__(self) -> None:
+        """初始化一张空的收件人注册表。"""
         self._handlers: dict[str, HandlerRegistration] = {}
 
     def register(self, recipient: str, registration: HandlerRegistration) -> None:
+        """登记一个收件人的 handler，收件人名不能为空。"""
         if not recipient:
             raise ValueError("recipient must be non-empty")
         self._handlers[recipient] = registration
 
     def get(self, recipient: str) -> HandlerRegistration | None:
+        """按收件人名取注册信息，没有则返回 None。"""
         return self._handlers.get(recipient)
 
     def items(self) -> dict[str, HandlerRegistration]:
-        """Every registration by recipient name (used to hand the engine its deadlines)."""
+        """返回全部注册信息的副本，按收件人名索引。
+
+        Every registration by recipient name (used to hand the engine its deadlines)."""
         return dict(self._handlers)
 
     def __contains__(self, recipient: str) -> bool:
+        """判断某个收件人是否已注册。"""
         return recipient in self._handlers
 
     @classmethod
     def from_file(cls, path: str | Path) -> "PostSendRegistry":
+        """从一个 version 为 2 的 handlers.json 构造注册表，逐项校验字段。做法：文件不存在返回空表；否则校验版本与 handlers 结构，逐个收件人检查 entrypoint/settings/timeout/max_attempts/mode/parallel 并登记。"""
         config_file = Path(path)
         registry = cls()
         if not config_file.exists():
@@ -134,6 +145,7 @@ class MessageBus:
         *,
         active_recipients: set[str] | None = None,
     ) -> None:
+        """记住邮箱、注册表与配置文件，活跃收件人集合默认从环境变量读取。"""
         self.mailbox = mailbox
         self.registry = registry
         self.config_file = Path(config_file)
@@ -141,11 +153,13 @@ class MessageBus:
         self._detached: list[subprocess.Popen[bytes]] = []
 
     def _registration(self, recipient: str) -> HandlerRegistration | None:
+        """取某个收件人的注册信息，注册表还没加载时先从配置文件加载。"""
         if self.registry is None:
             self.registry = PostSendRegistry.from_file(self.config_file)
         return self.registry.get(recipient)
 
     def send(self, message: MessageEnvelope) -> DeliveryReceipt:
+        """发送一条消息：先落盘，再按注册决定是否触发 handler。做法：写入邮箱得到回执后取注册信息；未注册直接返回；串行收件人已有 worker 在跑时不再触发，其余情况调用 _trigger 拉起处理进程。"""
         appended = self.mailbox.send(message)
         receipt = DeliveryReceipt(True, appended, message.recipient, message.message_id)
         try:
@@ -178,7 +192,9 @@ class MessageBus:
         )
 
     def start_worker(self, recipient: str) -> bool:
-        """Start the handler of `recipient` without sending anything, and return at once.
+        """不发送消息、直接为某个收件人拉起一个 worker 并立即返回。做法：取注册信息，未注册或串行邮箱已有活跃 worker 时返回 False，否则启动进程并返回 True。
+
+        Start the handler of `recipient` without sending anything, and return at once.
 
         For a mailbox whose worker died with mail still in it: nothing but a new send to that
         recipient would ever start another one. False when there is no such handler, or when this
@@ -200,6 +216,7 @@ class MessageBus:
         active_key: str,
         receipt: DeliveryReceipt,
     ) -> None:
+        """按注册方式触发 handler：并行或 detached 直接起进程，sync 则同步等待子进程结束。做法：parallel 或 detached 走 _start_process 立即返回；sync 用 subprocess.run 带超时执行，超时或非零退出码都抛 DeliveryError。"""
         if registration.parallel or registration.mode == "detached":
             # A parallel recipient never blocks the sender: one process per message, started now.
             self._start_process(recipient, active_key)
@@ -226,13 +243,17 @@ class MessageBus:
             )
 
     def _start_process(self, recipient: str, active_key: str) -> None:
-        """Start a worker and come back at once: how a `detached` handler runs, and how a worker
+        """拉起一个 worker 后立刻返回。
+
+        Start a worker and come back at once: how a `detached` handler runs, and how a worker
         that died is started again."""
         command, cwd, environment = self._launch(recipient, active_key)
         self._spawn_detached(command, cwd, environment, recipient)
 
     def _launch(self, recipient: str, active_key: str) -> tuple[list[str], Path, dict[str, str]]:
-        """The command line, directory and environment a worker of `recipient` is started with."""
+        """拼出启动某个收件人 worker 的命令、工作目录与环境变量。
+
+        The command line, directory and environment a worker of `recipient` is started with."""
         command = [
             sys.executable,
             "-m",
@@ -253,7 +274,9 @@ class MessageBus:
         return command, self.config_file.resolve().parent, environment
 
     def _spawn_detached(self, command: list[str], cwd: Path, environment: dict[str, str], recipient: str) -> None:
-        """Start a long-running handler without blocking the sender.
+        """以脱离父进程的方式启动 handler，日志写进该邮箱目录下的 handler.log。做法：打开日志文件，Windows 用 DETACHED_PROCESS、其他平台用新会话启动进程，并把句柄留在 _detached 里。
+
+        Start a long-running handler without blocking the sender.
 
         The mailbox stays durable: if the detached worker dies, its messages remain unread and
         `start_worker` starts another one (`worker_is_active` tells whether one is needed).
@@ -281,12 +304,16 @@ class MessageBus:
 
 
 def worker_lock(mailbox: FileMailbox, recipient: str) -> Path:
-    """The file a worker of `recipient` holds for as long as it works on that mailbox."""
+    """返回某个收件人 worker 持有的锁文件路径。
+
+    The file a worker of `recipient` holds for as long as it works on that mailbox."""
     return mailbox.root / recipient / ".handler.lock"
 
 
 def worker_is_active(mailbox: FileMailbox, recipient: str) -> bool:
-    """Whether somebody is working on the mailbox of `recipient` right now.
+    """判断此刻是否有 worker 占着某个收件人的邮箱锁。做法：以零超时尝试获取邮箱锁，拿不到说明有 worker 在，拿到就立刻释放并返回 False。
+
+    Whether somebody is working on the mailbox of `recipient` right now.
 
     A worker holds the mailbox's lock from its first message to its last, and the OS takes that
     lock away when the process dies — so "the lock is taken" means "a worker is still on it".
@@ -303,10 +330,12 @@ def worker_is_active(mailbox: FileMailbox, recipient: str) -> bool:
 
 
 def _active_key(mailbox: FileMailbox, recipient: str) -> str:
+    """生成由邮箱根目录与收件人组成的活跃键。"""
     return f"{mailbox.root.resolve()}::{recipient}"
 
 
 def _active_from_environment() -> set[str]:
+    """从环境变量读出已被占用的邮箱活跃键集合。"""
     try:
         value = json.loads(os.environ.get(_ACTIVE_RECIPIENTS, "[]"))
     except json.JSONDecodeError:

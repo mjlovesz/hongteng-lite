@@ -1,4 +1,7 @@
-"""Standard contract for non-resident Python message handlers."""
+"""文件职责：定义非常驻 Python 消息处理器要遵守的统一契约（结果、上下文、错误类型与可重放的消息 id）。
+
+Standard contract for non-resident Python message handlers.
+"""
 
 from __future__ import annotations
 
@@ -47,6 +50,7 @@ class HandlerResult:
     reason: str | None = None
 
     def __post_init__(self) -> None:
+        """校验 disposition 取值、outbound 元素类型，以及 reject 必须带原因。"""
         if self.disposition not in {"ack", "retry", "reject"}:
             raise ValueError("disposition must be ack, retry or reject")
         if not isinstance(self.outbound, list) or not all(
@@ -68,7 +72,10 @@ class HandlerContext:
     attempt: int
 
     def outbound(self, message: MessageEnvelope, key: str) -> MessageEnvelope:
-        """Create a replay-stable outbound message caused by the source message."""
+        """基于来源消息派生一条可重放稳定的出站消息。做法：要求非空 key，复制原 extensions 并写入 handler_key，再用来源 message_id 与 key 计算的稳定 id 替换 message_id，同时补上 causation_id 与来源时间戳。
+
+        Create a replay-stable outbound message caused by the source message.
+        """
         if not isinstance(key, str) or not key:
             raise ValueError("outbound key must be a non-empty string")
         extensions = dict(message.extensions)
@@ -83,5 +90,6 @@ class HandlerContext:
 
 
 def stable_message_id(source_message_id: str, key: str) -> str:
+    """用来源 message_id 与 key 计算确定性消息 id：msg- 加 sha256 摘要前 32 位。"""
     digest = hashlib.sha256(f"{source_message_id}\0{key}".encode("utf-8")).hexdigest()
     return f"msg-{digest[:32]}"

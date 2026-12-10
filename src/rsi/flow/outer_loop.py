@@ -1,4 +1,6 @@
-"""外环：经验治理与人评。它永远不阻塞内环。
+"""文件职责：外环的经验治理与人评——实验结束后登记引用、向 experience 要评审包、开与收人评窗口，且从不阻塞内环。
+
+外环：经验治理与人评。它永远不阻塞内环。
 
 职责范围（只管"实验结束后登记引用、请人评经验、到点收窗口"）：
 - 管：实验结束时向 `experience` 登记这一步实际引用了哪些经验（`experience.cite`）、要一份
@@ -35,12 +37,16 @@ CITATION_HINT = {
 
 
 def _call(ctx: Any, name: str, *, on_reply: str | None = None, **fields: Any) -> Any:
-    """一次外环调用：owner 是 run，不挂在状态上，不阻塞流程。"""
+    """发一次外环调用：owner 是 run、不挂状态、不阻塞流程。
+
+    一次外环调用：owner 是 run，不挂在状态上，不阻塞流程。"""
     return ctx.send(name, fields, owner=waits.RUN, standalone=True, gating=False, on_reply=on_reply)
 
 
 def experiment_finished(ctx: Any, exp: dict[str, Any]) -> None:
-    """一个实验走到了头：登记它的引用，然后要一份评审包。"""
+    """一个实验结束后登记它引用的经验，并要一份评审包。做法：按实验类型选角色，先发 experience.cite 上报引用，再发 experience.preprocess 并以 review_package 收回执。
+
+    一个实验走到了头：登记它的引用，然后要一份评审包。"""
     roles = ctx.state["roles"]
     role = roles["baseline_executor"] if exp["kind"] == "baseline" else roles["experimenter"]
     trigger = {
@@ -78,7 +84,9 @@ def experiment_finished(ctx: Any, exp: dict[str, Any]) -> None:
 
 
 def se_cited(ctx: Any, output: dict[str, Any]) -> None:
-    """SE 级引用（规划 / 复盘）：没有实验判定，只算一次引用。"""
+    """SE 规划或复盘输出里的经验引用也登记一次。做法：从输出里取 cited_experiences，是非空列表才发 experience.cite。
+
+    SE 级引用（规划 / 复盘）：没有实验判定，只算一次引用。"""
     cited = output.get("cited_experiences")
     if not isinstance(cited, list):
         return
@@ -98,7 +106,9 @@ def se_cited(ctx: Any, output: dict[str, Any]) -> None:
 
 
 def citation_report(state: dict[str, Any]) -> dict[str, Any]:
-    """For the SE review: which experiments never declared the experiences they used."""
+    """给 SE 复盘用：统计已结束实验里哪些声明了引用、哪些没声明。做法：筛出已结束的实验，分别统计声明与未声明引用的数量并列出未声明的 exp_id。
+
+    For the SE review: which experiments never declared the experiences they used."""
     terminal = [work for work in state["experiments"].values() if work["status"] in ("succeeded", "failed", "cancelled")]
     undeclared = [work["exp_id"] for work in terminal if not work.get("citations_declared")]
     return {
@@ -114,11 +124,13 @@ def citation_report(state: dict[str, Any]) -> dict[str, Any]:
 
 
 def _config(state: dict[str, Any]) -> dict[str, Any]:
+    """取出 contract 里的 review 配置，没有就返回空字典。"""
     contract = state.get("contract")
     return ((contract.get("review") or {}) if isinstance(contract, dict) else {})
 
 
 def _window(state: dict[str, Any]) -> float:
+    """取人评窗口的秒数，取不到或非法时用默认值。"""
     try:
         return float(_config(state).get("window_seconds", DEFAULT_REVIEW_WINDOW_SECONDS))
     except (TypeError, ValueError):
@@ -126,10 +138,12 @@ def _window(state: dict[str, Any]) -> float:
 
 
 def _auto_project_accept(state: dict[str, Any]) -> bool:
+    """取人评超时后是否自动在项目内接受的开关，默认打开。"""
     return bool(_config(state).get("auto_project_accept", True))
 
 
 def _open_review(state: dict[str, Any]) -> dict[str, Any] | None:
+    """找出当前处于 open 状态的人评窗口，没有则返回 None。"""
     for review in (state.get("experience_reviews") or {}).values():
         if review.get("status") == "open":
             return review
@@ -137,7 +151,9 @@ def _open_review(state: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def review_package(ctx: Any, wait: dict[str, Any], reply: Any) -> None:
-    """`experience.preprocess` 的回执：有待评条目就开（或更新）一个人评窗口。"""
+    """处理 experience.preprocess 的回执：有待评条目就新开或更新一个人评窗口并通知协调者。做法：取回执里的 entry_ids，没有就直接返回；有 open 窗口就复用否则新建，把新条目并入 exp_ids，刷新包信息与截止时间，再发 requested 或 updated 事件。
+
+    `experience.preprocess` 的回执：有待评条目就开（或更新）一个人评窗口。"""
     payload = reply.payload
     entry_ids = [str(item) for item in (payload.get("entry_ids") or []) if str(item).strip()]
     if not entry_ids:
@@ -200,7 +216,9 @@ def review_package(ctx: Any, wait: dict[str, Any], reply: Any) -> None:
 
 
 def review_request(ctx: Any, command: Any) -> None:
-    """人想看全部未评经验。"""
+    """处理人看全部未评经验的请求：向 experience 要一份 scope 为 all 的评审包。做法：先确认 run 已有 workdir，再发 experience.preprocess 并把回执交给 review_package。
+
+    人想看全部未评经验。"""
     if not ctx.state.get("workdir"):
         raise ProtocolError("experience.review.request requires a run that already has a workdir")
     _call(
@@ -215,7 +233,9 @@ def review_request(ctx: Any, command: Any) -> None:
 
 
 def review_verdict(ctx: Any, command: Any) -> None:
-    """人的裁决（经主 Agent）：转给 experience 模块去应用，并把这轮人评标为已决。"""
+    """处理人的评审裁决：转给 experience 应用，并把对应窗口标为已决。做法：校验 workdir，发 experience.review 带上决定、条目与 patch，再按 review_id 找到窗口记 resolved。
+
+    人的裁决（经主 Agent）：转给 experience 模块去应用，并把这轮人评标为已决。"""
     state = ctx.state
     if not state.get("workdir"):
         raise ProtocolError("experience.review requires a run that already has a workdir")
@@ -241,7 +261,9 @@ def review_verdict(ctx: Any, command: Any) -> None:
 
 
 def expire(ctx: Any) -> None:
-    """到点的人评窗口：条目只在项目内可用，永不提升。"""
+    """处理到期的人评窗口：标成 timed_out 并通知 experience 与协调者，条目只在项目内可用。做法：遍历 open 且已过 deadline 的窗口，逐个标记超时、发 experience.review.timeout 调用与 timed_out 事件。
+
+    到点的人评窗口：条目只在项目内可用，永不提升。"""
     state = ctx.state
     for review in list((state.get("experience_reviews") or {}).values()):
         if review.get("status") != "open" or ctx.now() < float(review.get("deadline") or 0.0):

@@ -1,4 +1,6 @@
-"""回执校验：收到的命令和任务回执按定义核对，不合规的退回去重传。
+"""文件职责：按下发时的定义核对收到的命令与任务回执，并把不合规的地方退回给同一个实例重传、在重传用尽时记事故。
+
+回执校验：收到的命令和任务回执按定义核对，不合规的退回去重传。
 
 职责范围（只管"按定义核对收到的回执，并把不合规告诉对方"）：
 - 管：命令 payload 的校验（不合规抛错，消息进死信）；subAgent 回执的校验——不合规就发
@@ -35,7 +37,7 @@ def snapshot(wait: dict[str, Any]) -> steps.StepSpec:
 
 
 def _context(ctx: Any, wait: dict[str, Any], reported: Any) -> dict[str, Any]:
-    """What a conditional rule needs to know about the run."""
+    """给条件规则准备它需要知道的 run 上下文。做法：先取实验编号，规划/复盘轮次的规则再补上每轮实验数、以及复盘时是否必须给出下一批卡（未达标、没合入实验、轮次未到上限三个条件同时成立）。"""
     state = ctx.state
     owner = wait["owner"]
     exp = state["experiments"].get(owner) if owner != waits.RUN else None

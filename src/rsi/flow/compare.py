@@ -1,4 +1,6 @@
-"""Independent result-comparison module (`compare`).
+"""文件职责：接收候选与基线两份最终测试视图和门槛，判定结果并落盘到 compare_results。
+
+Independent result-comparison module (`compare`).
 
 职责范围（只做“最终测试对基线”的判定，自己的结果自己存）：
 - 管：拿请求里传进来的两份最终测试视图（候选、基线）和门槛，按规则给出判定
@@ -32,7 +34,10 @@ REQUIRED_POLICY_KEYS = (
 
 
 class CompareError(ValueError):
-    """Raised when a comparison cannot be set up (missing views, bad thresholds)."""
+    """比较无法成立（exp 相同、缺视图、门槛不全）时抛出的错误。
+
+    Raised when a comparison cannot be set up (missing views, bad thresholds).
+    """
 
 
 def run_comparison(
@@ -44,7 +49,12 @@ def run_comparison(
     baseline: dict[str, Any],
     policy: dict[str, Any],
 ) -> dict[str, Any]:
-    """Compare two final-test views and persist the verdict next to them."""
+    """校验入参后比较两份最终测试视图，并把判定结果落盘。
+
+    做法：先校验 exp 与基线不同、两份视图非空、门槛键齐全，调用 compare_records 后补上元信息，再把结果写入 compare_results。
+
+    Compare two final-test views and persist the verdict next to them.
+    """
     if exp_id == baseline_exp_id:
         raise CompareError("exp_id and baseline_exp_id must differ")
     if not isinstance(candidate, dict) or not candidate:
@@ -78,7 +88,9 @@ def run_comparison(
 
 
 def handle(message: MessageEnvelope, context: HandlerContext) -> HandlerResult:
-    """Standard msg handler for the `compare` mailbox (`handlers.json` -> `rsi.flow.compare:handle`).
+    """compare 信箱的标准 msg handler：只接受 compare.run，判定后回一条 compare.result。
+
+    Standard msg handler for the `compare` mailbox (`handlers.json` -> `rsi.flow.compare:handle`).
 
     Accepted message_types:
       - `compare.run`: judge `{exp_id}` against `{baseline_exp_id}` from the two final-test

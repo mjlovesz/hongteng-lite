@@ -1,4 +1,6 @@
-"""Incident records — every exception becomes something the user can see.
+"""文件职责：定义事故记录与追加式事故日志，统一异常的分级、序列化与重试退避。
+
+Incident records — every exception becomes something the user can see.
 
 Shared infrastructure, not a business module: the flow engine, the handler worker and the
 driver all raise incidents, and none of them may own the record format.
@@ -79,6 +81,7 @@ class Incident:
     handled: bool = False
 
     def __post_init__(self) -> None:
+        """校验事故的必要字段：severity 必须在三类之内，source 与 action 不能为空。"""
         if self.severity not in SEVERITIES:
             raise ValueError(f"severity must be one of {', '.join(SEVERITIES)}")
         if not self.source:
@@ -87,6 +90,7 @@ class Incident:
             raise ValueError("incident requires an action")
 
     def to_dict(self) -> dict[str, Any]:
+        """把事故转成可直接 JSON 序列化的字典。"""
         return {
             "incident_id": self.incident_id,
             "occurred_at": self.occurred_at,
@@ -111,6 +115,7 @@ class Incident:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Incident":
+        """从字典还原一条事故，缺失字段用默认值补齐。"""
         return cls(
             severity=data.get("severity", BYPASS),
             source=str(data.get("source") or ""),
@@ -134,7 +139,9 @@ class Incident:
         )
 
     def summary(self) -> str:
-        """One line for a status dump: what happened, how bad, what happens next."""
+        """生成一行状态摘要：级别、来源、位置、错误与下一步。做法：拼接级别与来源、可选的 exp_id/stage/step，再附上 action 与 next_step。
+
+        One line for a status dump: what happened, how bad, what happens next."""
         where = " / ".join(part for part in (self.exp_id, self.stage, self.step) if part)
         head = f"[{self.severity}] {self.source}"
         if where:
@@ -149,9 +156,11 @@ class IncidentLog:
     """Append-only JSONL incident log; a torn tail can never lose an earlier record."""
 
     def __init__(self, path: str | Path) -> None:
+        """记住事故日志的文件路径。"""
         self.path = Path(path)
 
     def append(self, incident: Incident) -> Incident:
+        """把一条事故追加到 JSONL 日志末尾并刷盘，保证崩溃时已写记录不丢。做法：确保父目录存在，序列化成一行写进文件后 flush 并 fsync。"""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(incident.to_dict(), ensure_ascii=False)
         with self.path.open("a", encoding="utf-8", newline="\n") as handle:
@@ -161,7 +170,9 @@ class IncidentLog:
         return incident
 
     def read(self) -> list[dict[str, Any]]:
-        """Every readable record; a corrupt line is skipped rather than failing the read."""
+        """读出日志里所有能解析的记录，坏行跳过。做法：逐行读文件，空行与解析失败的行跳过，只保留 JSON 对象。
+
+        Every readable record; a corrupt line is skipped rather than failing the read."""
         if not self.path.exists():
             return []
         records: list[dict[str, Any]] = []
@@ -178,17 +189,22 @@ class IncidentLog:
         return records
 
     def unhandled(self) -> list[dict[str, Any]]:
+        """返回日志里还没标记 handled 的记录。"""
         return [item for item in self.read() if not item.get("handled")]
 
     def count(self) -> int:
+        """返回日志里的记录条数。"""
         return len(self.read())
 
 
 def escalate(severity: Severity, consecutive_failures: int, threshold: int = DEFAULT_ESCALATION_THRESHOLD) -> Severity:
-    """Bump a severity when the same source keeps failing.
+    """同一来源连续失败达到阈值时，把 bypass 升级成 retryable。
+
+    Bump a severity when the same source keeps failing.
 
     One skipped thing is fine to walk around; three in a row is a pattern, so the caller
-    has to start retrying it — and a retryable failure that keeps happening is fatal.
+    has to start retrying it. (A retryable failure is not escalated further here: what it
+    means once the attempts run out is decided by the caller, by impact.)
     """
     if severity == BYPASS and int(consecutive_failures) >= int(threshold):
         return RETRYABLE
@@ -196,6 +212,8 @@ def escalate(severity: Severity, consecutive_failures: int, threshold: int = DEF
 
 
 def retry_delay(attempt: int, *, base: float = DEFAULT_BACKOFF_BASE, cap: float = DEFAULT_BACKOFF_CAP) -> float:
-    """Exponential backoff in seconds for the given 1-based attempt number."""
+    """按从 1 起算的尝试次数算指数退避秒数，并有上限。
+
+    Exponential backoff in seconds for the given 1-based attempt number."""
     step = max(1, int(attempt))
     return float(min(cap, base * (2 ** (step - 1))))

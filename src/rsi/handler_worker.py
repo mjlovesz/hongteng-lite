@@ -1,4 +1,6 @@
-"""One-shot worker for recipient-named Python message handlers.
+"""文件职责：为一个收件人邮箱运行一次 handler worker——认领消息、执行 handler、把结果落回邮箱并记录 worker 自己的事故。
+
+One-shot worker for recipient-named Python message handlers.
 
 Started by `post_send` for every send (once per message for a `parallel` recipient). A serial
 mailbox gets one worker at a time, which drains the mailbox in order under the mailbox lock; a
@@ -30,6 +32,7 @@ from .filelock import FileLock
 
 
 def _load_entrypoint(entrypoint: str) -> Callable[..., HandlerResult]:
+    """把 package.module:function 形式的入口字符串导入成可调用对象。"""
     module_name, function_name = entrypoint.split(":", 1)
     function = getattr(importlib.import_module(module_name), function_name)
     if not callable(function):
@@ -38,7 +41,9 @@ def _load_entrypoint(entrypoint: str) -> Callable[..., HandlerResult]:
 
 
 def _failure_envelope(source: MessageEnvelope, error: Any, error_type: str | None = None) -> MessageEnvelope:
-    """Tell the requester its call failed, so it never waits for a reply that will not come."""
+    """构造一条 failed 事件，告诉请求方这次调用失败了、不必再等回执。做法：从异常取类型与文本，带上原消息的 call_id，把来源的 actor 与 recipient 对调后组装事件。
+
+    Tell the requester its call failed, so it never waits for a reply that will not come."""
     if isinstance(error, BaseException):
         error_type = error_type or type(error).__name__
         error = str(error)
@@ -75,7 +80,9 @@ def _record(
     max_attempts: int | None = None,
     detail: dict[str, Any] | None = None,
 ) -> Incident:
-    """Write what the engine cannot see: crashes, dead letters, startup failures.
+    """写一条 engine 看不到的事故，例如崩溃、死信、启动失败。
+
+    Write what the engine cannot see: crashes, dead letters, startup failures.
 
     A module failure is *not* recorded here — it is answered to the requester, and the
     requester (the engine) decides what it means and tells the user itself.
@@ -100,6 +107,7 @@ def _record(
 
 
 def _validated_outbound(source: MessageEnvelope, outbound: list[MessageEnvelope]) -> None:
+    """校验 handler 产出的消息都由 HandlerContext.outbound 生成、关联原消息且 message_id 可重放。做法：逐条检查 handler_key、causation_id 与稳定 message_id，任一不符就抛 RuntimeError。"""
     for message in outbound:
         key = message.extensions.get("handler_key")
         if not isinstance(key, str) or not key:
@@ -111,11 +119,14 @@ def _validated_outbound(source: MessageEnvelope, outbound: list[MessageEnvelope]
 
 
 def _error(message: str, **details: Any) -> None:
+    """往 stderr 打一行 JSON 错误。"""
     print(json.dumps({"error": message, **details}, ensure_ascii=False), file=sys.stderr)
 
 
 def _default_runs_root(mailbox_root: str | Path) -> Path:
-    """`<workdir>/.rsi/flow_runs` for a mailbox at `<workdir>/.rsi/mailbox`.
+    """由邮箱目录推出默认的 runs 根目录，即邮箱父目录下的 flow_runs。
+
+    `<workdir>/.rsi/flow_runs` for a mailbox at `<workdir>/.rsi/mailbox`.
 
     The roots are normally exported by `python -m rsi.flow`; this keeps a worker started by any
     other sender from falling back to a state directory next to the code.
@@ -124,6 +135,7 @@ def _default_runs_root(mailbox_root: str | Path) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """worker 命令行入口：解析参数后跑一次处理，未捕获异常时记事故并返回退出码 3。做法：设置默认 runs_root、构造邮箱并调用 _run；任何异常都尽力写一条 worker_crashed 事故，打印错误后返回 3。"""
     parser = argparse.ArgumentParser(prog="python -m rsi.handler_worker")
     parser.add_argument("--config", required=True)
     parser.add_argument("--mailbox-root", required=True)
@@ -158,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run(args: argparse.Namespace, config_file: Path, mailbox: FileMailbox) -> int:
+    """校验收件人注册并加载 handler，再按串行或并行方式处理邮箱。做法：从注册表取注册信息，未注册或 entrypoint 导入失败都记致命事故并返回 2；成功后按 parallel 选择 _claim_messages 或 _serial_messages，最后打印处理结果。"""
     registry = PostSendRegistry.from_file(config_file)
     registration = registry.get(args.recipient)
     if registration is None:
@@ -209,7 +222,9 @@ def _serial_messages(
     handler: Callable[..., HandlerResult],
     processed: list[dict[str, Any]],
 ) -> int:
-    """A mailbox worked through one message at a time, in order, by one worker at a time."""
+    """串行处理邮箱：独占邮箱锁，按顺序逐条处理消息，遇重试就停下。做法：先取邮箱锁，等不到说明已有 worker 在处理就直接返回 0；再循环取一条消息、记一次尝试，超过上限就收尾成死信，否则执行 handler，结果是 retry 时返回 1。
+
+    A mailbox worked through one message at a time, in order, by one worker at a time."""
     with ExitStack() as held:
         try:
             held.enter_context(FileLock(worker_lock(mailbox, recipient), timeout=registration.timeout))
@@ -246,7 +261,9 @@ def _claim_messages(
     handler: Callable[..., HandlerResult],
     processed: list[dict[str, Any]],
 ) -> int:
-    """A mailbox that handles its messages in parallel: every message starts a worker of its own.
+    """并行处理邮箱：每个进程认领一条没人处理的消息各自执行。做法：循环 claim_next 认领消息，超次数的收尾成死信，否则执行 handler，最后释放认领；遇到 retry 就放回消息并返回 1。
+
+    A mailbox that handles its messages in parallel: every message starts a worker of its own.
 
     Each process takes the first message nobody is on (its own lock keeps the others off it) and
     works on it alone; a message arriving starts another process. Nothing waits for a turn.
@@ -286,7 +303,9 @@ def _handle_one(
     *,
     in_order: bool,
 ) -> tuple[str, dict[str, Any]]:
-    """Run the handler on one message and settle it in the mailbox.
+    """对一条消息执行 handler 并把结果结算进邮箱，返回 ack/reject/retry 与处理记录。做法：构造 HandlerContext 调 handler，按 ModuleFailure、PermanentMessageError、其他异常以及 handler 自己要求的 reject/retry 分别结算，其他异常在次数用完时拒收、否则留着重试。
+
+    Run the handler on one message and settle it in the mailbox.
 
     Returns `("ack" | "reject" | "retry", entry)`; `retry` means the message stays where it is,
     with attempts left, for the next trigger. Whether the mailbox may be acknowledged out of order
@@ -393,7 +412,9 @@ def _settle_exhausted(
     *,
     in_order: bool,
 ) -> dict[str, Any]:
-    """A worker died on this message and spent its attempts without answering.
+    """worker 在这条消息上耗尽尝试次数：通知请求方并把它移进死信。
+
+    A worker died on this message and spent its attempts without answering.
 
     Retrying is over: tell the requester, so it stops waiting, and say why.
     """
@@ -414,7 +435,9 @@ def _answer_last_attempt(
     *,
     in_order: bool = True,
 ) -> bool:
-    """The handler failed on an attempt that no retry is allowed after: settle the message now.
+    """在最后一次尝试失败时当场结算这条消息，避免错误原因丢失。做法：尝试次数没到上限返回 False；到上限就回一条带原因的失败回执并拒收，返回 True。
+
+    The handler failed on an attempt that no retry is allowed after: settle the message now.
 
     Such a message used to be left in the mailbox and was only answered when some later message
     happened to wake this mailbox — by then the real error was lost ("exceeded max_attempts").
@@ -444,7 +467,9 @@ def _answer_failure(
     *,
     in_order: bool = True,
 ) -> None:
-    """A dead-lettered message produces no reply at all — so answer before rejecting.
+    """消息进死信前先回一条失败回执，别让请求方一直等。做法：尽力发送失败事件并判断这是否是一条带 call_id 的调用，只有 MaxAttemptsExceeded 且没能告知一个带 call_id 的调用者时才记 fatal，其余记 bypass，然后写入事故日志。
+
+    A dead-lettered message produces no reply at all — so answer before rejecting.
 
     Whoever sent it is waiting for something that will never arrive; without this the
     caller hangs and the user sees a stalled run instead of a failure.

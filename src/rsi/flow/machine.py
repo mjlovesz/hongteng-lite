@@ -1,4 +1,6 @@
-"""状态机基类：状态、状态机、消息。
+"""文件职责：定义状态、状态机基类与投给状态的七种消息，规定状态怎么换、消息怎么分派，以及离开状态时取消它留下的等待。
+
+状态机基类：状态、状态机、消息。
 
 职责范围（只管"状态怎么换、消息怎么分派"，不管任何具体状态的内容）：
 - 管：`State`——一个状态就是"正在等的那条消息"：进入时发出它要等的请求，收到消息后决定
@@ -111,7 +113,9 @@ class Context(Protocol):
 
     state: dict[str, Any]
 
-    def running(self, machine: "Machine") -> Any: ...
+    def running(self, machine: "Machine") -> Any:
+        """告诉 ctx 现在处在哪台状态机里：期间发出的消息就算它发的、由它等回执。"""
+        ...
 
 
 # ----------------------------------------------------------------------
@@ -133,38 +137,49 @@ class State:
     targets: ClassVar[frozenset[str]] = frozenset()
 
     def __init__(self, machine: Machine) -> None:
+        """记下所属的状态机，并直接引用它的落盘记录。"""
         self.machine = machine
         self.record = machine.record
 
     @property
     def owner(self) -> str:
+        """谁在等回执：`waits.RUN` 或某个实验编号。"""
         return self.machine.owner
 
     def enter(self, ctx: Context) -> str | None:
+        """进入这个状态时做的事；基类默认什么都不做，停在原地等消息。"""
         return None
 
     def _refuse(self, message: Message) -> None:
+        """这个状态不接受这种消息：直接报 IllegalMessage，不吞不绕。"""
         raise IllegalMessage(f"状态「{self.label}」（{self.owner}/{self.name}）不接受 {message.kind} 消息")
 
     def on_reply(self, ctx: Context, message: Reply) -> str | None:
+        """这个状态不处理回执消息；子类要处理就覆盖它。"""
         self._refuse(message)
 
     def on_failed(self, ctx: Context, message: Failed) -> str | None:
+        """这个状态不处理失败消息；子类要处理就覆盖它。"""
         self._refuse(message)
 
     def on_cancelled(self, ctx: Context, message: Cancelled) -> str | None:
+        """这个状态不处理取消消息；子类要处理就覆盖它。"""
         self._refuse(message)
 
     def on_aborted(self, ctx: Context, message: Aborted) -> str | None:
+        """这个状态不处理中止消息；子类要处理就覆盖它。"""
         self._refuse(message)
 
     def on_timed_out(self, ctx: Context, message: TimedOut) -> str | None:
+        """这个状态不处理超时消息；子类要处理就覆盖它。"""
         self._refuse(message)
 
     def on_woken(self, ctx: Context, message: Woken) -> str | None:
+        """这个状态不处理定时唤醒；子类要处理就覆盖它。"""
         self._refuse(message)
 
     def on_experiment_finished(self, ctx: Context, message: ExperimentFinished) -> str | None:
+        """这个状态不处理实验结束通知；子类要处理就覆盖它。"""
         self._refuse(message)
 
     def handle(self, ctx: Context, message: Message) -> str | None:
@@ -199,6 +214,7 @@ class Machine:
     common_targets: ClassVar[frozenset[str]] = frozenset()
 
     def __init__(self, record: dict[str, Any]) -> None:
+        """记下要操作的那份落盘记录（当前状态也存在它里面）。"""
         self.record = record
 
     @property
@@ -208,6 +224,7 @@ class Machine:
 
     @property
     def current(self) -> str:
+        """当前状态名：从记录的 `key` 字段读，还没进入过状态就是空串。"""
         return str(self.record.get(self.key) or "")
 
     @classmethod
@@ -224,7 +241,7 @@ class Machine:
         self._goto(ctx, name, allowed=None)
 
     def deliver(self, ctx: Context, message: Message) -> None:
-        """把一条消息交给当前状态；它要是换了状态，这里一路推进到它停下来等消息为止。"""
+        """把一条消息交给当前状态；它要是换了状态，这里一路推进到它停下来等消息为止。做法：先取当前状态的类并拒绝终态，再在 `running` 里调用 `handle`，返回的下一个状态交给 `_goto`（返回自己这个名字时不算出边、不受 `targets` 限制）。"""
         name = self.current
         cls = self.states.get(name)
         if cls is None or name in self.terminals:
@@ -237,6 +254,7 @@ class Machine:
             self._goto(ctx, next_state, allowed=None if next_state == name else self.exits(cls))
 
     def _goto(self, ctx: Context, name: str, allowed: frozenset[str] | None) -> None:
+        """把机器移到目标状态，并一路推进到某个状态停下来等消息为止。做法：循环校验目标已登记且属于允许的出边，离开旧状态、写入新状态名、刷新派生字段，到终态就收尾返回，否则进入该状态执行 `enter`，它返回下一个状态就继续（连续停留超过 MAX_HOPS 判定图里有环）。"""
         hops = 0
         while True:
             if name not in self.states and name not in self.terminals:
@@ -274,6 +292,7 @@ class Machine:
 
 @contextmanager
 def running(ctx: Any, machine: Machine) -> Iterator[None]:
+    """临时把 ctx 当前所在的状态机设成 machine，退出时恢复原值：期间发出的消息就算这台机器发的、由它等回执。"""
     prev = getattr(ctx, "_machine", None)
     ctx._machine = machine
     try:
@@ -288,7 +307,7 @@ def running(ctx: Any, machine: Machine) -> Iterator[None]:
 
 
 def self_check(machine: type[Machine]) -> list[str]:
-    """返回问题清单；有问题的状态机不允许启动。只查声明，实现由测试逐个状态跑一遍。"""
+    """返回问题清单；有问题的状态机不允许启动。只查声明，实现由测试逐个状态跑一遍。做法：逐项检查记录键、注册表键与类名、label、每条出边是否已登记或属于终态、初始状态是否登记，再从初始状态做一次可达性遍历，找出走不到的状态。"""
     problems: list[str] = []
     states = machine.states
     if not machine.key:
@@ -318,6 +337,7 @@ def self_check(machine: type[Machine]) -> list[str]:
 
 
 def check_or_raise(machine: type[Machine]) -> None:
+    """跑一遍自检，有问题就抛 ProtocolError，把问题清单逐条列出来。"""
     problems = self_check(machine)
     if problems:
         raise ProtocolError("状态机自检未通过：\n- " + "\n- ".join(problems))

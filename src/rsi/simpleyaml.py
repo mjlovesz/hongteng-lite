@@ -1,4 +1,6 @@
-"""Small safe YAML subset for contracts; JSON is also accepted.
+"""文件职责：实现供合同配置使用的安全 YAML 子集解析与输出，同时也接受 JSON。
+
+Small safe YAML subset for contracts; JSON is also accepted.
 
 Supported: indented mappings/lists, inline JSON collections and YAML scalars.
 No anchors, tags, object construction, block strings or implicit timestamps.
@@ -12,6 +14,8 @@ from typing import Any
 
 
 def safe_load(text: str) -> Any:
+    """把 YAML 或 JSON 文本解析成 Python 值。做法：空文本返回 None，以 [ 或 { 开头直接按 JSON 解析，否则剔除注释、空行、--- 与制表符缩进后按缩进块解析，并确认没有多余内容。
+    """
     stripped = text.strip()
     if not stripped:
         return None
@@ -35,11 +39,15 @@ def safe_load(text: str) -> Any:
 
 
 def safe_dump(value: Any, *, allow_unicode: bool = True, sort_keys: bool = False) -> str:
+    """把 Python 值序列化为该 YAML 子集的文本，并在结尾补一个换行。做法：忽略 allow_unicode（输出始终保留非 ASCII），调用内部 _dump 后去掉尾部空白再加换行。
+    """
     del allow_unicode
     return _dump(value, 0, sort_keys).rstrip() + "\n"
 
 
 def _parse_block(lines: list[tuple[int, str]], index: int, indent: int) -> tuple[Any, int]:
+    """按缩进解析一个块（列表或映射），返回解析值与下一行的下标。做法：行首为 "-" 时按列表逐项解析（含空项与嵌套映射），否则按 key: value 逐条解析，值在更深缩进时递归解析子块。
+    """
     if lines[index][0] != indent:
         raise ValueError("invalid YAML indentation")
     if lines[index][1] == "-" or lines[index][1].startswith("- "):
@@ -92,6 +100,8 @@ def _parse_block(lines: list[tuple[int, str]], index: int, indent: int) -> tuple
 
 
 def _mapping_separator(text: str) -> int | None:
+    """找到映射键值分隔冒号的位置，找不到返回 None。做法：扫描时跳过引号内字符、跟踪 [] {} 嵌套深度，只在深度 0 且冒号后是空白或行尾时认定分隔符。
+    """
     quote = None
     depth = 0
     for index, char in enumerate(text):
@@ -111,6 +121,7 @@ def _mapping_separator(text: str) -> int | None:
 
 
 def _strip_comment(text: str) -> str:
+    """去掉引号外的注释：行首或空白之后的 # 及其后内容会被截掉。"""
     quote = None
     for index, char in enumerate(text):
         if quote:
@@ -124,6 +135,8 @@ def _strip_comment(text: str) -> str:
 
 
 def _scalar(text: str) -> Any:
+    """把单个 YAML 标量文本转成对应的 Python 值。做法：依次识别 null/true/false、内联集合、单双引号字符串、整数与浮点，其余原样返回字符串。
+    """
     text = text.strip()
     if text in {"null", "Null", "NULL", "~"}:
         return None
@@ -148,6 +161,8 @@ def _scalar(text: str) -> Any:
 
 
 def _inline_yaml_collection(text: str) -> Any:
+    """解析 [a, b] 或 {k: v} 形式的内联 YAML 集合，格式不合法时抛 ValueError。做法：去掉首尾括号后按顶层逗号拆分，再对每一项递归调用 _scalar。
+    """
     if text.startswith("[") and text.endswith("]"):
         body = text[1:-1].strip()
         return [] if not body else [_scalar(item) for item in _split_inline(body)]
@@ -165,6 +180,7 @@ def _inline_yaml_collection(text: str) -> Any:
 
 
 def _split_inline(text: str) -> list[str]:
+    """按顶层逗号拆分内联集合内容，忽略引号内与 [] {} 内的逗号。"""
     result: list[str] = []
     quote = None
     depth = 0
@@ -187,6 +203,8 @@ def _split_inline(text: str) -> list[str]:
 
 
 def _dump(value: Any, indent: int, sort_keys: bool) -> str:
+    """把一个值递归渲染成该 YAML 子集文本，按缩进生成映射或列表行。做法：字典逐键输出 key: value（空容器写成 {} / []，非空容器递归缩进），列表逐项输出 "- " 行。
+    """
     prefix = " " * indent
     if isinstance(value, dict):
         items = sorted(value.items()) if sort_keys else value.items()
@@ -216,6 +234,8 @@ def _dump(value: Any, indent: int, sort_keys: bool) -> str:
 
 
 def _dump_scalar(value: Any) -> str:
+    """把单个值渲染成标量文本，必要时加双引号保证能回读。做法：先处理 null/布尔/数字，容器转成 JSON，普通字符串在含特殊字符或是 true/false/null 关键字时用 json.dumps 加引号。
+    """
     if value is None:
         return "null"
     if value is True:

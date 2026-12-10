@@ -1,4 +1,6 @@
-"""Workflow driver: keeps the workflow mailbox from stalling, and watches for trouble.
+"""文件职责：巡检并驱动 workflow——定时叫醒 workflow 邮箱、重新拉起死掉的模块 worker、把各类异常转成事故推给协调者。
+
+Workflow driver: keeps the workflow mailbox from stalling, and watches for trouble.
 
 职责范围（只管“叫醒”和“巡视”，不管流程内容）：
 - 管：定时看 workflow 邮箱——有未读就发一条 `workflow.wake` 让 handler 去处理；
@@ -50,6 +52,7 @@ _DEAD_LETTER_CURSOR = ".driver_dead_letters.json"
 
 
 def _load_state(runs_root: Path, run_id: str) -> dict[str, Any] | None:
+    """读取某个 run 的 state.json；文件缺失、读不出或不是 JSON 对象时返回 None。"""
     path = runs_root / run_id / "state.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -59,7 +62,9 @@ def _load_state(runs_root: Path, run_id: str) -> dict[str, Any] | None:
 
 
 def unreadable_run_ids(runs_root: str | Path) -> list[str]:
-    """Run directories whose state file exists but cannot be read.
+    """找出状态文件存在却读不出来的 run 目录。做法：遍历 runs_root 下每个目录，用 _load_state 尝试读取，读不出对象的目录名收进结果。
+
+    Run directories whose state file exists but cannot be read.
 
     Such a run is invisible to every other check here, so it would stall silently forever.
     """
@@ -74,7 +79,9 @@ def unreadable_run_ids(runs_root: str | Path) -> list[str]:
 
 
 def active_run_ids(runs_root: str | Path) -> list[str]:
-    """Runs that are not over yet: ACTIVE, or STOPPING while its experiments wind down.
+    """找出还没结束的 run：状态为 ACTIVE，或正在收场的 STOPPING。做法：遍历 runs_root 逐个读 run 状态，把 status 属于 ACTIVE 或 STOPPING 的 run_id 收进结果。
+
+    Runs that are not over yet: ACTIVE, or STOPPING while its experiments wind down.
 
     A stopping run still waits for replies (wrap-up tasks, cards given back), and those need the
     knock as much as an active run's do — without it the run would never reach STOPPED / FAILED.
@@ -91,7 +98,9 @@ def active_run_ids(runs_root: str | Path) -> list[str]:
 
 
 def queued_run_ids(runs_root: str | Path) -> list[str]:
-    """ACTIVE runs that have at least one experiment waiting in the card queue."""
+    """找出有实验正在卡队列里排队的活动 run。做法：对每个活动 run 读状态，检查 experiments 里是否存在 step 为 queued 的条目。
+
+    ACTIVE runs that have at least one experiment waiting in the card queue."""
     found = []
     for run_id in active_run_ids(runs_root):
         state = _load_state(Path(runs_root), run_id) or {}
@@ -102,7 +111,9 @@ def queued_run_ids(runs_root: str | Path) -> list[str]:
 
 
 def overdue_run_ids(runs_root: str | Path, *, now: float | None = None) -> list[str]:
-    """Runs that are not over yet and have a wait whose deadline has passed.
+    """找出还有等待已过期限的未结束 run。做法：对每个活动 run 遍历 waits，只要有 pending、deadline 为正且不晚于当前时刻的等待就收进结果。
+
+    Runs that are not over yet and have a wait whose deadline has passed.
 
     A deadline is only ever checked when the workflow handles a message. With nothing else going
     on — a module worker that died, an agent that never answers — nothing makes it run, and the
@@ -126,7 +137,9 @@ def overdue_run_ids(runs_root: str | Path, *, now: float | None = None) -> list[
 
 
 def review_due_run_ids(runs_root: str | Path, *, now: float | None = None) -> list[str]:
-    """Runs whose human review window has run out — including runs that already ended.
+    """找出人评窗口已到期、需要收尾的 run，已经结束的 run 也算。做法：遍历 runs_root 下所有 run，检查 experience_reviews 里是否有 open 且 deadline 已过的评审。
+
+    Runs whose human review window has run out — including runs that already ended.
 
     The outer loop's timeout must fire even when the inner loop is over (a run that reached its
     target still has unreviewed experiences), so the driver knocks once the deadline has passed.
@@ -151,6 +164,7 @@ def review_due_run_ids(runs_root: str | Path, *, now: float | None = None) -> li
 
 
 def _mail_age(message: MessageEnvelope, now: float) -> float:
+    """算一条消息已经等了多久；创建时间解析不出来时当作等了无限久。"""
     try:
         return now - datetime.fromisoformat(message.created_at).timestamp()
     except (TypeError, ValueError):
@@ -164,7 +178,9 @@ def stalled_mailboxes(
     stale: float | None = None,
     now: float | None = None,
 ) -> list[tuple[str, MessageEnvelope]]:
-    """Registered module mailboxes whose oldest message has been waiting with nobody working on it.
+    """找出已注册模块里排头消息一直没人处理的邮箱。做法：遍历 handlers.json 的注册邮箱并跳过 workflow，串行邮箱看邮箱锁是否被占、并行邮箱看消息是否无人认领，再要求消息等待时间达到 stale。
+
+    Registered module mailboxes whose oldest message has been waiting with nobody working on it.
 
     A worker that was killed leaves its mail where it is, and nothing starts another one — only a
     new send to that mailbox would. For a serial mailbox, a worker holds the mailbox's lock while it
@@ -204,6 +220,7 @@ class _Restarts:
 
 
 def _call_of(message: MessageEnvelope) -> str | None:
+    """取出消息 payload 里的 call_id，没有则返回 None。"""
     return str(message.payload.get("call_id") or "") or None if isinstance(message.payload, dict) else None
 
 
@@ -217,7 +234,9 @@ def restart_dead_workers(
     now: float | None = None,
     memory: dict[str, _Restarts] | None = None,
 ) -> list[str]:
-    """Start a worker for every module mailbox whose worker died with mail still in it, and say so.
+    """给 worker 已死、邮箱里还压着消息的模块重新拉起 worker 并上报。做法：对 stalled_mailboxes 找到的每个邮箱按冷却时间与同一消息的拉起次数限流，调用 bus.start_worker 拉进程，成功就发一条可重试事故；同一消息拉够次数后只上报一次放弃。
+
+    Start a worker for every module mailbox whose worker died with mail still in it, and say so.
 
     Without this, whatever waits for that mail — an experiment's final test, for one — is answered
     only when somebody else writes to that mailbox, or when its deadline runs out (an hour, for eval).
@@ -269,6 +288,7 @@ def restart_dead_workers(
 
 
 def _worker_that_never_came_back(recipient: str, head: MessageEnvelope, tries: int) -> Incident:
+    """构造模块反复拉起仍不处理排头消息的致命事故记录。"""
     return Incident(
         severity=FATAL,
         source=recipient,
@@ -286,6 +306,7 @@ def _worker_that_never_came_back(recipient: str, head: MessageEnvelope, tries: i
 
 
 def _coordinator(runs_root: str | Path, run_id: str | None) -> str:
+    """从 run 状态里取协调者名字，取不到就用默认协调者。"""
     if run_id:
         state = _load_state(Path(runs_root), run_id) or {}
         roles = state.get("roles") or {}
@@ -296,7 +317,9 @@ def _coordinator(runs_root: str | Path, run_id: str | None) -> str:
 
 
 def report(bus: MessageBus, incident: Incident, coordinator: str) -> None:
-    """Push one incident to whoever talks to the user."""
+    """把一条事故包成 workflow.incident 事件发给协调者。
+
+    Push one incident to whoever talks to the user."""
     bus.send(
         MessageEnvelope(
             kind=MessageKind.EVENT,
@@ -310,6 +333,7 @@ def report(bus: MessageBus, incident: Incident, coordinator: str) -> None:
 
 
 def _incident_offset(mailbox_root: Path) -> int:
+    """读取已经上报到 incidents.jsonl 的偏移量；游标文件缺失或读不出就当 0。"""
     try:
         return int((mailbox_root / _INCIDENT_CURSOR).read_text(encoding="utf-8").strip() or 0)
     except (OSError, ValueError):
@@ -317,13 +341,16 @@ def _incident_offset(mailbox_root: Path) -> int:
 
 
 def _save_incident_offset(mailbox_root: Path, offset: int) -> None:
+    """把已上报的 incidents.jsonl 偏移量写回游标文件。"""
     path = mailbox_root / _INCIDENT_CURSOR
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(str(int(offset)), encoding="utf-8")
 
 
 def forward_worker_incidents(bus: MessageBus, mailbox_root: Path, runs_root: str | Path) -> int:
-    """Relay what the workers recorded (crashes, dead letters, retries) to the coordinator.
+    """把 worker 写下的异常记录转发成事故给协调者。做法：从上次游标开始逐行读 incidents.jsonl，解析出 Incident 后逐条 report，最后保存新的行数游标，解析失败的行跳过。
+
+    Relay what the workers recorded (crashes, dead letters, retries) to the coordinator.
 
     The workers cannot address the coordinator themselves — they do not know who it is —
     so the driver is the one place that turns their log into a message the user will see.
@@ -357,7 +384,9 @@ def forward_worker_incidents(bus: MessageBus, mailbox_root: Path, runs_root: str
 
 
 def report_broken_runs(bus: MessageBus, runs_root: str | Path) -> int:
-    """A run whose state cannot be read is stuck with no way to say so by itself."""
+    """把状态文件读不出来的 run 逐个上报为致命事故。做法：对 unreadable_run_ids 里的每个 run 发一条 run_failed 事故，返回上报条数。
+
+    A run whose state cannot be read is stuck with no way to say so by itself."""
     reported = 0
     for run_id in unreadable_run_ids(runs_root):
         report(
@@ -379,6 +408,7 @@ def report_broken_runs(bus: MessageBus, runs_root: str | Path) -> int:
 
 
 def _dead_letter_keys(mailbox_root: Path) -> set[str]:
+    """读取已经上报过的死信键集合；文件缺失或损坏时返回空集合。"""
     try:
         data = json.loads((mailbox_root / _DEAD_LETTER_CURSOR).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -387,13 +417,16 @@ def _dead_letter_keys(mailbox_root: Path) -> set[str]:
 
 
 def _save_dead_letter_keys(mailbox_root: Path, keys: set[str]) -> None:
+    """把已上报的死信键集合排序后写进游标文件。"""
     path = mailbox_root / _DEAD_LETTER_CURSOR
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(sorted(keys), ensure_ascii=False), encoding="utf-8")
 
 
 def report_dead_letters(bus: MessageBus, mailbox: FileMailbox, runs_root: str | Path) -> int:
-    """Dead letters are the one place a message can vanish without anybody noticing."""
+    """把各邮箱死信日志里还没上报过的死信转成事故。做法：遍历邮箱下每个角色目录读死信，用目录名加消息 id 组成的键去重，新的逐条上报，最后保存键集合。
+
+    Dead letters are the one place a message can vanish without anybody noticing."""
     reported = 0
     root = mailbox.root
     if not root.exists():
@@ -436,6 +469,7 @@ def report_dead_letters(bus: MessageBus, mailbox: FileMailbox, runs_root: str | 
 
 
 def wake(bus: MessageBus, run_id: str, reason: str) -> None:
+    """向 workflow 邮箱发一条 workflow.wake 命令，让它去处理待办。"""
     bus.send(
         MessageEnvelope.command(
             run_id=run_id,
@@ -456,7 +490,9 @@ def drive(
     interval: float = 5.0,
     once: bool = False,
 ) -> None:
-    """Loop forever: knock on the workflow mailbox when there is something to pick up."""
+    """驱动循环：每轮巡检 workflow 邮箱与各模块 worker，然后按间隔休眠。做法：每轮新建 MessageBus，有活动 run 且 workflow 邮箱有未读就逐个按未读唤醒、否则给有排队实验的 run 发排队唤醒，再补上到期与人评到期的唤醒；随后拉起死掉的 worker、转发事故、上报坏 run 与死信，异常只记事故不退出，once 为真时跑一轮就返回。
+
+    Loop forever: knock on the workflow mailbox when there is something to pick up."""
     os.environ.pop(_ACTIVE_RECIPIENTS_ENV, None)
     mailbox = FileMailbox(mailbox_root)
     handlers = Path(handlers_file)

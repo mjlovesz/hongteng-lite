@@ -1,4 +1,6 @@
-"""NPU resource allocation module (`resource`) — non-blocking and file-backed.
+"""文件职责：实现 resource 模块的卡与端口资源池——按申请分配、排队、轮询发放与释放，状态落盘并用文件锁串行化。
+
+NPU resource allocation module (`resource`) — non-blocking and file-backed.
 
 职责范围（只管卡与端口，自己的状态自己存）：
 - 管：所有机器的可用卡与端口池；按申请分配（先到先得、默认连续卡、可跨机拆分）；
@@ -44,20 +46,24 @@ class ResourceError(ValueError):
 
 
 def _state_dir(workdir: str | Path) -> Path:
+    """返回某个 workdir 下 resource 状态目录的路径。"""
     return Path(workdir) / "resource"
 
 
 def _state_path(workdir: str | Path) -> Path:
+    """返回资源池状态文件 state.json 的路径。"""
     return _state_dir(workdir) / "state.json"
 
 
 def _lock_path(workdir: str | Path) -> Path:
     # The lock lives in its own file: on Windows `os.replace` cannot overwrite a file
     # that the lock handle still holds open.
+    """返回资源池锁文件 .lock 的路径，单独成文件以免 Windows 上覆盖仍被占用的文件。"""
     return _state_dir(workdir) / ".lock"
 
 
 def _empty_state() -> dict[str, Any]:
+    """构造一份未初始化的空资源池状态。"""
     return {
         "schema_version": 1,
         "initialized": False,
@@ -70,6 +76,7 @@ def _empty_state() -> dict[str, Any]:
 
 
 def load_state(workdir: str | Path) -> dict[str, Any]:
+    """读取资源池状态；文件不存在时返回空状态，存在时用读到的字段覆盖默认值。"""
     path = _state_path(workdir)
     if not path.exists():
         return _empty_state()
@@ -85,12 +92,14 @@ def load_state(workdir: str | Path) -> dict[str, Any]:
 
 
 def _positive_int(value: Any, label: str) -> int:
+    """校验并返回一个正整数；布尔、非数、非整数或小于 1 都抛 ResourceError。"""
     if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value or int(value) < 1:
         raise ResourceError(f"{label} must be a positive integer")
     return int(value)
 
 
 def _normalize_cards(raw: Any, machine: str) -> list[str]:
+    """把机器声明的卡整理成卡名列表：数字表示按数量生成 npu0 起的一串卡名，列表则去掉空白与重复。"""
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
         count = _positive_int(raw, f"cards of machine {machine}")
         return [f"npu{index}" for index in range(count)]
@@ -107,10 +116,12 @@ def _normalize_cards(raw: Any, machine: str) -> list[str]:
 
 
 def _active_allocations(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """取出状态里所有 state 为 active 的分配。"""
     return [item for item in state["allocations"].values() if item.get("state") == "active"]
 
 
 def _free_cards(state: dict[str, Any], machine: str) -> list[str]:
+    """算某台机器当前没被任何活动分配占用的卡，按机器声明的顺序返回。"""
     used: set[str] = set()
     for allocation in _active_allocations(state):
         used.update((allocation.get("cards") or {}).get(machine) or [])
@@ -119,6 +130,7 @@ def _free_cards(state: dict[str, Any], machine: str) -> list[str]:
 
 
 def _used_ports(state: dict[str, Any], machine: str) -> set[int]:
+    """收集某台机器已被活动分配占用的端口号。"""
     used: set[int] = set()
     for allocation in _active_allocations(state):
         used.update(int(port) for port in (allocation.get("ports") or {}).get(machine) or [])
@@ -126,11 +138,14 @@ def _used_ports(state: dict[str, Any], machine: str) -> set[int]:
 
 
 def _capacity(state: dict[str, Any]) -> int:
+    """算整个资源池所有机器的可用卡总数。"""
     return sum(len(info.get("available") or []) for info in state["machines"].values())
 
 
 def _contiguous_pick(order: list[str], free: list[str], count: int) -> list[str] | None:
-    """The shortest run of `count` adjacent free cards in the machine's own card order."""
+    """在机器的卡顺序里找一段最短的、包含 count 张相邻空闲卡的连续区间。做法：按机器卡顺序扫一遍，把连续空闲的卡攒成段，取长度不小于 count 的最短一段再截取前 count 张。
+
+    The shortest run of `count` adjacent free cards in the machine's own card order."""
     free_set = set(free)
     best: list[str] | None = None
     run: list[str] = []
@@ -145,7 +160,9 @@ def _contiguous_pick(order: list[str], free: list[str], count: int) -> list[str]
 
 
 def _allocate(state: dict[str, Any], count: int, ports_per_machine: int) -> dict[str, Any] | None:
-    """Plan `count` cards: one machine with adjacent cards if possible, else any cards.
+    """为 count 张卡做分配计划：优先单机连续卡，否则单机任意卡，最后才跨机拆分。做法：先在各机器上找连续空闲段做 best fit，找不到就挑单机够用的，再不行按空闲数从多到少跨机凑；随后在每台选中机器的端口范围内挑出未用端口，任一步凑不齐就返回 None。
+
+    Plan `count` cards: one machine with adjacent cards if possible, else any cards.
 
     Returns None when the pool cannot satisfy the request right now.
     """
@@ -197,6 +214,7 @@ def _allocate(state: dict[str, Any], count: int, ports_per_machine: int) -> dict
 
 
 def pool_snapshot(state: dict[str, Any]) -> dict[str, Any]:
+    """生成资源池快照：每台机器的可用卡与空闲卡、总容量、队列和活动分配。"""
     machines = []
     for name, info in state["machines"].items():
         free = _free_cards(state, name)
@@ -231,7 +249,9 @@ def pool_snapshot(state: dict[str, Any]) -> dict[str, Any]:
 
 
 def update_pool(state: dict[str, Any], machines_raw: Any, ports_raw: Any) -> dict[str, Any]:
-    """Replace the pool with the user's current snapshot; keep allocations and queue."""
+    """用用户给的最新机器与端口快照替换资源池，保留已有分配与队列。做法：校验并重建 machines 和 ports，把持有已不可用卡的分配标成 revoked 并记录丢失的卡，再把排队请求里超过总容量的拒绝掉，返回变更摘要。
+
+    Replace the pool with the user's current snapshot; keep allocations and queue."""
     if not isinstance(machines_raw, list) or not machines_raw:
         raise ResourceError("resource.update requires a non-empty machines list")
     machines: dict[str, dict[str, Any]] = {}
@@ -301,6 +321,7 @@ def update_pool(state: dict[str, Any], machines_raw: Any, ports_raw: Any) -> dic
 
 
 def _register(state: dict[str, Any], request: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
+    """把一份分配计划登记成 active 分配并写入状态，返回该分配。"""
     allocation = {
         "alloc_id": new_id("alloc"),
         "request_id": request["request_id"],
@@ -322,6 +343,7 @@ def _register(state: dict[str, Any], request: dict[str, Any], plan: dict[str, An
 def _enqueue(
     state: dict[str, Any], *, requester: str, exp_id: str, purpose: str, cards: int, ports_per_machine: int
 ) -> dict[str, Any]:
+    """把一个等卡请求追加到队列尾部并返回排队结果。"""
     request_id = new_id("resreq")
     state["queue"].append(
         {
@@ -338,6 +360,7 @@ def _enqueue(
 
 
 def handle_apply(state: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    """处理 resource.apply：能分配就立刻分配，否则按 wait 决定排队还是拒绝。做法：先确认资源池已初始化并按 exp_id 做幂等检查，再校验容量与队列，队列非空时新请求只能排到队尾或拒绝；最后用 _allocate 出计划，成功登记分配，失败按 wait 入队或拒绝。"""
     requester = str(payload.get("requester") or "").strip()
     if not requester:
         raise ResourceError("resource.apply requires requester")
@@ -386,12 +409,14 @@ def handle_apply(state: dict[str, Any], payload: dict[str, Any]) -> dict[str, An
 
 
 def handle_query(state: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    """处理 resource.query：查询某个请求或实验的分配状态，并给队首请求发放卡。做法：先找活动分配，再在队列里定位请求；队首请求若容量与空闲卡允许就出队并登记分配，否则继续排队；最后回落到历史分配的状态。"""
     request_id = str(payload.get("request_id") or "").strip()
     exp_id = str(payload.get("exp_id") or "").strip()
     if not request_id and not exp_id:
         raise ResourceError("resource.query requires request_id or exp_id")
 
     def matches(item: dict[str, Any]) -> bool:
+        """判断一条分配或排队请求是否就是这次查询要找的那一个。"""
         if request_id:
             return item.get("request_id") == request_id or item.get("alloc_id") == request_id
         return item.get("exp_id") == exp_id
@@ -427,6 +452,7 @@ def handle_query(state: dict[str, Any], payload: dict[str, Any]) -> dict[str, An
 
 
 def handle_release(state: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    """处理 resource.release：按 alloc_id、request_id 或 exp_id 释放活动分配并取消同名排队请求。做法：遍历活动分配，命中条件就标成 released；再遍历队列把命中的请求移出，返回被释放的分配与被取消的请求。"""
     alloc_id = str(payload.get("alloc_id") or "").strip()
     request_id = str(payload.get("request_id") or "").strip()
     exp_id = str(payload.get("exp_id") or "").strip()
@@ -464,7 +490,9 @@ def handle_release(state: dict[str, Any], payload: dict[str, Any]) -> dict[str, 
 
 
 def handle(message: MessageEnvelope, context: HandlerContext) -> HandlerResult:
-    """Standard msg handler for the `resource` mailbox (`handlers.json` -> `rsi.flow.resource:handle`).
+    """resource 邮箱的标准消息入口：加锁读状态，按 message_type 分派到对应操作，写回状态并回执。做法：校验 workdir、拿文件锁、按类型调用 update/status/apply/query/release，操作异常包成 ModuleFailure，成功则更新时间并原子写盘、回一条 resource.result。
+
+    Standard msg handler for the `resource` mailbox (`handlers.json` -> `rsi.flow.resource:handle`).
 
     Accepted message_types:
       - `resource.update`:  set/replace machines + usable cards (+ optional port range)

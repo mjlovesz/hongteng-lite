@@ -1,4 +1,6 @@
-"""workflow 引擎的外壳：收到一条消息 → 找到在等它的那一个 → 交给它 → 落盘 → 把要发的交出去。
+"""文件职责：workflow 引擎的壳，负责接收消息、认领在途等待、分派给状态机、推进流程，并把状态原子落盘、把出口消息交出去。
+
+workflow 引擎的外壳：收到一条消息 → 找到在等它的那一个 → 交给它 → 落盘 → 把要发的交出去。
 
 职责范围（只管"消息怎么进出、状态怎么落盘"）：
 - 管：run 的建立与状态文件（`<runs_root>/<run_id>/state.json`）；进来的消息按 task_id / call_id
@@ -89,13 +91,16 @@ RUN_CALLS: dict[str, Callable[[Any, dict[str, Any], Any], None]] = {
 
 
 def workspace_roots(workdir: str | Path) -> tuple[Path, Path]:
-    """`(runs_root, mailbox_root)` of one workspace: all of a run's state lives under it."""
+    """给出一个工作区的 (runs_root, mailbox_root)：run 的全部状态都写在这两个目录下。
+
+    `(runs_root, mailbox_root)` of one workspace: all of a run's state lives under it.
+    """
     base = Path(workdir).resolve() / WORKSPACE_STATE_DIRNAME
     return base / "flow_runs", base / "mailbox"
 
 
 def scan_workspace(workdir: str | Path, *, limit: int = 50) -> dict[str, Any]:
-    """Look at the workspace itself — never outside it — so `start --workdir` needs no question.
+    """只看工作目录本身（绝不越出目录）扫一遍现有文件与已有的 contract.yaml，供 `start --workdir` 直接判断新建还是沿用。做法：列出目录里的名字（截断到 limit）并跳过 run 自己的状态目录，有 contract.yaml 就尝试解析，解析失败把错误记进 contract_error、契约留空。
 
     `existing_files` is what is in the directory right now (capped), `existing_contract` is the
     parsed `contract.yaml` when there is one. The run's own state directory is not project content
@@ -131,6 +136,7 @@ class Ctx:
     """一次处理里，状态机和各模块能用的全部出口。状态类只认这个接口，不碰 engine 的私有方法。"""
 
     def __init__(self, engine: "FlowEngine", state: dict[str, Any]) -> None:
+        """记下引擎与这次处理的状态，并准备这次处理要发出的消息列表。"""
         self.engine = engine
         self.state = state
         # 这次处理要发出去的消息，按发出的先后。
@@ -139,16 +145,20 @@ class Ctx:
 
     @property
     def runs_root(self) -> Path:
+        """run 状态文件所在的根目录。"""
         return self.engine.runs_root
 
     @property
     def eval_dry_run(self) -> bool:
+        """是否处于演练模式：eval 调用带 dry_run，不真跑压测。"""
         return self.engine.eval_dry_run
 
     def now(self) -> float:
+        """当前时间（秒）；引擎的时钟可注入，便于确定性地驱动排队与超时。"""
         return self.engine._now()
 
     def policy(self) -> dict[str, Any]:
+        """从当前契约里取出判定策略。"""
         return policy_from_contract(self.state["contract"])
 
     def poll_due(self, exp: dict[str, Any]) -> bool:
@@ -175,7 +185,7 @@ class Ctx:
         objective: str | None = None,
         where: str | None = None,
     ) -> MessageEnvelope:
-        """发出一条消息——workflow 的唯一出口。先按定义文件严格构造，再登记谁在等它的回执。
+        """发出一条消息——workflow 的唯一出口。先按定义文件严格构造，再登记谁在等它的回执。做法：先用 `steps.build_request` 校验消息体，再按模块调用 / agent 任务 / 问人 / 事件 / 控制五类分别构造信封、算期限并登记等待，最后收进 `outbound`。
 
         `name` 是定义文件名（`schemas/messages/<name>.json`），`fields` 是消息体：它的每个字段都
         必须在定义里（不多、不少、类型对），否则什么都不发。消息体必须是位置参数——"怎么发"
@@ -396,6 +406,7 @@ class FlowEngine:
         escalation_threshold: int = DEFAULT_ESCALATION_THRESHOLD,
         step_spec_mode: str = steps.ENFORCE,
     ) -> None:
+        """按注入的时钟与各邮箱的期限、重试上限、是否并行等配置装配引擎，并对两张状态机做启动期图自检。做法：逐个保存构造参数，`step_spec_mode` 不在已知模式里就退回 enforce，最后 `check_or_raise` 确认 RunMachine 与 ExperimentMachine 的图没有洞。"""
         self.runs_root = Path(runs_root)
         self.poll_interval = float(poll_interval)
         # Rehearsal switch only: adds dry_run to the eval calls so no real benchmark runs.
@@ -432,7 +443,7 @@ class FlowEngine:
         compare_module: str = DEFAULT_COMPARE_MODULE,
         workdir: str | None = None,
     ) -> tuple[dict[str, Any], list[MessageEnvelope]]:
-        """Create a run and emit its first message.
+        """建一个 run、铺好初始状态并发第一条消息，返回状态与这批要发出的消息。做法：为 run 建目录并初始化状态字典，给了 workdir 就先扫一遍工作区、从 ALIGN_CONTRACT 开始，否则从 SELECT_WORKDIR 开始，然后推进一次并落盘。
 
         With `workdir` the workspace is already chosen, so the run starts in `ALIGN_CONTRACT`
         and never asks for a directory. Without it the run starts in `SELECT_WORKDIR` and the
@@ -513,11 +524,13 @@ class FlowEngine:
         return state, ctx.outbound
 
     def get_state(self, run_id: str) -> dict[str, Any]:
+        """读一个 run 的最新状态（先拿这个 run 的文件锁）。"""
         run_dir = self._run_dir(run_id)
         with FileLock(run_dir / ".lock"):
             return self._load_unlocked(run_id)
 
     def handle(self, message: MessageEnvelope) -> list[MessageEnvelope]:
+        """处理一条进来的消息：加载状态、按幂等重放或分派、按需推进、落盘，返回这次要发出的消息。做法：加锁后先查重放，再按 COMPLETION / COMMAND / EVENT 分派给对应处理函数，处理函数说推进就推进一次，最后记下响应并保存。"""
         message.validate_envelope()
         run_dir = self._run_dir(message.run_id)
         if not self._state_path(message.run_id).exists():
@@ -552,7 +565,7 @@ class FlowEngine:
     # ------------------------------------------------------------------
 
     def _replay(self, state: dict[str, Any], message: MessageEnvelope) -> list[MessageEnvelope] | None:
-        """同一条消息又送到一次：原样返回上次的结果，不重复处理。"""
+        """同一条消息又送到一次：原样返回上次的结果，不重复处理。做法：命令按 idempotency_key、其他消息按 message_id 查已存的响应，命中就把存的信封还原出来返回。"""
         if message.kind == MessageKind.COMMAND:
             key = message.extensions.get("idempotency_key")
             if not key:
@@ -565,6 +578,7 @@ class FlowEngine:
         return None
 
     def _remember(self, state: dict[str, Any], message: MessageEnvelope, outbound: list[MessageEnvelope]) -> None:
+        """把这次处理发出的消息记进状态，供同一条消息重复投递时原样重放：命令按幂等键，其他按 message_id。"""
         if message.kind == MessageKind.COMMAND:
             key = str(message.extensions.get("idempotency_key"))
             state["command_responses"][key] = [item.to_dict() for item in outbound]
@@ -572,6 +586,7 @@ class FlowEngine:
             state["message_responses"][message.message_id] = [item.to_dict() for item in outbound]
 
     def _command(self, ctx: Ctx, message: MessageEnvelope) -> bool:
+        """处理一条命令：先按定义校验 payload，不合规就抛 ProtocolError（消息进死信），合规就交给 `commands.dispatch` 执行。"""
         violations = spec_check.command_violations(ctx, message)
         if violations:
             raise ProtocolError(steps.format_violations(message.message_type, violations, where="payload"))
@@ -579,7 +594,7 @@ class FlowEngine:
         return True
 
     def _completion(self, ctx: Ctx, message: MessageEnvelope) -> bool:
-        """subAgent 任务（或问人的事）的回执：按 task_id 认领。"""
+        """subAgent 任务（或问人的事）的回执：按 task_id 认领。做法：找到等待并核对 state_version 与消息类型，成功回执先校验输出、不合规退回重传，失败 / 取消回执核对原因字段后交给等它的一方。"""
         state = ctx.state
         # Actions are matched by task_id: the msg core rewrites the outbound message id.
         wait = waits.get(state, message.task_id)
@@ -642,7 +657,7 @@ class FlowEngine:
             )
 
     def _event(self, ctx: Ctx, message: MessageEnvelope) -> bool:
-        """模块的回执（按 call_id 认领），以及 subAgent 开始工作的通知。"""
+        """模块的回执（按 call_id 认领），以及 subAgent 开始工作的通知。做法：先处理 subagent.started 记下实验开跑时间，再按 call_id 认领等待、核对回执类型与定义，失败或不合规按失败处理，否则交付给等它的一方。"""
         state = ctx.state
         payload = message.payload if isinstance(message.payload, dict) else {}
 
@@ -728,7 +743,7 @@ class FlowEngine:
     # ------------------------------------------------------------------
 
     def _deliver(self, ctx: Ctx, wait: dict[str, Any], message: Any) -> None:
-        """把一条消息交给在等它的那一个：run 的当前阶段，或某个实验的当前步骤。"""
+        """把一条消息交给在等它的那一个：run 的当前阶段，或某个实验的当前步骤。做法：owner 是 RUN 时，非绑定的等待直接丢弃、阶段已进入终态也丢弃，否则交给 RunMachine；owner 是实验编号时找到那个实验再交给它的状态机。"""
         state = ctx.state
         owner = wait["owner"]
         if owner == waits.RUN:
@@ -901,6 +916,7 @@ class FlowEngine:
                 self._agent_timeout(ctx, wait, now)
 
     def _module_timeout(self, ctx: Ctx, wait: dict[str, Any], now: float) -> None:
+        """一条模块调用到期没回音：还有次数就原样重发，次数用完判这一步失败。做法：重发时换新 message_id、幂等键带上第几次，并按邮箱排队情况重算期限；次数用尽就先结束等待，再走 `_step_failed` 判失败。"""
         request = MessageEnvelope.from_dict(wait["sent"])
         attempts = int(wait.get("attempts") or 1)
         limit = int(wait.get("max_attempts") or DEFAULT_MODULE_MAX_ATTEMPTS)
@@ -950,6 +966,7 @@ class FlowEngine:
         )
 
     def _agent_timeout(self, ctx: Ctx, wait: dict[str, Any], now: float) -> None:
+        """一条 agent / 问人任务到期没回执：只有声明了重发安全且还有次数才重发，否则判超时失败。做法：重发沿用原请求只换 message_id 并顺延期限；判失败时先记一条超时事故（是否致命由 `_fatal` 定），再交给等它的一方。"""
         spec = spec_check.snapshot(wait)
         step_id = str(spec.step_id or wait["message"])
         attempts = int(wait.get("attempts") or 1)
@@ -994,31 +1011,40 @@ class FlowEngine:
     # ------------------------------------------------------------------
 
     def _module_deadline(self, mailbox: str) -> float:
+        """这个邮箱一次调用允许等多久：优先取 handlers.json 给的配置，没配就用默认值。"""
         return float(self.module_timeouts.get(mailbox, DEFAULT_MODULE_TIMEOUT_SECONDS))
 
     def _module_parallel(self, mailbox: str) -> bool:
+        """这个邮箱是否并行处理消息（到了就开始，没有排队）。"""
         return mailbox in self.parallel_modules
 
     def _module_attempt_limit(self, mailbox: str) -> int:
+        """这个邮箱的调用最多尝试几次：优先取配置，没配就用默认值。"""
         return int(self.module_max_attempts.get(mailbox, DEFAULT_MODULE_MAX_ATTEMPTS))
 
     def _run_dir(self, run_id: str) -> Path:
+        """一个 run 的目录：`<runs_root>/<run_id>`。"""
         return self.runs_root / run_id
 
     def _state_path(self, run_id: str) -> Path:
+        """一个 run 的状态文件路径：run 目录下的 state.json。"""
         return self._run_dir(run_id) / "state.json"
 
     def _load_unlocked(self, run_id: str) -> dict[str, Any]:
+        """读状态文件并解析成字典；调用方负责已经持有这个 run 的文件锁。"""
         return json.loads(self._state_path(run_id).read_text(encoding="utf-8"))
 
     def _save(self, state: dict[str, Any]) -> None:
+        """把状态按 key 排序、不转义中文写成 JSON，并原子替换状态文件。"""
         text = json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True)
         atomic_write(self._state_path(state["run_id"]), text)
 
 
 def _iso(epoch: float) -> str:
+    """把 epoch 秒换成 UTC 的 ISO 8601 时间字符串（信封里的 deadline_at 用它）。"""
     return datetime.fromtimestamp(float(epoch), tz=timezone.utc).isoformat()
 
 
 def _from_dicts(items: list[dict[str, Any]]) -> list[MessageEnvelope]:
+    """把存下来的信封字典列表还原成 MessageEnvelope 列表。"""
     return [MessageEnvelope.from_dict(item) for item in items]

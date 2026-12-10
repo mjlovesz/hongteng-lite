@@ -1,4 +1,6 @@
-"""run 的阶段机：从确定工作目录到复盘，每个阶段一个类。
+"""文件职责：run 的阶段机，管从工作目录到复盘各阶段的进入、回执与收场。
+
+run 的阶段机：从确定工作目录到复盘，每个阶段一个类。
 
 职责范围（只管"run 现在在哪个阶段、阶段之间怎么换"）：
 - 管：8 个阶段（选工作目录 → 对齐契约 → 准备测试环境 → 基线 → 拉代码 → SE 规划 → 并行实验
@@ -46,18 +48,24 @@ class Phase(State):
     """
 
     def on_failed(self, ctx: Any, message: Failed) -> str | None:
+        """阶段任务失败时结束 run 并去收场。"""
         return self.end(ctx, FAILED, message.error)
 
     def on_timed_out(self, ctx: Any, message: TimedOut) -> str | None:
+        """阶段任务超时时结束 run 并去收场。"""
         return self.end(ctx, FAILED, message.error)
 
     def end(self, ctx: Any, status: str, reason: str) -> str:
-        """run 在这个阶段有了结论：记下它，去收场。"""
+        """记下 run 的结论并去收场。
+
+        run 在这个阶段有了结论：记下它，去收场。"""
         conclude(ctx, status, reason)
         return STOPPING
 
     def on_cancelled(self, ctx: Any, message: Cancelled) -> str | None:
-        """协调者取消了这一步的任务（run 没有停）：留在本阶段，重新下发。"""
+        """任务被取消但 run 没停时留在本阶段重新下发。
+
+        协调者取消了这一步的任务（run 没有停）：留在本阶段，重新下发。"""
         return self.name
 
 
@@ -74,6 +82,7 @@ class SelectWorkdir(Phase):
     targets = frozenset({"ALIGN_CONTRACT"})
 
     def enter(self, ctx: Any) -> str | None:
+        """向人发工作目录选择请求。"""
         ctx.send(
             "human.workspace.select",
             dict(
@@ -90,6 +99,7 @@ class SelectWorkdir(Phase):
         return None
 
     def on_reply(self, ctx: Any, message: Any) -> str | None:
+        """从答复里取出工作目录与模式记进 state，然后去对齐契约。做法：没答 mode 时按是否报了已有文件推断 existing 或 new，只记答案不探文件系统。"""
         # 看目录是主 Agent 的事（它有工具，也能把找到的内容告诉用户）；这里只检查答复合不合用。
         # 已有目录却不存在是硬错误；没答 mode 就按它报上来的文件清单推断，绝不在这里探文件系统。
         answers = message.payload
@@ -114,6 +124,7 @@ class AlignContract(Phase):
     targets = frozenset({"EVAL_INIT"})
 
     def enter(self, ctx: Any) -> str | None:
+        """向 SE 发对齐立项请求，带上模板与已有契约。"""
         state = ctx.state
         scan = state["workspace_scan"]
         ctx.send(
@@ -132,6 +143,7 @@ class AlignContract(Phase):
         return None
 
     def on_reply(self, ctx: Any, message: Any) -> str | None:
+        """校验契约、存盘并记进 state，然后去准备测试环境。做法：validate_contract 失败抛 ProtocolError，成功则写 contract.yaml 并保存路径与内容。"""
         state = ctx.state
         try:
             validated = validate_contract(
@@ -152,6 +164,7 @@ class EvalInit(Phase):
     targets = frozenset({"BASELINE"})
 
     def enter(self, ctx: Any) -> str | None:
+        """派 init_eval_env 任务准备测压环境。"""
         state = ctx.state
         roles = state["roles"]
         ctx.send(
@@ -169,6 +182,7 @@ class EvalInit(Phase):
         return None
 
     def on_reply(self, ctx: Any, message: Any) -> str | None:
+        """记下环境就绪标记与文件路径，然后去基线。"""
         state = ctx.state
         state["eval_env_ready"] = True
         state["eval_env_file"] = str(message.payload.get("eval_env_file") or "")
@@ -187,6 +201,7 @@ class Baseline(Phase):
     targets = frozenset({"PULL_CODE", "SE_PLAN"})
 
     def enter(self, ctx: Any) -> str | None:
+        """卡池没好就先要卡池，好了就起基线。做法：pool 为空时只在没有在途更新请求的情况下发一次 resource.update，然后等回执；pool 已就绪就直接启动基线。"""
         state = ctx.state
         if state["pool"] is None:
             if not waits.pending(state, message="resource.update"):
@@ -196,6 +211,7 @@ class Baseline(Phase):
         return None
 
     def on_experiment_finished(self, ctx: Any, message: Any) -> str | None:
+        """基线实验结束时按结果决定去拉代码、规划还是收场。"""
         return baseline_finished(ctx, ctx.state["experiments"][message.exp_id])
 
 
@@ -207,6 +223,7 @@ class PullCode(Phase):
     targets = frozenset({"SE_PLAN"})
 
     def enter(self, ctx: Any) -> str | None:
+        """派 pull_code 任务按契约框架名拉代码到本地。"""
         state = ctx.state
         framework = str((state["contract"].get("engine") or {}).get("name") or "vllm")
         ctx.send(
@@ -223,6 +240,7 @@ class PullCode(Phase):
         return None
 
     def on_reply(self, ctx: Any, message: Any) -> str | None:
+        """记下代码仓信息，然后去 SE 规划。"""
         ctx.state["code_repo"] = dict(message.payload["code_repo"])
         return "SE_PLAN"
 
@@ -235,6 +253,7 @@ class SePlan(Phase):
     targets = frozenset({"EXPERIMENTS"})
 
     def enter(self, ctx: Any) -> str | None:
+        """派 plan_round 任务让 SE 出分析与本轮实验卡。做法：把契约、基线、main、历史与资源池一并交给 SE，本轮卡数与输出目录按契约和轮次算。"""
         state = ctx.state
         roles = state["roles"]
         round_number = int(state["round"])
@@ -269,6 +288,7 @@ class SePlan(Phase):
         return None
 
     def on_reply(self, ctx: Any, message: Any) -> str | None:
+        """记下分析报告与代码仓，然后按回来的卡登记一批实验。做法：有 code_repo 就更新，记下 analysis_report，交给 schedule_batch 登记。"""
         output = message.payload
         state = ctx.state
         if isinstance(output.get("code_repo"), dict) and output["code_repo"]:
@@ -286,6 +306,7 @@ class SeReview(Phase):
     targets = frozenset({"EXPERIMENTS"})
 
     def enter(self, ctx: Any) -> str | None:
+        """派 review_round 任务让 SE 复盘本轮。做法：把本轮批次结果、历史与引用报告交给 SE，要求它合入 main、解决冲突并出下一轮卡。"""
         state = ctx.state
         roles = state["roles"]
         round_number = int(state["round"])
@@ -322,6 +343,7 @@ class SeReview(Phase):
         return None
 
     def on_reply(self, ctx: Any, message: Any) -> str | None:
+        """按复盘结果决定达标收工、合入验证、下一轮实验还是结束。做法：达标就结束 run，有合并实验就登记一批 merge，轮数用完或没有下一轮卡也结束，其余情况轮次加一登记下一轮卡。"""
         output = message.payload
         state = ctx.state
         if isinstance(output.get("code_repo"), dict) and output["code_repo"]:
@@ -363,6 +385,7 @@ class Experiments(Phase):
     targets = frozenset({"SE_REVIEW"})
 
     def enter(self, ctx: Any) -> str | None:
+        """把这一批还停在 planned 的实验逐个启动。"""
         # 进入这一阶段＝把这一批还没起跑的实验放出去（每个实验从申请卡开始走自己的步骤链）。
         for exp in batch_experiments(ctx.state):
             if exp["status"] == "planned":
@@ -370,6 +393,7 @@ class Experiments(Phase):
         return None
 
     def on_experiment_finished(self, ctx: Any, message: Any) -> str | None:
+        """一个实验结束时更新 main 并检查这批是否全部结束。做法：被采纳的合并实验成为新的 main_exp，这批全部到达终态时返回 SE_REVIEW。"""
         state = ctx.state
         exp = state["experiments"][message.exp_id]
         if exp["kind"] == "merge" and exp.get("decision") == "ADOPT":
@@ -399,6 +423,7 @@ class Stopping(State):
     targets = frozenset({STOPPED, FAILED})
 
     def enter(self, ctx: Any) -> str | None:
+        """放弃 run 名下的等待，再逐个中止在途实验。"""
         state = ctx.state
         waits.abandon_run_waits(ctx)
         for exp in list(experiment.live(state)):
@@ -417,14 +442,17 @@ class RunMachine(Machine):
 
     @property
     def owner(self) -> str:
+        """返回 run 在等待登记里用的 owner 名。"""
         return waits.RUN
 
     def entered(self, ctx: Any) -> None:
+        """换阶段时按阶段名推出对外 status。做法：终点阶段直接用阶段名，其余一律记 ACTIVE。"""
         # status 是给外面看的（driver、CLI）：只在换阶段时由阶段名推出来，不单独维护。
         stage = self.current
         self.record["status"] = stage if stage in END_STAGES else ACTIVE
 
     def finished(self, ctx: Any) -> None:
+        """run 落到终点时做最后的收束。"""
         finalize(ctx)
 
 
@@ -451,7 +479,9 @@ check_or_raise(RunMachine)
 
 
 def conclude(ctx: Any, status: str, reason: str) -> bool:
-    """记下 run 的结论（STOPPED / FAILED 与原因）。
+    """记下 run 的结论，已进入收场的保持第一个结论。做法：stage 已在终点集合就直接返回 False，否则写入 end_status 与 stop_reason、清掉待发的卡池变更并返回 True。
+
+    记下 run 的结论（STOPPED / FAILED 与原因）。
 
     已经在收场或已经结束的 run 保持第一个结论，不受后来的 stop / 失败影响。返回这次是不是新的结论。
     """
@@ -465,14 +495,18 @@ def conclude(ctx: Any, status: str, reason: str) -> bool:
 
 
 def begin_end(ctx: Any, status: str, reason: str) -> None:
-    """run 要结束了，而此刻不在任何阶段的回执处理里（人叫停、不挂在阶段上的调用失败）：
+    """在阶段之外结束 run，记结论并送进 STOPPING。做法：conclude 成功才把状态机跳到 STOPPING。
+
+    run 要结束了，而此刻不在任何阶段的回执处理里（人叫停、不挂在阶段上的调用失败）：
     记下结论，把 run 放进 STOPPING。阶段自己的处理函数直接返回 STOPPING（见 `Phase.end`）。"""
     if conclude(ctx, status, reason):
         RunMachine(ctx.state).goto(ctx, STOPPING)
 
 
 def settle(ctx: Any) -> None:
-    """STOPPING 之下：在途的实验都收完了、run 名下没有还在等回音的，就可以落终点。"""
+    """收场就绪时把 run 落到终点。做法：不在 STOPPING、还有在途实验或有等待在途就返回，否则跳到 end_status，缺省 STOPPED。
+
+    STOPPING 之下：在途的实验都收完了、run 名下没有还在等回音的，就可以落终点。"""
     state = ctx.state
     machine = RunMachine(state)
     if machine.current != STOPPING or experiment.live(state) or waits.blocking(state):
@@ -481,7 +515,9 @@ def settle(ctx: Any) -> None:
 
 
 def finalize(ctx: Any) -> None:
-    """落到终点：通知协调者 run 结束了；失败的 run 另记一条事故——用户绝不该自己去发现这件事。"""
+    """落到终点时通知协调者，失败的 run 再补一条事故。做法：发 control.stop，stage 是 FAILED 且还没有同样的 run_failed 事故时补报一条 FATAL。
+
+    落到终点：通知协调者 run 结束了；失败的 run 另记一条事故——用户绝不该自己去发现这件事。"""
     state = ctx.state
     reason = state.get("stop_reason") or "stopped"
     state["stop_reason"] = reason
@@ -510,7 +546,9 @@ def finalize(ctx: Any) -> None:
 
 
 def update_pool(ctx: Any, machines: Any, ports: Any = None) -> None:
-    """向 resource 模块要一次卡池刷新（按契约初始化，或者人通知的卡变更）。
+    """向 resource 模块发一次卡池刷新请求。做法：按需带上端口，请求挂在 RUN 名下独立发出，回执交给 pool_updated。
+
+    向 resource 模块要一次卡池刷新（按契约初始化，或者人通知的卡变更）。
 
     它不挂在阶段上：回执与失败统一由 `pool_updated` 接（engine 的 `RUN_CALLS`）。
     """
@@ -521,7 +559,9 @@ def update_pool(ctx: Any, machines: Any, ports: Any = None) -> None:
 
 
 def pool_change(ctx: Any, machines: Any, ports: Any = None) -> None:
-    """人通知卡变了：卡池由 workflow 更新，不靠主 Agent。
+    """处理人通知的卡变更。做法：已有更新在途就先存进 queued_pool_change，否则立即 update_pool。
+
+    人通知卡变了：卡池由 workflow 更新，不靠主 Agent。
 
     已经有一次更新在途时不丢掉这一次：先记下，等在途的回执到了再补发。
     """
@@ -533,7 +573,9 @@ def pool_change(ctx: Any, machines: Any, ports: Any = None) -> None:
 
 
 def pool_updated(ctx: Any, wait: dict[str, Any], message: Any) -> None:
-    """`resource.update` 的回执：记下卡池，或者——没成功——让 run 失败。"""
+    """处理 resource.update 的回执。做法：失败时报事故并让 run 失败，成功则交给 apply_pool。
+
+    `resource.update` 的回执：记下卡池，或者——没成功——让 run 失败。"""
     if isinstance(message, Failed):
         reporting.incident(
             ctx,
@@ -555,6 +597,7 @@ def pool_updated(ctx: Any, wait: dict[str, Any], message: Any) -> None:
 
 
 def apply_pool(ctx: Any, payload: dict[str, Any]) -> None:
+    """把新卡池写进 state，并处理被回收的卡与被拒的申请。做法：记下 machines 与 capacity，对 revoked 和 denied_requests 逐个打断对应实验，唤醒排队实验，基线在等卡池时重进 BASELINE，最后补发暂存的变更。"""
     state = ctx.state
     state["pool"] = {"machines": payload.get("machines"), "capacity": payload.get("capacity")}
     for item in payload.get("revoked") or []:
@@ -583,6 +626,7 @@ def apply_pool(ctx: Any, payload: dict[str, Any]) -> None:
 
 
 def start_baseline(ctx: Any) -> None:
+    """登记并启动 exp0 基线实验，已有就跳过。"""
     state = ctx.state
     if "exp0" in state["experiments"]:
         return
@@ -601,7 +645,9 @@ def start_baseline(ctx: Any) -> None:
 
 
 def baseline_finished(ctx: Any, exp: dict[str, Any]) -> str | None:
-    """基线成功走到了头：记下它、进内环。
+    """基线成功结束时记下基线与 main，然后进入内环。做法：非 succeeded 直接返回，成功则把最终测试记录汇总进 baseline 与 main_exp，达标就收场，否则轮次置 1 并去拉代码或规划。
+
+    基线成功走到了头：记下它、进内环。
 
     没成的基线走不到这里——失败当场 run 就进了收场（engine 的 `_baseline_decides`）。
     """
@@ -636,7 +682,9 @@ def baseline_finished(ctx: Any, exp: dict[str, Any]) -> str | None:
 
 
 def schedule_batch(ctx: Any, cards: list[Any], *, kind: str) -> str:
-    """登记一批实验（先全部核对完再登记，不会登一半）；返回该去的阶段。"""
+    """登记一批实验并返回该去的阶段。做法：先把每张卡规范化，再按 exp_counter 分配 exp_id 建记录，最后写 current_batch 并返回 EXPERIMENTS。
+
+    登记一批实验（先全部核对完再登记，不会登一半）；返回该去的阶段。"""
     state = ctx.state
     known = list(state["experiments"])
     prepared = [normalize_card(state, card, known) for card in cards]
@@ -660,6 +708,7 @@ def schedule_batch(ctx: Any, cards: list[Any], *, kind: str) -> str:
 
 
 def normalize_card(state: dict[str, Any], card: Any, known: list[str]) -> dict[str, Any]:
+    """校验并补全一张实验卡，返回规范化的卡。做法：逐项校验 title、cards、baseline_exp_id 与 may_affect_accuracy，缺理由或预期收益时只记进 incomplete_fields 不报错。"""
     if not isinstance(card, dict):
         raise ProtocolError("each experiment card must be an object")
     title = str(card.get("title") or "").strip()
@@ -700,12 +749,15 @@ def normalize_card(state: dict[str, Any], card: Any, known: list[str]) -> dict[s
 
 
 def batch_experiments(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """返回当前这一批的实验记录。"""
     batch = state["current_batch"] or {"exp_ids": []}
     return [state["experiments"][exp_id] for exp_id in batch["exp_ids"]]
 
 
 def target_reached_by(state: dict[str, Any]) -> str | None:
-    """The first adopted experiment whose worst run already meets the target per-card QPS."""
+    """找第一个被采纳且最差 QPS 已达标的实验。做法：遍历实验，只看 decision 为 ADOPT 的对比结果，其 candidate 的 min 达到契约的每卡 QPS 即返回实验 id。
+
+    The first adopted experiment whose worst run already meets the target per-card QPS."""
     target = float(state["contract"]["target"]["qps_per_card"])
     for work in state["experiments"].values():
         compare = work.get("compare")
@@ -718,13 +770,16 @@ def target_reached_by(state: dict[str, Any]) -> str | None:
 
 
 def experiments_per_round(state: dict[str, Any]) -> int:
+    """返回契约规定的每轮实验卡数。"""
     return int(state["contract"]["execution"]["experiments_per_round"])
 
 
 def se_session(state: dict[str, Any]) -> str:
+    """返回内环共用的 SE session 名。"""
     # 整个内环只用一个 SE 实例：规划和每一轮复盘都是它。
     return f"{state['run_id']}-{state['roles']['optimizer'].lower()}"
 
 
 def default_baseline(state: dict[str, Any]) -> str:
+    """返回没有指定基线时的缺省基线实验 id。"""
     return str((state.get("main_exp") or {}).get("exp_id") or (state.get("baseline") or {}).get("exp_id") or "")

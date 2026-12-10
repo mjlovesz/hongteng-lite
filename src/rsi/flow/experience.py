@@ -1,4 +1,6 @@
-"""Dedicated experience intake, governance & storage module (`experience`).
+"""文件职责：按 kind 分目录存取经验 Markdown，并治理经验的评审、指标与共享库提升/回退。
+
+Dedicated experience intake, governance & storage module (`experience`).
 
 职责范围（只管经验的存取与治理，自己的数据自己存）：
 - 管：接收任何角色发来的经验（三类 `kind`，按 kind 分目录存 Markdown，默认 `pending_review`）、
@@ -69,9 +71,13 @@ _EDITABLE_FIELDS = ("title", "content", "tags", "metadata", *STRUCTURED_FIELDS)
 
 
 class ExperienceStore:
-    """Stores, queries and governs experiences separated by kind."""
+    """按 kind 分开存放经验，并提供查询、评审与提升等治理操作。
+
+    Stores, queries and governs experiences separated by kind.
+    """
 
     def __init__(self, workdir: str | Path, *, library_root: str | Path | None = None) -> None:
+        """初始化存储根目录（<workdir>/experiences，不存在则创建）并记下可选的共享库路径。"""
         self.workdir = Path(workdir)
         self.root = self.workdir / EXPERIENCES_DIRNAME
         self.root.mkdir(parents=True, exist_ok=True)
@@ -79,7 +85,9 @@ class ExperienceStore:
         self.library_root = Path(library_root) if library_root else None
 
     def unreadable_files(self) -> list[str]:
-        """Experience files that exist but cannot be parsed.
+        """列出存在但解析失败的经验文件，供 handler 上报“有文件损坏”。
+
+        Experience files that exist but cannot be parsed.
 
         Every query skips these silently, which would make a broken entry look like it was
         never written. The handler reports them so the user knows something is damaged.
@@ -123,7 +131,12 @@ class ExperienceStore:
         owner: str | None = None,
         valid_until: str | None = None,
     ) -> dict[str, Any]:
-        """Accept a new experience entry and persist it as Markdown with status=pending_review."""
+        """接收并校验一条新经验，落盘为 Markdown 且状态置为 pending_review。
+
+        做法：先校验 kind/title/content/source_role 并按来源消息去重，再组装记录、计算 incomplete、保存文件并更新来源索引。
+
+        Accept a new experience entry and persist it as Markdown with status=pending_review.
+        """
         normalized_kind = str(kind or "").strip().lower()
         if normalized_kind not in KINDS:
             raise ValueError(f"kind must be one of {', '.join(KINDS)}")
@@ -178,7 +191,10 @@ class ExperienceStore:
         return record
 
     def find_by_source_message(self, source_message_id: str) -> dict[str, Any] | None:
-        """Look up an experience by its originating message id via the index file."""
+        """按来源消息 id 从索引查经验，索引未命中或文件失效时退化为全盘扫描。
+
+        Look up an experience by its originating message id via the index file.
+        """
         entry = self._index_read().get(source_message_id)
         if entry:
             path = self.root / str(entry.get("kind") or "") / f"{entry.get('experience_id')}.md"
@@ -190,7 +206,12 @@ class ExperienceStore:
         return self._scan_for_source_message(source_message_id)
 
     def rebuild_index(self) -> dict[str, str]:
-        """Rebuild the source-message index from the stored Markdown files."""
+        """扫描全部经验 Markdown，重建“来源消息 id → 经验”索引文件。
+
+        做法：遍历各 kind 目录加载文件、取 source_message_id 建立映射，解析失败的文件计入 skipped。
+
+        Rebuild the source-message index from the stored Markdown files.
+        """
         mapping: dict[str, dict[str, str]] = {}
         skipped: list[str] = []
         for folder in sorted(self.root.iterdir()):
@@ -214,6 +235,7 @@ class ExperienceStore:
     # ------------------------------------------------------------------
 
     def get(self, experience_id: str) -> dict[str, Any]:
+        """按经验 id 在各 kind 目录中找到文件并加载，找不到时抛 FileNotFoundError。"""
         path = self._find_file(experience_id)
         if path is None:
             raise FileNotFoundError(f"experience not found: {experience_id}")
@@ -227,7 +249,11 @@ class ExperienceStore:
         statuses: tuple[str, ...] | list[str] | None = None,
         include_hidden: bool = False,
     ) -> list[dict[str, Any]]:
-        """Query stored experiences; used by agents for recall and by the outer loop for review.
+        """按 kind、轮次和状态查询经验，默认只返回项目可见条目（含未评审的）。
+
+        做法：先定下允许的状态集与要扫的目录，逐个加载并按轮次、状态过滤，再给非 accepted 条目打上 unreviewed 标记并排序（已评审在前）。
+
+        Query stored experiences; used by agents for recall and by the outer loop for review.
 
         By default only project-visible entries are returned (unreviewed ones included, for all
         three kinds): `rejected` and `retired` stay out of retrieval. Reviewed entries come
@@ -260,11 +286,17 @@ class ExperienceStore:
         return results
 
     def outer_loop_inbox(self, *, cycle: int | None = None) -> list[dict[str, Any]]:
-        """Every entry a human has not judged yet (timed-out ones included)."""
+        """返回所有尚未经人评的条目（含评审超时的），供外环评审收件箱使用。
+
+        Every entry a human has not judged yet (timed-out ones included).
+        """
         return self.list(cycle=cycle, statuses=UNREVIEWED_STATUSES)
 
     def list_library(self) -> list[dict[str, Any]]:
-        """Entries currently promoted to the shared library (only `accepted` ones count)."""
+        """列出共享库中状态为 accepted 的经验条目，未配置或共享库不存在时返回空列表。
+
+        Entries currently promoted to the shared library (only `accepted` ones count).
+        """
         if self.library_root is None or not self.library_root.exists():
             return []
         items: list[dict[str, Any]] = []
@@ -294,7 +326,10 @@ class ExperienceStore:
         cycle: int | None = None,
         statuses: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Remember one `experience.list` call: what was asked and what came back."""
+        """记下一次 experience.list 检索事件：问了什么条件、命中了哪些经验 id。
+
+        Remember one `experience.list` call: what was asked and what came back.
+        """
         event = {
             "event_id": new_id("retr"),
             "at": utc_now(),
@@ -319,7 +354,11 @@ class ExperienceStore:
         failure_tags: list[str] | None = None,
         source_message_id: str | None = None,
     ) -> dict[str, Any]:
-        """Register that a run actually used these experiences (retrieval is not citation).
+        """登记某次实验实际引用了哪些经验（检索不等于引用），同一来源消息或同一 run/exp/role 只记一次。
+
+        做法：先按 dedupe_key 在已有引用事件中查重并直接返回旧事件，未命中才追加新的引用事件。
+
+        Register that a run actually used these experiences (retrieval is not citation).
 
         Idempotent: the same source message, or the same run/exp/role triple when there is no
         message id, is recorded once.
@@ -355,7 +394,12 @@ class ExperienceStore:
         exp_id: str = "",
         source_message_id: str | None = None,
     ) -> dict[str, Any]:
-        """Flag an experience as misleading or inapplicable (the only source of the misuse rate)."""
+        """把一条经验标记为误导或不适用，是误用率的唯一来源。
+
+        做法：校验 reason 非空且经验确实存在，按 dedupe_key 查重后追加一条误用事件。
+
+        Flag an experience as misleading or inapplicable (the only source of the misuse rate).
+        """
         if not str(reason or "").strip():
             raise ValueError("misuse requires a non-empty reason")
         self.get(experience_id)  # must exist
@@ -378,12 +422,15 @@ class ExperienceStore:
         return event
 
     def retrievals(self) -> list[dict[str, Any]]:
+        """读取全部检索事件。"""
         return self._read_events(RETRIEVALS_EVENT)
 
     def citations(self) -> list[dict[str, Any]]:
+        """读取全部引用事件。"""
         return self._read_events(CITATIONS_EVENT)
 
     def misuses(self) -> list[dict[str, Any]]:
+        """读取全部误用事件。"""
         return self._read_events(MISUSES_EVENT)
 
     # ------------------------------------------------------------------
@@ -397,7 +444,12 @@ class ExperienceStore:
         contract: dict[str, Any] | None = None,
         thresholds: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Snapshot of the four metrics (per entry and per kind), expiry and retirement advice."""
+        """给出四指标（逐条目与按 kind）、过期情况与退休建议的快照。
+
+        做法：取出全部条目和三套事件列表，交给 experience_metrics 计算，门槛缺省时取契约 review 段。
+
+        Snapshot of the four metrics (per entry and per kind), expiry and retirement advice.
+        """
         entries = self.list(include_hidden=True)
         return experience_metrics(
             entries,
@@ -419,7 +471,11 @@ class ExperienceStore:
         now: str | None = None,
         trigger: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Build the review package for every unreviewed entry.
+        """为所有未评审条目生成人评评审包：结构化检查、重复/冲突候选、指标与退休建议。
+
+        做法：分别取未评审、已接受和全部条目，算出指标与重复/冲突候选，再逐条组装条目详情与汇总统计。
+
+        Build the review package for every unreviewed entry.
 
         Structured check, duplicate and conflict candidates, the four metrics and retirement
         suggestions. Nothing is invented: a missing structured field is reported as
@@ -510,7 +566,10 @@ class ExperienceStore:
         }
 
     def save_review_package(self, package: dict[str, Any]) -> Path:
-        """Persist a full review package next to the experiences (mailbox payloads stay small)."""
+        """把完整评审包写到 experiences/.reviews/<review_id>.json，让信箱载荷保持精简。
+
+        Persist a full review package next to the experiences (mailbox payloads stay small).
+        """
         review_id = str(package.get("review_id") or new_id("review"))
         target = self.root / REVIEWS_DIRNAME / f"{review_id}.json"
         return atomic_write(target, json.dumps(package, ensure_ascii=False, indent=2, sort_keys=True))
@@ -530,7 +589,11 @@ class ExperienceStore:
         library_root: str | Path | None = None,
         note: str = "",
     ) -> dict[str, Any]:
-        """Apply a human verdict: accept / reject / retire / edit.
+        """执行人评裁决 accept / reject / retire / edit，并同步共享库副本的写入或撤回。
+
+        做法：校验 decision、按 review_id+decision 幂等查重，然后逐条套用裁决、保存记录并汇总提升/撤回/跳过情况。
+
+        Apply a human verdict: accept / reject / retire / edit.
 
         - `accept`  -> accepted, promoted to the hongteng library (when one is configured).
         - `reject`  -> rejected, dropped from project retrieval (rollback), withdrawn from the library.
@@ -588,7 +651,10 @@ class ExperienceStore:
         decision: str,
         reviewer: str = "user",
     ) -> list[dict[str, Any]]:
-        """Back-compatible wrapper around `review` for the plain accept / reject verdicts."""
+        """兼容旧调用的薄包装：只跑 review 并返回更新后的条目列表。
+
+        Back-compatible wrapper around `review` for the plain accept / reject verdicts.
+        """
         return self.review(experience_ids, decision=decision, reviewer=reviewer)["updated"]
 
     def expire_reviews(
@@ -598,7 +664,11 @@ class ExperienceStore:
         auto_project_accept: bool = True,
         review_id: str | None = None,
     ) -> dict[str, Any]:
-        """The human review window ran out: the entries stay usable inside the project.
+        """处理人评窗口超时：条目留在项目内继续可用，且绝不提升到共享库。
+
+        做法：取指定（默认全部 pending_review）条目，按需改为 project_accepted，置 review_expired 并把提升状态清成未提升。
+
+        The human review window ran out: the entries stay usable inside the project.
 
         A timeout **never** promotes anything to the shared library — that is a hard rule and
         does not depend on `auto_project_accept`. With `auto_project_accept` the entry becomes
@@ -654,6 +724,10 @@ class ExperienceStore:
         library: Path | None,
         note: str,
     ) -> dict[str, Any]:
+        """把单条裁决应用到记录上，返回是否提升或撤回了共享库副本。
+
+        做法：edit 校验并套用补丁后回到 pending_review；accept 写共享库副本并标记 promoted；reject/retire 置状态并同步共享副本。
+        """
         now = utc_now()
         outcome = {"promoted": False, "withdrawn": False, "promotion_skipped": ""}
 
@@ -709,12 +783,18 @@ class ExperienceStore:
         return outcome
 
     def _write_library_copy(self, record: dict[str, Any], library: Path) -> Path:
+        """把记录渲染后写入共享库的 <kind>/<experience_id>.md，并返回该路径。"""
         folder = library / str(record["kind"])
         folder.mkdir(parents=True, exist_ok=True)
         return atomic_write(folder / f"{record['experience_id']}.md", self._render(record))
 
     def _sync_library(self, record: dict[str, Any], library: Path | None) -> bool:
-        """Keep the shared copy consistent with a later verdict; nothing is ever deleted."""
+        """后续裁决时同步覆盖已提升的共享库副本（从不删除），返回是否真的更新了副本。
+
+        做法：仅当记录处于 promoted 且记录里的副本路径存在时，用最新记录渲染覆盖该文件。
+
+        Keep the shared copy consistent with a later verdict; nothing is ever deleted.
+        """
         promotion = record.get("promotion") or {}
         if library is None or promotion.get("status") != "promoted" or not promotion.get("path"):
             return False
@@ -729,6 +809,7 @@ class ExperienceStore:
     # ------------------------------------------------------------------
 
     def _incomplete_fields(self, record: dict[str, Any]) -> list[str]:
+        """列出记录里缺失的结构化字段名（空字符串或无值都算缺失）。"""
         missing: list[str] = []
         for field in STRUCTURED_FIELDS:
             value = record.get(field)
@@ -740,14 +821,17 @@ class ExperienceStore:
         return missing
 
     def _index_path(self) -> Path:
+        """来源索引文件的路径（experiences/.source_index.json）。"""
         return self.root / INDEX_FILENAME
 
     def _index_lock_path(self) -> Path:
+        """来源索引锁文件的独立路径。"""
         # The lock must live in its own file: on Windows `os.replace` cannot
         # overwrite a file that the lock handle still holds open.
         return self.root / f"{INDEX_FILENAME}.lock"
 
     def _index_read(self) -> dict[str, Any]:
+        """读取来源索引 JSON，文件缺失、损坏或不是字典时返回空字典。"""
         path = self._index_path()
         if not path.exists():
             return {}
@@ -758,13 +842,17 @@ class ExperienceStore:
         return data if isinstance(data, dict) else {}
 
     def _index_put(self, source_message_id: str, experience_id: str, kind: str) -> None:
+        """在文件锁保护下把一条“来源消息 id → 经验”映射写入索引文件。"""
         with FileLock(self._index_lock_path()):
             mapping = self._index_read()
             mapping[source_message_id] = {"experience_id": experience_id, "kind": kind}
             atomic_write(self._index_path(), json.dumps(mapping, ensure_ascii=False, indent=2, sort_keys=True))
 
     def _scan_for_source_message(self, source_message_id: str) -> dict[str, Any] | None:
-        """Fallback full scan; also repairs the index when it was missing or stale."""
+        """索引未命中时的兜底全盘扫描；找到匹配后顺手修补索引。
+
+        Fallback full scan; also repairs the index when it was missing or stale.
+        """
         for folder in sorted(self.root.iterdir()):
             if not folder.is_dir():
                 continue
@@ -779,12 +867,15 @@ class ExperienceStore:
         return None
 
     def _reviews_path(self) -> Path:
+        """人评结果缓存文件的路径（experiences/.reviews.json）。"""
         return self.root / REVIEWS_FILENAME
 
     def _reviews_lock_path(self) -> Path:
+        """人评结果缓存锁文件的独立路径。"""
         return self.root / f"{REVIEWS_FILENAME}.lock"
 
     def _reviews_read(self) -> dict[str, Any]:
+        """读取人评结果缓存 JSON，文件缺失、损坏或不是字典时返回空字典。"""
         path = self._reviews_path()
         if not path.exists():
             return {}
@@ -795,15 +886,18 @@ class ExperienceStore:
         return data if isinstance(data, dict) else {}
 
     def _reviews_put(self, key: str, result: dict[str, Any]) -> None:
+        """在文件锁保护下把一次裁决结果按 key 写入人评缓存。"""
         with FileLock(self._reviews_lock_path()):
             mapping = self._reviews_read()
             mapping[key] = result
             atomic_write(self._reviews_path(), json.dumps(mapping, ensure_ascii=False, indent=2, sort_keys=True))
 
     def _events_dir(self) -> Path:
+        """事件目录（experiences/.events）的路径。"""
         return self.root / EVENTS_DIRNAME
 
     def _append_event(self, name: str, event: dict[str, Any]) -> None:
+        """在文件锁保护下把一条事件序列化成单行 JSON 追加进事件文件并刷盘。"""
         path = self._events_dir() / name
         path.parent.mkdir(parents=True, exist_ok=True)
         with FileLock(path.parent / f"{name}.lock"):
@@ -813,6 +907,7 @@ class ExperienceStore:
                 os.fsync(handle.fileno())
 
     def _read_events(self, name: str) -> list[dict[str, Any]]:
+        """读取事件文件的全部 JSON 行，跳过空行与损坏的行（崩坏行不致命）。"""
         path = self._events_dir() / name
         if not path.exists():
             return []
@@ -835,6 +930,7 @@ class ExperienceStore:
         return events
 
     def _find_file(self, experience_id: str) -> Path | None:
+        """按经验 id 在各 kind 目录里找对应的 Markdown 文件，找不到返回 None。"""
         for folder in self.root.iterdir():
             if not folder.is_dir():
                 continue
@@ -844,10 +940,12 @@ class ExperienceStore:
         return None
 
     def _render(self, record: dict[str, Any]) -> str:
+        """把记录渲染成带 YAML front matter 的 Markdown（content 与 file_path 不写进 front matter）。"""
         front = {key: value for key, value in record.items() if key not in {"content", "file_path"}}
         return f"---\n{yaml.safe_dump(front, allow_unicode=True, sort_keys=True)}---\n\n{record['content']}\n"
 
     def _save(self, record: dict[str, Any]) -> Path:
+        """把记录写到 <kind>/<experience_id>.md（目录不存在则创建）并返回路径。"""
         folder = self.root / record["kind"]
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / f"{record['experience_id']}.md"
@@ -855,6 +953,10 @@ class ExperienceStore:
 
     @staticmethod
     def _load(path: Path) -> dict[str, Any]:
+        """解析一份经验 Markdown（front matter + 正文），并为旧条目补齐新字段。
+
+        做法：校验并拆出 front matter 与正文，用 setdefault 补结构化字段、tags、评审与提升默认值，最后重算 incomplete。
+        """
         text = path.read_text(encoding="utf-8")
         if not text.startswith("---\n") or "\n---\n" not in text[4:]:
             raise ValueError(f"invalid experience markdown front matter: {path}")
@@ -882,6 +984,7 @@ class ExperienceStore:
 
 
 def submit_experience(workdir: str | Path, **kwargs: Any) -> dict[str, Any]:
+    """便捷函数：新建 ExperienceStore 并提交一条经验。"""
     return ExperienceStore(workdir).submit(**kwargs)
 
 
@@ -891,7 +994,10 @@ def submit_experience(workdir: str | Path, **kwargs: Any) -> dict[str, Any]:
 
 
 def _library_root(payload: dict[str, Any], context: HandlerContext) -> Path | None:
-    """Where the shared hongteng library lives: payload > handler settings > environment."""
+    """确定共享库路径：请求载荷 > handler 设置 > 环境变量，相对路径基于配置文件目录解析。
+
+    Where the shared hongteng library lives: payload > handler settings > environment.
+    """
     raw = (
         payload.get("library_root")
         or context.settings.get("experience_library")
@@ -904,6 +1010,7 @@ def _library_root(payload: dict[str, Any], context: HandlerContext) -> Path | No
 
 
 def _slim(record: dict[str, Any]) -> dict[str, Any]:
+    """把经验记录裁成回复用的精简字段视图。"""
     return {
         "experience_id": record["experience_id"],
         "kind": record["kind"],
@@ -918,7 +1025,11 @@ def _slim(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def handle(message: MessageEnvelope, context: HandlerContext) -> HandlerResult:
-    """Standard msg handler for the `experience` mailbox (`handlers.json` -> `rsi.flow.experience:handle`).
+    """experience 信箱的标准 msg handler，按 message_type 分发到提交、检索、评审等操作。
+
+    做法：先按 workdir 建 store，按 message_type 分支处理并组装回复载荷，最后附上“文件损坏/人评已过但未提升”等告警再回包。
+
+    Standard msg handler for the `experience` mailbox (`handlers.json` -> `rsi.flow.experience:handle`).
 
     Accepted message_types:
       - `experience.submit`:          store one experience (idempotent by source message_id)
@@ -1111,6 +1222,10 @@ def handle(message: MessageEnvelope, context: HandlerContext) -> HandlerResult:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """命令行入口：提交、查询、重建索引、指标、预处理与人工评审经验。
+
+    做法：用 argparse 定义全局参数与子命令，按 args.command 调用 store 对应方法并打印 JSON，未知命令返回 1。
+    """
     parser = argparse.ArgumentParser(prog="python -m rsi.flow.experience")
     parser.add_argument("--workdir", required=True, help="project workdir")
     parser.add_argument("--library", help="shared hongteng experience library (default: $RSI_EXPERIENCE_LIBRARY)")

@@ -1,4 +1,6 @@
-"""在途等待登记簿：workflow 每发出一条请求，就记下"谁在等、等到什么时候、回执谁来接"。
+"""文件职责：在途等待登记簿，负责记录每条请求谁在等、等到什么时候、回执谁来接，并提供认领、取消、期限与排队位次的计算。
+
+在途等待登记簿：workflow 每发出一条请求，就记下"谁在等、等到什么时候、回执谁来接"。
 
 职责范围（只管等待的登记 / 认领 / 取消 / 期限，不管回执内容怎么处理）：
 - 管：一条等待长什么样；按 `task_id` / `call_id` 认领回执；放弃一条等待（agent 任务还要通知
@@ -89,10 +91,12 @@ def new_wait(
 
 
 def add(state: dict[str, Any], wait: dict[str, Any]) -> None:
+    """把一条等待登记进状态里的等待表，键是它的 id。"""
     state.setdefault("waits", {})[wait["id"]] = wait
 
 
 def get(state: dict[str, Any], wait_id: str | None) -> dict[str, Any] | None:
+    """按 id 从等待表里取一条等待；id 为空或查不到就返回 None。"""
     if not wait_id:
         return None
     return (state.get("waits") or {}).get(str(wait_id))
@@ -105,7 +109,7 @@ def pending(
     kind: str | None = None,
     message: str | None = None,
 ) -> list[dict[str, Any]]:
-    """还在等回音的等待，按发出的先后。返回的是登记簿里的那几条本尊。
+    """还在等回音的等待，按发出的先后。返回的是登记簿里的那几条本尊。做法：从等待表里筛出 state 为 pending 的条目，再按 owner / kind / message 三个可选条件逐个过滤。
 
     处理过程中可能发出新的等待，所以调用方要先把这张表取出来再逐条处理，不要边遍历边发。
     """
@@ -125,6 +129,7 @@ def blocking(state: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def is_live(wait: dict[str, Any] | None) -> bool:
+    """这条等待是否还在等回音（存在且状态是 pending）。"""
     return bool(wait) and wait.get("state") == PENDING
 
 
@@ -177,6 +182,7 @@ def note_late(wait: dict[str, Any]) -> int:
 
 
 def _ask_to_cancel(ctx: Any, wait: dict[str, Any], reason: str) -> None:
+    """给协调者发一条 `control.cancel`，让它停下这个 agent 任务，并把等待标记成已发过取消。"""
     wait["cancel_sent"] = True
     ctx.send("control.cancel", {"reason": reason, "original_action": wait["sent"]}, task_id=wait["id"])
 

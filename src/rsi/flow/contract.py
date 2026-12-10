@@ -1,4 +1,6 @@
-"""Aligned RSI contract: schema, validation and YAML persistence (`<workdir>/contract.yaml`).
+"""文件职责：定义对齐契约的字段、默认值、别名兼容与校验，并负责读写 <workdir>/contract.yaml。
+
+Aligned RSI contract: schema, validation and YAML persistence (`<workdir>/contract.yaml`).
 
 职责范围（只管契约这份文件的结构）：
 - 管：契约有哪些字段、默认值、别名兼容、必填校验，以及把它写成 YAML / 读回来。
@@ -88,6 +90,10 @@ DEFAULT_CONTRACT: dict[str, Any] = {
 
 
 def _apply_aliases(raw: dict[str, Any]) -> dict[str, Any]:
+    """把旧字段名和旧写法映射到当前契约结构（workdir、p50 别名、qps、max_drop、devices 等）。
+
+    做法：先深拷贝输入，再逐节修正 project、constraints、target、accuracy 与 environment 的旧字段。
+    """
     data = deep_merge({}, raw)
     project = data.get("project")
     if isinstance(project, dict) and "workdir" in project and not project.get("code_path"):
@@ -119,6 +125,10 @@ def _apply_aliases(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def _normalize_machines(raw: Any) -> list[dict[str, Any]]:
+    """校验并规范化 environment.machines：卡数展开成卡名列表，机器必须有 server。
+
+    做法：逐个机器校验 server 与 cards 的类型，整数卡数按 card_prefix 展开成卡名，列表卡名去空去重，任一不合法即抛 ValueError。
+    """
     if not isinstance(raw, list):
         raise ValueError("environment.machines must be a list")
     machines: list[dict[str, Any]] = []
@@ -149,6 +159,10 @@ def _normalize_machines(raw: Any) -> list[dict[str, Any]]:
 
 
 def normalize_contract(raw: dict[str, Any] | None = None) -> dict[str, Any]:
+    """把原始契约与默认值深合并、套用别名并逐项校验，返回规范化后的契约。
+
+    做法：合并默认值后依次检查 schema_version、场景/约束/目标取值范围、各布尔与列表类型，最后规范化 machines 并移除旧 devices 字段。
+    """
     merged = deep_merge(DEFAULT_CONTRACT, _apply_aliases(raw or {}))
     if merged["schema_version"] != 1:
         raise ValueError("only contract schema_version=1 is supported")
@@ -217,7 +231,12 @@ def normalize_contract(raw: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 def validate_contract(raw: dict[str, Any], *, default_project_name: str = "") -> dict[str, Any]:
-    """Validate that required SE alignment fields are present before persisting contract.yaml."""
+    """持久化前校验立项对齐必需字段是否齐全，缺字段时列出并抛错。
+
+    做法：先规范化契约（可补默认项目名），再逐项检查 code_path、servers、machines、weights、image、allowed_surfaces 与 baseline_cards。
+
+    Validate that required SE alignment fields are present before persisting contract.yaml.
+    """
     contract = normalize_contract(raw)
     if not str(contract["project"].get("name") or "").strip() and default_project_name:
         contract["project"]["name"] = default_project_name
@@ -249,6 +268,7 @@ def validate_contract(raw: dict[str, Any], *, default_project_name: str = "") ->
 
 
 def load_contract(path: str | Path) -> dict[str, Any]:
+    """从 YAML 文件读契约并规范化，根节点不是映射时抛错。"""
     raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
     if not isinstance(raw, dict):
         raise ValueError("contract YAML root must be a mapping")
@@ -256,6 +276,7 @@ def load_contract(path: str | Path) -> dict[str, Any]:
 
 
 def save_contract(contract: dict[str, Any], path: str | Path) -> Path:
+    """把契约按原字段顺序写成 YAML 并原子落盘，返回文件路径。"""
     target = Path(path)
     text = yaml.safe_dump(contract, allow_unicode=True, sort_keys=False)
     return atomic_write(target, text)

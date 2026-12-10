@@ -1,4 +1,6 @@
-"""Pure metric and verdict math for the RSI flow: no I/O, no mailbox, no run state.
+"""文件职责：用纯函数从最终测试视图算出单卡 QPS、波动与最优并发，并按门槛给出 PASS/FAIL/INCONCLUSIVE/BLOCKED 判定。
+
+Pure metric and verdict math for the RSI flow: no I/O, no mailbox, no run state.
 
 职责范围（公共纯函数，谁都能调，不产生模块耦合）：
 - 管：从“最终测试记录视图”里算数——每次正式测在满足约束的并发点上的最高单卡 QPS、
@@ -35,7 +37,10 @@ __all__ = [
 
 
 def device_count(contract: dict[str, Any]) -> int:
-    """Total cards of the contract's initial machine pool (legacy `devices` fallback); never below 1."""
+    """算契约初始机器池的总卡数（兼容旧的 devices 字段），结果至少为 1。
+
+    Total cards of the contract's initial machine pool (legacy `devices` fallback); never below 1.
+    """
     environment = contract.get("environment") or {}
     total = sum(
         len(machine.get("cards") or []) for machine in (environment.get("machines") or []) if isinstance(machine, dict)
@@ -46,7 +51,12 @@ def device_count(contract: dict[str, Any]) -> int:
 
 
 def qps_per_card(raw: dict[str, Any], cards: int) -> float:
-    """Resolve per-card QPS from whichever field the producer supplied."""
+    """从生产方实际给的字段里解出单卡 QPS，三种来源都缺时抛 KeyError。
+
+    做法：优先取 qps_per_card，其次 qps_total/卡数，最后取 qps（is_total_qps 为真时除以卡数）。
+
+    Resolve per-card QPS from whichever field the producer supplied.
+    """
     if raw.get("qps_per_card") is not None:
         return float(raw["qps_per_card"])
     if raw.get("qps_total") is not None:
@@ -58,13 +68,17 @@ def qps_per_card(raw: dict[str, Any], cards: int) -> float:
 
 
 def missing_profiles(profiles: Any) -> list[str]:
-    """Reasons why a prof set is unusable; empty list means complete."""
+    """检查 prof 集合是否完整，返回缺失原因列表，空列表表示可用。
+
+    Reasons why a prof set is unusable; empty list means complete.
+    """
     if not isinstance(profiles, dict):
         return ["PROFILES_MISSING"]
     return [f"PROFILE_{key.upper()}_MISSING" for key in ("single", "multi") if not profiles.get(key)]
 
 
 def _invalid(reasons: list[str]) -> dict[str, Any]:
+    """构造 INVALID 结果字典（带原因列表且目标未达成）。"""
     return {"status": "INVALID", "reasons": reasons, "target_reached": False}
 
 
@@ -75,7 +89,11 @@ def summarize_runs(
     accuracy: dict[str, Any] | None = None,
     cards: int | None = None,
 ) -> dict[str, Any]:
-    """Judge ad-hoc reported runs against the contract constraints and target.
+    """按契约约束与目标判定一组临时上报的实验数据，返回汇总结果。
+
+    做法：逐 run 解析并发、单卡 QPS 与分位延迟并判 SLO，取满足 SLO 的并发点里 QPS 最高者；任一 run 数据不全则直接返回 INVALID。
+
+    Judge ad-hoc reported runs against the contract constraints and target.
 
     `cards` is the number of cards the runs were measured on; it only matters when a
     run reports a total QPS instead of a per-card one. Returns a summary dict; `status`
@@ -146,7 +164,10 @@ def summarize_runs(
 
 
 def policy_from_contract(contract: dict[str, Any]) -> dict[str, Any]:
-    """Thresholds the comparison needs, read from the contract's own field names."""
+    """从契约自身字段组装比较所需的门槛字典（分位、TTFT/TPOT 上限、提升/波动/精度门槛与目标 QPS）。
+
+    Thresholds the comparison needs, read from the contract's own field names.
+    """
     constraints = contract.get("constraints") or {}
     evaluation = contract.get("evaluation") or {}
     accuracy = contract.get("accuracy") or {}
@@ -168,11 +189,15 @@ def policy_from_contract(contract: dict[str, Any]) -> dict[str, Any]:
 
 
 def _is_number(value: Any) -> bool:
+    """判断值是否为真正的数值（排除 bool）。"""
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def spread(values: list[float]) -> dict[str, Any]:
-    """Median / min / max / CV of per-run values; CV needs at least two runs."""
+    """算一组数值的中位数、最小值、最大值与变异系数 CV（CV 需要至少两个样本，均值非正时记 0）。
+
+    Median / min / max / CV of per-run values; CV needs at least two runs.
+    """
     if not values:
         return {"values": [], "median": None, "min": None, "max": None, "cv": None}
     middle = float(median(values))
@@ -187,7 +212,10 @@ def spread(values: list[float]) -> dict[str, Any]:
 
 
 def _run_slo(run: dict[str, Any], policy: dict[str, Any]) -> tuple[float, bool] | None:
-    """`(qps_per_card, slo_met)` of one measured run, or None when the run is unusable."""
+    """解析单个 run 的 (单卡 QPS, 是否满足 SLO)，run 失败或数据不可用返回 None。
+
+    `(qps_per_card, slo_met)` of one measured run, or None when the run is unusable.
+    """
     if not run.get("ok") or run.get("returncode") not in (None, 0):
         return None
     try:
@@ -206,7 +234,11 @@ def record_side(
     require_slo: bool = True,
     concurrencies: set[int] | None = None,
 ) -> dict[str, Any] | None:
-    """Per measured run, the best per-card QPS among the concurrency points that meet the SLO.
+    """对每个 run 取满足 SLO（或 require_slo=False 时全部）的并发点里最高的单卡 QPS，返回波动统计。
+
+    做法：遍历并发点与 run 解析指标并按 run 收集合格 QPS，任一 run 缺失或未测就返回 None，最后算 spread。
+
+    Per measured run, the best per-card QPS among the concurrency points that meet the SLO.
 
     `require_slo=False` 时不管 SLO，取每个 run 所有可用并发点里最高的单卡 QPS——基线本身就
     没有任何满足 SLO 的并发点时（长 prefill / 小 batch 的典型情形），比较只能退回"原始吞吐"
@@ -235,7 +267,10 @@ def record_side(
 
 
 def measured_concurrencies(view: dict[str, Any]) -> set[int]:
-    """这份记录视图实际测过的并发点。"""
+    """从视图的 points 里收集实际测过的并发点，无法转成整数的跳过。
+
+    这份记录视图实际测过的并发点。
+    """
     out: set[int] = set()
     for point in view.get("points") or []:
         value = point.get("concurrency")
@@ -250,7 +285,11 @@ def measured_concurrencies(view: dict[str, Any]) -> set[int]:
 def latency_side(
     view: dict[str, Any], policy: dict[str, Any], *, concurrencies: set[int] | None = None
 ) -> dict[str, Any] | None:
-    """每个 run 的"隐含单请求延迟"(ms)：`ttft_p50 + (osl-1)*tpot_p50`，取给定并发点里最小的一次。
+    """按 ttft_p50+(osl-1)*tpot_p50 算每个 run 的隐含单请求延迟，取给定并发点里最小的一次。
+
+    做法：先取 scenario.osl，再遍历并发点与 run 收集 (ttft+(osl-1)*tpot)，按 run 取最小值；任一 run 不可用或延迟非正就返回 None。
+
+    每个 run 的"隐含单请求延迟"(ms)：`ttft_p50 + (osl-1)*tpot_p50`，取给定并发点里最小的一次。
 
     为什么不用 QPS：aiperf 的吞吐是"窗口内完成的请求数 / 窗口长度"，低并发时被整数量化（c=1
     只有 4~6 个请求，台阶 ~20%），窗口长度本身也带 60s+10s grace 的抖动（同配置两次能差 4%）。
@@ -288,7 +327,10 @@ def latency_side(
 
 
 def point_stats(view: dict[str, Any], policy: dict[str, Any]) -> list[dict[str, Any]]:
-    """Per concurrency point: how many runs are usable, whether they all meet the SLO, QPS spread."""
+    """逐并发点统计可用 run 数、是否全部满足 SLO 以及单卡 QPS 的波动。
+
+    Per concurrency point: how many runs are usable, whether they all meet the SLO, QPS spread.
+    """
     stats: list[dict[str, Any]] = []
     for point in view.get("points") or []:
         parsed = [_run_slo(run, policy) for run in point.get("runs") or []]
@@ -305,7 +347,9 @@ def point_stats(view: dict[str, Any], policy: dict[str, Any]) -> list[dict[str, 
 
 
 def best_prof_concurrency(view: dict[str, Any], policy: dict[str, Any]) -> int | None:
-    """Concurrency for the multi-concurrency prof.
+    """为 multi 并发 prof 选并发点：取可用 run 全部满足 SLO 的最高并发，若没有则取有可用 run 的最低并发。
+
+    Concurrency for the multi-concurrency prof.
 
     The highest concurrency whose usable runs all meet the SLO; when none does, the
     lowest concurrency that has usable runs. None when the view has no usable run.
@@ -318,7 +362,12 @@ def best_prof_concurrency(view: dict[str, Any], policy: dict[str, Any]) -> int |
 
 
 def summarize_view(view: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any]:
-    """Summary of one final-test view: per-point stats, best point, and whether the target is met."""
+    """汇总一份最终测试视图：逐点统计、最优并发点与是否达到目标。
+
+    做法：先算 point_stats 与 record_side，记录不完整则返回 INVALID，否则取满足 SLO 且中位 QPS 最高的点，并用最差 run 判断目标是否达成。
+
+    Summary of one final-test view: per-point stats, best point, and whether the target is met.
+    """
     points = point_stats(view, policy)
     side = record_side(view, policy)
     if side is None:
@@ -355,11 +404,16 @@ def summarize_view(view: dict[str, Any], policy: dict[str, Any]) -> dict[str, An
 
 
 def _host(view: dict[str, Any]) -> str | None:
+    """从视图的 endpoint 里取主机名。"""
     return urlparse(str(view.get("endpoint") or "")).hostname
 
 
 def compare_records(candidate: dict[str, Any], baseline: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any]:
-    """Judge a candidate final-test view against its baseline view.
+    """把候选最终测试视图与基线视图对比，给出 PASS / FAIL / INCONCLUSIVE / BLOCKED 判定。
+
+    做法：先取两侧每个 run 的最优单卡 QPS，校验视图完整性与精度；基线没有满足 SLO 的点时退回原始 QPS 或延迟口径，其余情况按提升门槛、测量噪声与精度回归定判定。
+
+    Judge a candidate final-test view against its baseline view.
 
     Verdicts: PASS (every candidate run beats the baseline median by at least the minimum
     improvement and the guardrails hold), FAIL (no candidate run reaches the threshold, or

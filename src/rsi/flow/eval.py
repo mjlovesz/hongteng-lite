@@ -1,4 +1,6 @@
-"""Fixed Python evaluation module (`eval`) — high-cohesion, scenario-agnostic executor.
+"""文件职责：执行与场景无关的评测动作（aiperf 性能、evalscope 精度、prof 采集、最终测试），并管理自己的测压环境配置与实验记录。
+
+Fixed Python evaluation module (`eval`) — high-cohesion, scenario-agnostic executor.
 
 职责范围（只做测试和采 prof，自己的数据自己管）：
 - 管：自己的测压环境配置 `<workdir>/eval_env.yaml`（`eval.env_save` / `eval.env_get`）；
@@ -107,6 +109,8 @@ class EvalError(RuntimeError):
 
 
 def normalize_eval_env(raw: dict[str, Any] | None = None) -> dict[str, Any]:
+    """把原始 eval_env 与默认值合并并做基础校验，返回规范化后的配置。
+    深层合并默认值后依次校验 schema_version、runner.mode、两个命令模板、预热次数不小于 1、prof 窗口与步数。"""
     env = deep_merge(DEFAULT_EVAL_ENV, raw or {})
     if env["schema_version"] != 1:
         raise ValueError("only eval_env schema_version=1 is supported")
@@ -129,6 +133,7 @@ def normalize_eval_env(raw: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 def validate_eval_env(raw: dict[str, Any]) -> dict[str, Any]:
+    """在规范化之上再校验落盘前必填的项（ssh 主机 / docker 容器 / 数据集），并补上 verified_at。"""
     env = normalize_eval_env(raw)
     missing: list[str] = []
     mode = env["runner"]["mode"]
@@ -146,10 +151,13 @@ def validate_eval_env(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def eval_env_path(workdir: str | Path) -> Path:
+    """给出 workdir 下 eval_env.yaml 的路径。"""
     return Path(workdir) / EVAL_ENV_FILENAME
 
 
 def load_eval_env(workdir_or_file: str | Path) -> dict[str, Any]:
+    """从目录或文件读 eval_env.yaml 并做规范化。
+    路径是目录时拼上文件名，YAML 顶层必须是映射，再交给 normalize_eval_env。"""
     path = Path(workdir_or_file)
     if path.is_dir():
         path = path / EVAL_ENV_FILENAME
@@ -160,6 +168,8 @@ def load_eval_env(workdir_or_file: str | Path) -> dict[str, Any]:
 
 
 def save_eval_env(eval_env: dict[str, Any], workdir_or_file: str | Path) -> Path:
+    """校验并原子写入 eval_env.yaml，返回实际写入的路径。
+    目标不是 .yaml/.yml 文件时当成 workdir 拼上文件名，校验后序列化再原子写。"""
     target = Path(workdir_or_file)
     if target.is_dir() or target.suffix not in {".yaml", ".yml"}:
         target = target / EVAL_ENV_FILENAME
@@ -169,7 +179,9 @@ def save_eval_env(eval_env: dict[str, Any], workdir_or_file: str | Path) -> Path
 
 
 def ensure_experiment_layout(exp_dir: str | Path) -> Path:
-    """Create the directories `eval` itself owns.
+    """在实验目录下建好 eval 自己用的 aiperf / prof / hostprof / parse / result 子目录并返回根目录。
+
+    Create the directories `eval` itself owns.
 
     Service-side directories (`cmd/`, `log/`) belong to the executor that starts
     the inference service and are intentionally not created here.
@@ -188,6 +200,7 @@ def ensure_experiment_layout(exp_dir: str | Path) -> Path:
 def _default_runner(
     argv: list[str], cwd: Path | None, extra_env: dict[str, str] | None, timeout: float
 ) -> subprocess.CompletedProcess[str]:
+    """默认命令执行器：在给定工作目录与环境变量下跑一条命令，抓取 stdout/stderr 且不因非零退出码抛异常。"""
     env = os.environ.copy()
     if extra_env:
         env.update({str(k): str(v) for k, v in extra_env.items()})
@@ -204,6 +217,8 @@ def _default_runner(
 
 
 def _wrap_command(inner_cmd: list[str], eval_env: dict[str, Any]) -> list[str]:
+    """按 runner 配置把一条命令包成最终要执行的 argv。
+    docker 时加 `docker exec [-w 工作目录] 容器` 前缀；ssh 时把整条命令转义进一条 shell 串（必要时先 cd），返回 ssh 目标加串。"""
     runner = eval_env["runner"]
     mode = runner["mode"]
     container = str(runner.get("container") or "").strip()
@@ -229,6 +244,8 @@ def _wrap_command(inner_cmd: list[str], eval_env: dict[str, Any]) -> list[str]:
 
 
 def _endpoint_url(endpoint: str) -> str:
+    """把 endpoint 归一成完整 URL。
+    空串报错，纯数字当作端口补 127.0.0.1，缺协议补 http://，其余去掉末尾斜杠。"""
     value = endpoint.strip()
     if not value:
         raise EvalError("endpoint must be non-empty (e.g. http://127.0.0.1:8000 or 8000)")
@@ -240,13 +257,16 @@ def _endpoint_url(endpoint: str) -> str:
 
 
 def _read_json_if_exists(path: Path) -> Any:
+    """文件存在就解析成 JSON 返回，不存在返回 None。"""
     if not path.exists():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _failure_detail(completed: subprocess.CompletedProcess[str]) -> str:
-    """The tail of what a failed command printed, its errors first."""
+    """取失败命令输出（优先 stderr）的末尾 1000 字符作为错误详情。
+
+    The tail of what a failed command printed, its errors first."""
     return (completed.stderr or completed.stdout or "").strip()[-1000:]
 
 
@@ -256,6 +276,7 @@ def _failure_detail(completed: subprocess.CompletedProcess[str]) -> str:
 
 
 def _resolve_path(data: Any, path: str) -> Any:
+    """按点分路径在嵌套字典里取值，任一层缺失就返回 None。"""
     current = data
     for part in path.split("."):
         if not isinstance(current, dict) or part not in current:
@@ -265,6 +286,7 @@ def _resolve_path(data: Any, path: str) -> Any:
 
 
 def _pick_metric(data: Any, candidates: list[str]) -> Any:
+    """按候选路径列表依次取值，返回第一个取到的值。"""
     for candidate in candidates:
         value = _resolve_path(data, candidate)
         if value is not None:
@@ -273,6 +295,8 @@ def _pick_metric(data: Any, candidates: list[str]) -> Any:
 
 
 def _as_number(value: Any) -> float | None:
+    """把值尽量转成 float。
+    bool 不算数，数字直接转，字典按 avg / mean / p50 / value / total 递归找，其余返回 None。"""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
@@ -286,7 +310,10 @@ def _as_number(value: Any) -> float | None:
 
 
 def _read_profile_samples(path: Path, candidates: list[str]) -> list[float]:
-    """Read per-request latency samples from an aiperf profile export, if present."""
+    """从 aiperf 的逐请求导出文件里读出延迟样本列表。
+    逐行解析 JSON，坏行跳过，按候选路径取数并转成数值。
+
+    Read per-request latency samples from an aiperf profile export, if present."""
     if not path.exists():
         return []
     samples: list[float] = []
@@ -307,6 +334,7 @@ def _read_profile_samples(path: Path, candidates: list[str]) -> list[float]:
 
 
 def _scaled(value: Any, scale: float) -> Any:
+    """按比例缩放数值或数值字典并保留 4 位小数，非数值返回 None。"""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
@@ -327,7 +355,10 @@ def extract_measured(
     latency_scale: float,
     raw_file: str | None,
 ) -> dict[str, Any]:
-    """Build the fixed-shape measured record consumed by the workflow.
+    """组装 workflow 消费的定形 measured 记录，只报测量值、不给判定。
+    先取 qps_total 并按卡数算 qps_per_card，再对 ttft / tpot 优先用逐请求样本、退而用聚合值，取不到的指标记进 extract_error 并把 extracted 置 false。
+
+    Build the fixed-shape measured record consumed by the workflow.
 
     `eval` only reports measured values — it never applies SLO limits or decides
     whether a run is valid. When a metric cannot be located the record stays
@@ -399,7 +430,10 @@ def run_perf(
     dry_run: bool = False,
     runner: CommandRunner = _default_runner,
 ) -> dict[str, Any]:
-    """Run `aiperf` once for the exact parameters supplied by caller.
+    """用调用方给定的参数跑一次 aiperf 并返回定形的测量记录。
+    先建输出目录、拼 aiperf 参数（并发、isl/osl/apc、数据集、额外参数）并按 runner 包装，非 dry_run 时执行并落 stdout/stderr 日志，成功则读 metrics.json 抽出 measured 并原子写 measured.json。
+
+    Run `aiperf` once for the exact parameters supplied by caller.
 
     The returned record carries a fixed-shape `measured` block (measured values
     only, no SLO verdict) that the workflow consumes verbatim. It is also
@@ -475,7 +509,10 @@ def run_perf(
 
 
 def run_warmups(count: int, *, prefix: str, **perf_kwargs: Any) -> list[dict[str, Any]]:
-    """Run `count` warm-up runs of one scenario. They are kept on disk and never measured.
+    """跑 count 次同一场景的预热，结果留在磁盘上但不参与测量。
+    逐次以 `前缀_warmupN` 为 tag 调 run_perf，其余参数原样透传。
+
+    Run `count` warm-up runs of one scenario. They are kept on disk and never measured.
 
     Same endpoint, concurrency and scenario as the run that follows, so the prefix cache
     (APC) and the service are already warm when the measured run starts.
@@ -484,7 +521,10 @@ def run_warmups(count: int, *, prefix: str, **perf_kwargs: Any) -> list[dict[str
 
 
 def warmup_failures(prefix: str, results: list[dict[str, Any]]) -> list[str]:
-    """Warm-up runs that produced no measurement; the run after them may still be cold."""
+    """找出没产出测量的预热，返回给调用方的告警文本。
+    跳过 dry_run，逐条看退出码与 measured.extracted，不合格的拼成带序号的告警。
+
+    Warm-up runs that produced no measurement; the run after them may still be cold."""
     gaps: list[str] = []
     for index, result in enumerate(results, start=1):
         if result.get("dry_run"):
@@ -498,7 +538,9 @@ def warmup_failures(prefix: str, results: list[dict[str, Any]]) -> list[str]:
 
 
 def _warmup_count(raw: Any, eval_env: dict[str, Any], key: str) -> int:
-    """Warm-up runs before a measurement: the caller's number, else the `eval_env` default; never zero."""
+    """决定一次测量前跑几次预热：优先调用方给的数，其次 eval_env 默认值，且不得为零。
+
+    Warm-up runs before a measurement: the caller's number, else the `eval_env` default; never zero."""
     count = int(raw if raw is not None else eval_env["defaults"].get(key, 1))
     if count < 1:
         raise EvalError(f"{key} must be >= 1: nothing is measured cold")
@@ -515,7 +557,10 @@ def run_accuracy(
     dry_run: bool = False,
     runner: CommandRunner = _default_runner,
 ) -> dict[str, Any]:
-    """Run `evalscope` once for the exact datasets supplied by caller."""
+    """用调用方给定的数据集跑一次 evalscope 并返回分数记录。
+    拼 evalscope 参数并按 runner 包装，非 dry_run 时执行并落日志，成功则读 score.json 取出 score 与明细。
+
+    Run `evalscope` once for the exact datasets supplied by caller."""
     if not datasets:
         raise EvalError("datasets must be a non-empty list")
     exp_root = ensure_experiment_layout(exp_dir)
@@ -561,13 +606,17 @@ def run_accuracy(
 
 
 def _same_path(value: Any) -> str | None:
-    """Compare two path strings for equality whatever way they are spelled."""
+    """把路径字符串归一（绝对化，并按平台决定大小写）后用于比较。
+
+    Compare two path strings for equality whatever way they are spelled."""
     text = str(value or "").strip()
     return os.path.normcase(os.path.abspath(text)) if text else None
 
 
 def _run_mean(measured: Any, field: str) -> float | None:
-    """Mean latency of one run: the average of its per-request samples, else the aggregate aiperf reported."""
+    """算一次测量的平均延迟：有逐请求样本就取样本均值，否则用 aiperf 报的聚合值。
+
+    Mean latency of one run: the average of its per-request samples, else the aggregate aiperf reported."""
     value = measured.get(field) if isinstance(measured, dict) else None
     if isinstance(value, list) and value:
         samples = [item for item in value if isinstance(item, (int, float)) and not isinstance(item, bool)]
@@ -576,7 +625,10 @@ def _run_mean(measured: Any, field: str) -> float | None:
 
 
 def _point_mean(point: dict[str, Any], field: str) -> float | None:
-    """Average of one latency over every run of one concurrency point of a final test."""
+    """算一个并发点上某项延迟在全部 run 上的平均值。
+    逐 run 取均值，忽略取不到的 run，最后对有效值求平均。
+
+    Average of one latency over every run of one concurrency point of a final test."""
     values: list[float] = []
     for run in point.get("runs") or []:
         mean = _run_mean(run.get("measured"), field)
@@ -586,7 +638,10 @@ def _point_mean(point: dict[str, Any], field: str) -> float | None:
 
 
 def _final_record_for(workdir: str | Path, exp_dir: str | Path) -> dict[str, Any] | None:
-    """The newest final-test record measured in `exp_dir`.
+    """在 eval_records 里找 exp_dir 对应的最新一份最终测试记录。
+    逐个读记录文件，跳过解析失败或 exp_dir 不匹配的，按 created_at 留下最新的一份。
+
+    The newest final-test record measured in `exp_dir`.
 
     Records are stored by `exp_id`; an experiment directory is the one thing every call
     about that experiment already carries, so it is what the record is found by.
@@ -606,7 +661,9 @@ def _final_record_for(workdir: str | Path, exp_dir: str | Path) -> dict[str, Any
 
 
 def _closest_point(record: dict[str, Any], concurrency: int) -> dict[str, Any] | None:
-    """The concurrency point of a final test nearest to `concurrency`."""
+    """取最终测试记录里与给定并发数最接近的并发点。
+
+    The concurrency point of a final test nearest to `concurrency`."""
     points = [
         point
         for point in record.get("points") or []
@@ -616,12 +673,16 @@ def _closest_point(record: dict[str, Any], concurrency: int) -> dict[str, Any] |
 
 
 def _positive_or_none(value: Any) -> float | None:
+    """把值转成正数，非正数或非数值返回 None。"""
     number = _as_number(value)
     return number if number is not None and number > 0 else None
 
 
 def estimate_prof_steps(ttft_ms: float | None, tpot_ms: float | None, *, window_ms: float, fallback: int) -> int:
-    """Steps one profile spans: 1 prefill step + the decode steps that fill `window_ms`.
+    """估算一次 prof 覆盖多少步：1 个 prefill 步加上填满窗口所需的 decode 步。
+    ttft 与 tpot 缺一或不为正就退回 fallback，否则 decode 步数取 max(1, round((窗口 - ttft) / tpot))。
+
+    Steps one profile spans: 1 prefill step + the decode steps that fill `window_ms`.
 
     ttft 1s and tpot 50ms in a 2s window give 1 + 20. The window is a rule of thumb: a
     prefill slower than the window still leaves one decode step, and without both
@@ -644,7 +705,10 @@ def prof_step_plan(
     ttft_ms: Any = None,
     tpot_ms: Any = None,
 ) -> dict[str, Any]:
-    """How many steps this profile spans, where that estimate comes from, and what was missing.
+    """给出本次 prof 的步数、这个估计的来源以及缺了什么。
+    给定 prof_steps 就直接用；给定 ttft / tpot 就用它们估算；否则从本实验最终测试最接近的并发点取均值；都不行则用 fallback 并记一条 warning。
+
+    How many steps this profile spans, where that estimate comes from, and what was missing.
 
     Order: `prof_steps` as given -> `ttft_ms` / `tpot_ms` as given -> the averages of this
     experiment's own final test at the closest concurrency -> the fallback, which is
@@ -697,7 +761,9 @@ def prof_step_plan(
 
 
 def missing_artifacts(patterns: list[str], roots: tuple[Path, ...]) -> list[str]:
-    """Declared parse artifacts that are nowhere under `roots`, at any depth."""
+    """找出在若干目录下（任意深度）都不存在的产物文件名。
+
+    Declared parse artifacts that are nowhere under `roots`, at any depth."""
     missing: list[str] = []
     for pattern in patterns:
         first = next((match for root in roots for match in root.rglob(pattern)), None)
@@ -707,7 +773,9 @@ def missing_artifacts(patterns: list[str], roots: tuple[Path, ...]) -> list[str]
 
 
 def _from_template(template: str, subst: dict[str, str]) -> list[str]:
-    """Fill a command template token by token: a path stays one argument, separators included."""
+    """把命令模板按 token 填充成 argv，含分隔符的路径仍是一个参数。
+
+    Fill a command template token by token: a path stays one argument, separators included."""
     return [token.format(**subst) for token in shlex.split(template)]
 
 
@@ -728,7 +796,10 @@ def collect_prof(
     dry_run: bool = False,
     runner: CommandRunner = _default_runner,
 ) -> dict[str, Any]:
-    """Collect prof once, in the order that makes the profile usable.
+    """按可用顺序采集一次 prof：预热、开 prof、发请求、关 prof、解析、检查产物。
+    先建三个输出目录并填好模板变量，dry_run 直接返回；否则跑预热并检查，再逐步执行 start / request / stop / parse，任一步失败记 error、缺产物记 warning。
+
+    Collect prof once, in the order that makes the profile usable.
 
     warm-up (same scenario, discarded) -> profiling on -> requests -> profiling off ->
     parse -> check the parsed artifacts. Profiling is switched on before any profiled
@@ -823,7 +894,10 @@ def collect_prof(
     errors: list[str] = []
 
     def run_step(name: str, log_name: str = "") -> subprocess.CompletedProcess[str]:
-        """Run one command of the sequence and keep its logs and exit code."""
+        """跑序列里的一条命令，落日志并记下退出码。
+        用 runner 执行后把 stdout/stderr 写成带步骤前缀的日志，request 步同时记总 returncode。
+
+        Run one command of the sequence and keep its logs and exit code."""
         completed = runner(commands[name], exp_root, extra_env, timeout)
         stem = f"{log_name}." if log_name else ""
         (prof_out / f"{stem}stdout.log").write_text(completed.stdout or "", encoding="utf-8")
@@ -885,7 +959,9 @@ def collect_prof(
 
 
 def load_record(workdir: str | Path, exp_id: str) -> dict[str, Any]:
-    """Load the stored final-test record of one experiment."""
+    """读某个实验已存的最终测试记录，不存在或格式不对报 EvalError。
+
+    Load the stored final-test record of one experiment."""
     path = eval_record_path(workdir, exp_id)
     if not path.exists():
         raise EvalError(f"eval record not found: {exp_id}")
@@ -896,14 +972,19 @@ def load_record(workdir: str | Path, exp_id: str) -> dict[str, Any]:
 
 
 def _latency_stats(raw: Any) -> Any:
-    """Compact latency statistics of one run: percentiles of the sample list, or the aggregate as is."""
+    """把一次测量的延迟压成统计视图：样本列表给 p50 / p99 / 样本数，聚合值原样返回。
+
+    Compact latency statistics of one run: percentiles of the sample list, or the aggregate as is."""
     if isinstance(raw, list):
         return {"p50": percentile(raw, "p50"), "p99": percentile(raw, "p99"), "n": len(raw)} if raw else None
     return raw
 
 
 def record_view(record: dict[str, Any]) -> dict[str, Any]:
-    """Reply-sized view of a final-test record: per-run statistics only, no raw samples.
+    """把最终测试记录压成回执大小的视图：只给每个 run 的统计，不带原始样本。
+    逐并发点逐 run 取出并发、退出码、是否成功、qps_per_card 与延迟统计，再带上记录级字段与精度摘要。
+
+    Reply-sized view of a final-test record: per-run statistics only, no raw samples.
 
     `compare` and the workflow judge from this view; the raw samples stay in the
     record file, which only `eval` reads.
@@ -967,7 +1048,10 @@ def run_final(
     dry_run: bool = False,
     runner: CommandRunner = _default_runner,
 ) -> dict[str, Any]:
-    """Run the final test of one experiment and store it as `<workdir>/eval_records/<exp_id>.json`.
+    """跑一个实验的最终测试并存成 `<workdir>/eval_records/<exp_id>.json`。
+    每个并发点先跑若干次预热（至少一次）再跑若干次正式测量，逐 run 判定是否取到指标、失败的记进 problems，按点汇总 qps_per_card 的 spread，可选再跑精度，最后落盘整份记录。
+
+    Run the final test of one experiment and store it as `<workdir>/eval_records/<exp_id>.json`.
 
     Every concurrency point gets `warmup_runs` discarded runs (at least one: nothing is
     measured cold) followed by `measured_runs` measured runs. Raw per-request samples stay
@@ -1072,10 +1156,12 @@ def run_final(
 
 
 def _require_str(payload: dict[str, Any], key: str) -> str:
+    """读取 payload 里的必填非空字符串，缺失或为空抛 PermanentMessageError。"""
     return require_non_empty(payload, key, error=PermanentMessageError)
 
 
 def _parse_datasets(raw: Any) -> list[str]:
+    """把数据集参数归一成字符串列表：列表逐项 strip，字符串按逗号切分。"""
     if isinstance(raw, list):
         return [str(item).strip() for item in raw if str(item).strip()]
     if isinstance(raw, str) and raw.strip():
@@ -1084,7 +1170,10 @@ def _parse_datasets(raw: Any) -> list[str]:
 
 
 def handle(message: MessageEnvelope, context: HandlerContext) -> HandlerResult:
-    """Standard msg handler for the `eval` mailbox (`handlers.json` -> `rsi.flow.eval:handle`).
+    """eval 邮箱的标准消息入口：按 message_type 分发到环境存取、perf、accuracy、prof、final、record_get。
+    先取 workdir，逐类消息做参数校验与执行，执行失败包成 ModuleFailure，成功则用 reply_envelope 组装回执并把降级情况放进 warnings。
+
+    Standard msg handler for the `eval` mailbox (`handlers.json` -> `rsi.flow.eval:handle`).
 
     Accepted message_types:
       - `eval.env_save`: validate and persist `<workdir>/eval_env.yaml`

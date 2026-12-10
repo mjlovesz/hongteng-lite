@@ -1,4 +1,6 @@
-"""Standard msg-core handler entrypoint and CLI for `rsi.flow`.
+"""文件职责：rsi.flow 的消息接入层与命令行——把 workflow 邮箱的消息交给 FlowEngine 并发出其结果，同时提供 start/status/incidents/drive/steps。
+
+Standard msg-core handler entrypoint and CLI for `rsi.flow`.
 
 职责范围（只做接入）：
 - 管：把 workflow 邮箱里的消息交给 `FlowEngine`，把 engine 产生的消息发出去；提供命令行
@@ -49,17 +51,21 @@ DEFAULT_HANDLERS_FILE = REPO_ROOT / "handlers.json"
 
 
 def _runs_root(config_file: Path, settings: dict) -> Path:
+    """算 runs_root 的绝对路径：settings 或环境变量里的值相对 handlers.json 所在目录解析。"""
     raw = settings.get("runs_root") or os.environ.get("RSI_FLOW_RUNS_ROOT") or DEFAULT_RUNS_ROOT
     path = Path(str(raw))
     return path if path.is_absolute() else (config_file.parent / path).resolve()
 
 
 def _resolve_runs_root(context: HandlerContext) -> Path:
+    """从 handler 上下文里的配置文件和 settings 解析出 runs_root。"""
     return _runs_root(context.config_file, context.settings)
 
 
 def _registry_limits(config_file: Path) -> tuple[dict[str, float], dict[str, int], set[str]]:
-    """Deadlines, attempt limits and parallel mailboxes of the registered modules, so the engine
+    """从 handlers.json 读出各模块的超时、最大尝试次数与是否并行。做法：解析注册表，失败时返回三个空值，成功则按模块名分别汇总 timeout、max_attempts 和 parallel 集合。
+
+    Deadlines, attempt limits and parallel mailboxes of the registered modules, so the engine
     waits exactly as long as each module is allowed to run and queues calls where they do queue."""
     try:
         registry = PostSendRegistry.from_file(config_file)
@@ -74,6 +80,7 @@ def _registry_limits(config_file: Path) -> tuple[dict[str, float], dict[str, int
 
 
 def _engine(context: HandlerContext) -> FlowEngine:
+    """按上下文里的 settings 与注册表限制组装一个 FlowEngine。"""
     settings = context.settings
     timeouts, attempts, parallel = _registry_limits(context.config_file)
     return FlowEngine(
@@ -98,7 +105,9 @@ def _incident_envelope(
     impact: str,
     next_step: str,
 ) -> MessageEnvelope:
-    """Report a failure the engine could not record itself (bad message, broken state).
+    """为 engine 自己记不下来的失败（坏消息、坏状态）构造一条 incident 事件。做法：组装 Incident 并尽力写进 run 的 incidents.jsonl，写盘失败就把错误记进 detail，然后包成 workflow.incident 发给协调者。
+
+    Report a failure the engine could not record itself (bad message, broken state).
 
     The engine writes incidents from inside a healthy state; this path is for the cases
     where there is no usable state to write into, so the record is made here instead.
@@ -131,7 +140,9 @@ def _incident_envelope(
 
 
 def handle(message: MessageEnvelope, context: HandlerContext) -> HandlerResult:
-    """Entrypoint for `handlers.json`: `rsi.flow.handler:handle`.
+    """handlers.json 里的 workflow 入口：交给 engine 处理，并按异常类型决定重试还是进死信。做法：调用 engine.handle，ProtocolError 视为坏消息记事故后拒收，其余异常记为可重试并重试，成功则把 engine 产出的消息按稳定 key 转成 outbound。
+
+    Entrypoint for `handlers.json`: `rsi.flow.handler:handle`.
 
     An exception here used to end in the dead-letter log with nobody the wiser. Now the
     message still goes to the dead-letter log (or is retried), but the user is told first.
@@ -183,6 +194,7 @@ def handle(message: MessageEnvelope, context: HandlerContext) -> HandlerResult:
 
 
 def _add_flow_options(parser: argparse.ArgumentParser) -> None:
+    """给 start 子命令加上协调者、各角色与各模块名等选项。"""
     parser.add_argument("--coordinator", default="mainAgent")
     parser.add_argument("--optimizer", default="SE")
     parser.add_argument("--baseline-executor", default="BASELINE_EXEC")
@@ -196,6 +208,7 @@ def _add_flow_options(parser: argparse.ArgumentParser) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """命令行入口：解析 start/status/incidents/drive/steps 子命令并执行。做法：解析参数后按子命令分别创建 run 并发首批消息、打印状态与未处理事故、打印事故列表、启动驱动循环或导出步骤定义。"""
     parser = argparse.ArgumentParser(prog="python -m rsi.flow")
     parser.add_argument(
         "--handlers",
@@ -350,7 +363,9 @@ def main(argv: list[str] | None = None) -> int:
 def _unhandled_incidents(
     runs_root: Path, run_id: str, state: dict[str, Any], *, include_acked: bool = False
 ) -> list[dict[str, Any]]:
-    """Every incident of the run the user has not acknowledged yet (durable log wins over state)."""
+    """取某个 run 里用户还没确认的事故，磁盘日志优先于状态里的副本。
+
+    Every incident of the run the user has not acknowledged yet (durable log wins over state)."""
     records = IncidentLog(runs_root / run_id / "incidents.jsonl").read()
     if not records:
         records = list(state.get("incidents") or [])
