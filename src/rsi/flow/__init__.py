@@ -2,8 +2,12 @@
 
 Each module has its own responsibility and talks to the others only through `msg`:
 
-- `workflow` (`engine`): flow control only — which step comes next, who does it (a subAgent or a
-  Python module), when to stop. It does none of the work itself.
+- `workflow`: flow control only — which step comes next, who does it (a subAgent or a Python module),
+  when to stop. It does none of the work itself. It is a state machine: one class per state
+  (`phases.py` for the run's stages, `experiment.py` for an experiment's steps) on top of
+  `machine.py` and the wait registry `waits.py`; every message it sends is built strictly from a
+  definition file in `schemas/messages/` (`steps.py`); `engine.py` is the shell that routes
+  messages, decides what a failure means, and persists state.
 - `eval`: runs the measurements (aiperf / evalscope / prof) and stores the final-test records.
 - `compare`: judges a final test against its baseline from the data carried in the request.
 - `resource`: owns the NPU cards and ports.

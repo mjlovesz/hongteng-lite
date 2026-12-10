@@ -11,6 +11,7 @@ import math
 import os
 import re
 import tempfile
+import time
 from copy import deepcopy
 from pathlib import Path
 from statistics import median
@@ -19,8 +20,13 @@ from typing import Any, Mapping
 from ..messages import MessageEnvelope, MessageKind, MessageStatus
 
 
-def atomic_write(path: str | Path, text: str) -> Path:
-    """Write `text` to `path` durably: temp file + fsync + atomic replace."""
+def atomic_write(path: str | Path, text: str, *, attempts: int = 12) -> Path:
+    """Write `text` to `path` durably: temp file + fsync + atomic replace.
+
+    Windows 上 `os.replace` 会被"另一个进程正开着目标文件读"顶掉（PermissionError WinError 5/13），
+    而 read 端（状态查询、别的 handler）本来就允许并发，所以 replace 失败不能等于写失败：
+    退避重试几次再放弃。
+    """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{target.name}-", dir=target.parent)
@@ -29,7 +35,22 @@ def atomic_write(path: str | Path, text: str) -> Path:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, target)
+        delay = 0.02
+        for attempt in range(1, attempts + 1):
+            try:
+                os.replace(temporary, target)
+                break
+            except PermissionError:
+                if attempt == attempts:
+                    # 兜底：目标一直被读者开着（Windows 上 replace 需要 DELETE 共享），
+                    # 改为原地覆写——写端本来就被 filelock 串行化，丢掉原子性但不会丢更新。
+                    with open(target, "w", encoding="utf-8") as handle:
+                        handle.write(text)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    break
+                time.sleep(delay)
+                delay = min(delay * 2, 0.5)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)

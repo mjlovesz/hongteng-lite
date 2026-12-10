@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .filelock import FileLock
 from .mailbox import FileMailbox
 from .messages import MessageEnvelope
 
@@ -156,7 +157,7 @@ class MessageBus:
                 handler=registration.entrypoint,
                 reason="recipient_worker_already_active",
             )
-        self._trigger(registration, message, active_key, receipt)
+        self._trigger(registration, message.recipient, active_key, receipt)
         return DeliveryReceipt(
             True,
             appended,
@@ -167,36 +168,33 @@ class MessageBus:
             reason="detached" if registration.mode == "detached" else None,
         )
 
+    def start_worker(self, recipient: str) -> bool:
+        """Start the handler of `recipient` without sending anything, and return at once.
+
+        For a mailbox whose worker died with mail still in it: nothing but a new send to that
+        recipient would ever start another one. False when there is no such handler, or when this
+        process already stands in for its worker.
+        """
+        registration = self._registration(recipient)
+        if registration is None:
+            return False
+        active_key = _active_key(self.mailbox, recipient)
+        if active_key in self.active_recipients:
+            return False
+        self._start_process(recipient, active_key)
+        return True
+
     def _trigger(
         self,
         registration: HandlerRegistration,
-        message: MessageEnvelope,
+        recipient: str,
         active_key: str,
         receipt: DeliveryReceipt,
     ) -> None:
-        command = [
-            sys.executable,
-            "-m",
-            "rsi.handler_worker",
-            "--config",
-            str(self.config_file.resolve()),
-            "--mailbox-root",
-            str(self.mailbox.root.resolve()),
-            "--recipient",
-            message.recipient,
-            "--max-message-bytes",
-            str(self.mailbox.max_message_bytes),
-        ]
-        environment = os.environ.copy()
-        environment[_ACTIVE_RECIPIENTS] = json.dumps(sorted({*self.active_recipients, active_key}))
-        source_root = str(Path(__file__).resolve().parent.parent)
-        environment["PYTHONPATH"] = os.pathsep.join(
-            filter(None, [source_root, environment.get("PYTHONPATH", "")])
-        )
-        cwd = self.config_file.resolve().parent
         if registration.mode == "detached":
-            self._spawn_detached(command, cwd, environment, message.recipient)
+            self._start_process(recipient, active_key)
             return
+        command, cwd, environment = self._launch(recipient, active_key)
         try:
             completed = subprocess.run(
                 command,
@@ -209,22 +207,46 @@ class MessageBus:
                 check=False,
             )
         except subprocess.TimeoutExpired as error:
-            raise DeliveryError(
-                f"Python handler timed out for {message.recipient}: {registration.entrypoint}", receipt
-            ) from error
+            raise DeliveryError(f"Python handler timed out for {recipient}: {registration.entrypoint}", receipt) from error
         if completed.returncode != 0:
             detail = (completed.stderr or completed.stdout).strip()[-2000:]
             raise DeliveryError(
-                f"Python handler failed for {message.recipient} with exit code "
-                f"{completed.returncode}: {detail}",
+                f"Python handler failed for {recipient} with exit code {completed.returncode}: {detail}",
                 receipt,
             )
+
+    def _start_process(self, recipient: str, active_key: str) -> None:
+        """Start a worker and come back at once: how a `detached` handler runs, and how a worker
+        that died is started again."""
+        command, cwd, environment = self._launch(recipient, active_key)
+        self._spawn_detached(command, cwd, environment, recipient)
+
+    def _launch(self, recipient: str, active_key: str) -> tuple[list[str], Path, dict[str, str]]:
+        """The command line, directory and environment a worker of `recipient` is started with."""
+        command = [
+            sys.executable,
+            "-m",
+            "rsi.handler_worker",
+            "--config",
+            str(self.config_file.resolve()),
+            "--mailbox-root",
+            str(self.mailbox.root.resolve()),
+            "--recipient",
+            recipient,
+            "--max-message-bytes",
+            str(self.mailbox.max_message_bytes),
+        ]
+        environment = os.environ.copy()
+        environment[_ACTIVE_RECIPIENTS] = json.dumps(sorted({*self.active_recipients, active_key}))
+        source_root = str(Path(__file__).resolve().parent.parent)
+        environment["PYTHONPATH"] = os.pathsep.join(filter(None, [source_root, environment.get("PYTHONPATH", "")]))
+        return command, self.config_file.resolve().parent, environment
 
     def _spawn_detached(self, command: list[str], cwd: Path, environment: dict[str, str], recipient: str) -> None:
         """Start a long-running handler without blocking the sender.
 
-        The mailbox stays durable: if the detached worker dies, its messages remain
-        unread and the next send to this recipient triggers a new worker.
+        The mailbox stays durable: if the detached worker dies, its messages remain unread and
+        `start_worker` starts another one (`worker_is_active` tells whether one is needed).
         """
         log_path = self.mailbox.root / recipient / "handler.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -246,6 +268,26 @@ class MessageBus:
                 **options,
             )
         self._detached.append(process)
+
+
+def worker_lock(mailbox: FileMailbox, recipient: str) -> Path:
+    """The file a worker of `recipient` holds for as long as it works on that mailbox."""
+    return mailbox.root / recipient / ".handler.lock"
+
+
+def worker_is_active(mailbox: FileMailbox, recipient: str) -> bool:
+    """Whether somebody is working on the mailbox of `recipient` right now.
+
+    A worker holds the mailbox's lock from its first message to its last, and the OS takes that
+    lock away when the process dies — so "the lock is taken" means "a worker is still on it".
+    """
+    lock = FileLock(worker_lock(mailbox, recipient), timeout=0.0)
+    try:
+        lock.__enter__()
+    except TimeoutError:
+        return True
+    lock.__exit__(None, None, None)
+    return False
 
 
 def _active_key(mailbox: FileMailbox, recipient: str) -> str:

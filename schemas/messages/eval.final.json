@@ -1,0 +1,37 @@
+{
+  "id": "eval.final",
+  "kind": "module_call",
+  "message_type": "eval.final",
+  "reply_type": "eval.result",
+  "objective": "最终测试：产出固定字段的记录视图（只由 workflow 调）",
+  "to": "eval_module",
+  "inputs": {
+    "workdir"          : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "exp_id"           : {"type": "str", "required": true},
+    "endpoint"         : {"type": "str", "required": true},
+    "exp_dir"          : {"type": "path", "required": true},
+    "device_count"     : {"type": "int", "required": false, "nullable": true},
+    "concurrencies"    : {"type": "list[int]", "required": false, "description": "要测的并发点"},
+    "sweep_from"       : {"type": "str", "required": false, "description": "非基线：沿用哪个实验的并发点"},
+    "isl"              : {"type": "int", "required": false, "nullable": true},
+    "osl"              : {"type": "int", "required": false, "nullable": true},
+    "apc"              : {"type": "number", "required": false, "nullable": true},
+    "dataset"          : {"type": "str", "required": false, "nullable": true},
+    "accuracy_datasets": {"type": "list[str]", "required": false, "nullable": true},
+    "dry_run"          : {"type": "bool", "required": false, "description": "演练开关，不跑真实压测"}
+  },
+  "outputs": {
+    "exp_id"       : {"type": "str", "required": true},
+    "endpoint"     : {"type": "str", "required": false},
+    "device_count" : {"type": "int", "required": false, "nullable": true},
+    "scenario"     : {"type": "dict", "required": true, "description": "isl / osl / apc / dataset"},
+    "concurrencies": {"type": "list[int]", "required": true, "allow_empty": false},
+    "complete"     : {"type": "bool", "required": true, "description": "false 表示记录有洞"},
+    "problems"     : {"type": "list[str]", "required": false, "description": "缺了什么"},
+    "points"       : {"type": "list[dict]", "required": true, "description": "每个并发点的 runs 与 qps_per_card"},
+    "accuracy"     : {"type": "dict", "required": false, "nullable": true},
+    "record_file"  : {"type": "path", "required": true},
+    "warnings"     : {"type": "list[str]", "required": false}
+  },
+  "writes": {"*": "work.final_record", "complete": "work.final_record.complete"}
+}

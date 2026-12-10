@@ -1,0 +1,12 @@
+{
+  "id": "receipt.module_failed",
+  "kind": "receipt",
+  "message_type": "<message_type>.failed",
+  "objective": "模块调用失败的回执：请求没问题但没做成（服务没起来、aiperf 挂了、超时）。按 call_id 认领",
+  "to": "workflow",
+  "inputs": {
+    "call_id"   : {"type": "str", "required": true, "description": "失败的是哪次调用"},
+    "error"     : {"type": "str", "required": true, "description": "原因"},
+    "error_type": {"type": "str", "required": false, "description": "错误的类别"}
+  }
+}

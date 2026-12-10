@@ -1,0 +1,7 @@
+{
+  "id": "cmd.experience.review.request",
+  "kind": "command",
+  "message_type": "experience.review.request",
+  "objective": "人要求加载全部未评经验",
+  "to": "workflow"
+}

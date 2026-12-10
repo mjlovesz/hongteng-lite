@@ -1,0 +1,12 @@
+{
+  "id": "cmd.experiments.abort",
+  "kind": "command",
+  "message_type": "experiments.abort",
+  "objective": "人要求中止指定实验",
+  "to": "workflow",
+  "inputs": {
+    "exp_ids": {"type": "list[str]", "required": true, "allow_empty": false},
+    "reason" : {"type": "str", "required": false}
+  },
+  "rules": {"request": ["exp_ids_non_empty"]}
+}

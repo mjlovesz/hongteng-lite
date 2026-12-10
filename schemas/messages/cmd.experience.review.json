@@ -1,0 +1,16 @@
+{
+  "id": "cmd.experience.review",
+  "kind": "command",
+  "message_type": "experience.review",
+  "objective": "人给出经验裁决（经 mainAgent）",
+  "to": "workflow",
+  "inputs": {
+    "experience_ids": {"type": "list[str]", "required": true, "allow_empty": false},
+    "decision"      : {"type": "enum", "required": true, "enum": ["accept", "reject", "retire", "edit"]},
+    "reviewer"      : {"type": "str", "required": false},
+    "review_id"     : {"type": "str", "required": false},
+    "patch"         : {"type": "dict", "required": false, "nullable": true},
+    "note"          : {"type": "str", "required": false}
+  },
+  "rules": {"request": ["review_decision_valid"]}
+}

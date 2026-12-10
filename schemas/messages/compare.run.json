@@ -1,0 +1,30 @@
+{
+  "id": "compare.run",
+  "kind": "module_call",
+  "message_type": "compare.run",
+  "reply_type": "compare.result",
+  "objective": "最终测试对基线的判定（只由 workflow 调）",
+  "to": "compare_module",
+  "inputs": {
+    "workdir"        : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "exp_id"         : {"type": "str", "required": true},
+    "baseline_exp_id": {"type": "str", "required": true},
+    "candidate"      : {"type": "final_record", "required": true, "description": "候选记录视图"},
+    "baseline"       : {"type": "final_record", "required": true, "description": "基线记录视图"},
+    "policy"         : {"type": "dict", "required": true, "description": "门槛：percentile / ttft_ms / tpot_ms / min_improvement_ratio / max_cv / accuracy_required / accuracy_max_drop / target_qps_per_card"}
+  },
+  "outputs": {
+    "verdict"               : {"type": "enum", "required": true, "enum": ["PASS", "FAIL", "INCONCLUSIVE", "BLOCKED"]},
+    "decision"              : {"type": "str", "required": false, "nullable": true, "description": "ADOPT / REJECT / null"},
+    "reasons"               : {"type": "list[str]", "required": true},
+    "notes"                 : {"type": "list[str]", "required": false},
+    "candidate"             : {"type": "dict", "required": true, "nullable": true, "description": "候选每轮单卡 QPS 的 values / median / min / max / cv；候选记录不完整（verdict 为 BLOCKED）时为 null"},
+    "baseline"              : {"type": "dict", "required": true, "nullable": true, "description": "基线每轮单卡 QPS 的统计；基线记录不完整（verdict 为 BLOCKED）时为 null"},
+    "threshold_qps_per_card": {"type": "number", "required": false, "nullable": true},
+    "accuracy"              : {"type": "dict", "required": false, "nullable": true},
+    "target_reached"        : {"type": "bool", "required": true},
+    "result_file"           : {"type": "path", "required": true},
+    "warnings"              : {"type": "list[str]", "required": false}
+  },
+  "writes": {"verdict": "work.verdict", "decision": "work.decision", "*": "work.compare"}
+}

@@ -1788,7 +1788,7 @@ submitted ──预处理──▶ pending_review ──accept──▶ accepted
 | 异常 | 级别 | 动作 |
 |---|---|---|
 | 基线失败 / 无卡池 / 契约无法对齐 / `state.json` 损坏 / 未知 `run_id` / 工作目录不可用 | `fatal` | `run_failed` |
-| **模块调用超时**（pending 超过 deadline）/ worker 崩溃 / handler 非协议异常 / 锁超时 | `retryable` | `retrying`（重发同一 `call_id`，新 `message_id`） |
+| **模块调用超时**（pending 超过 deadline）/ worker 崩溃 / handler 非协议异常 | `retryable` | `retrying`（重发同一 `call_id`，新 `message_id`） |
 | 重试耗尽（`attempt > max_attempts`） | 升级 | 基线/卡池 → `fatal`；实验级 → `work_failed` |
 | 外环经验调用失败 / 单个非基线实验失败 / `eval` 指标未取到 / 经验文件损坏被跳过 / 人评通过但未提升 / 陌生回执 / 重复消息 | `bypass` | `ignored` / `work_failed` / `degraded` |
 
@@ -1813,7 +1813,7 @@ submitted ──预处理──▶ pending_review ──accept──▶ accepted
 1. **engine 侧模块调用 deadline**：`pending_modules` 增加 `sent_at` / `deadline` / `attempts`，`_advance` 检查超时。超时 → 重发同一 `call_id`（迟到回执仍能匹配）的新消息（邮箱按 `message_id` 去重，所以必须换 id）；耗尽 → 按 `_on_module_failure` 的真实影响处理。deadline 与 `max_attempts` 取自 `handlers.json` 的 `timeout` / `max_attempts`。
 2. **worker 崩溃兜底**：`handler_worker.main` 顶层捕获所有异常（含 entrypoint import 失败、注册缺失），写 `<mailbox_root>/incidents.jsonl` 并以非零码退出。
 3. **死信必须回执**：消息进死信前先给请求方发 `<message_type>.failed`，否则请求方永久等待。`_answer_failure` 覆盖 `max_attempts` 超限、`PermanentMessageError`、handler 主动 `reject` 三条路径。
-4. **driver 巡检**：`forward_worker_incidents`（转发 worker 日志，按行游标去重）、`report_broken_runs`（state 不可读的 run 此前对 driver 永久隐形）、`report_dead_letters`（按 key 去重）。driver 自身异常也写 incident。
+4. **driver 巡检**：`forward_worker_incidents`（转发 worker 日志，按行游标去重）、`report_broken_runs`（state 不可读的 run 此前对 driver 永久隐形）、`report_dead_letters`（按 key 去重）。driver 自身异常也写 incident。2026-12-10 起还替"有信没人处理"的模块邮箱重拉 worker（`restart_dead_workers`，§25.1）。
 5. **模块降级上报**：`experience` 的损坏文件与 `promotion_skipped`、`eval` 的 `problems` / 未取到指标 / 精度无分数，在回执里带 `warnings`，engine 转成 `degraded` 事件。
 6. **engine 自身异常**：`flow/handler.handle` 捕获 `ProtocolError`（→ `reject` + 事件）与其它异常（→ `retry` + 事件），不再直接进死信。
 7. **CLI**：`python -m rsi.flow status` 末尾输出未处理 incident 摘要；新增 `python -m rsi.flow incidents --run-id X [--all] [--severity ...]`。
@@ -1821,7 +1821,8 @@ submitted ──预处理──▶ pending_review ──accept──▶ accepted
 ### 22.4 边界
 
 - 重试是**幂等假设**下的重发：模块侧按 `call_id` 自行去重；若某模块重发会重复执行，需要它自己识别同一 `call_id`。
-- worker 崩溃到 driver 下一次巡检之间仍有窗口；engine 侧 deadline 是兜底，不依赖 driver 存活。
+- worker 崩溃到 driver 下一次巡检之间仍有窗口；engine 侧 deadline 是兜底，不依赖 driver 存活。（worker 被
+  硬杀后由 driver 重拉，见 §25.1；等锁等满期限的 worker 只是退出，不算崩溃。）
 - `bypass` 的即时推送会产生噪音（尤其 `eval` 指标缺失），但异常本就该让人看到；需要时用 `incident.ack` 收敛。
 - driver 的死信巡检按 `(role, message_id)` 去重，游标文件丢失时会重新报告一轮。
 
@@ -2003,3 +2004,216 @@ StepSpec(
 **测试**：`tests/test_steps.py` 29 项（注册表完整性、字段与嵌套记录校验、条件规则、快照往返、只读导出、engine 的 io_spec 下发 / 结构化退回 / 同 task_id 重传 / 次数耗尽 / shadow / 命令拒绝 / agent 超时 / 模块回执有洞不阻塞 / 运行时无写入路径）。全量 174 项，仅剩 `tests/test_flow.py::FlowEngineTests` 那 5 项既有旧串行模型漂移（`state["pending_action"]` 单数键），与本轮无关。
 
 **未做（三期剩余）**：skills 里原有的 inputs / 回报字段表尚未删除（已加「以 `io_spec` 为准」的约定）；`_complete_*` 的落键仍是手写，未改成 `spec.apply`；模块侧（eval / resource / compare / experience）自身的入参校验仍是手写 `require_non_empty`，未统一走 `REGISTRY`。
+
+## 24. workflow 状态机（2026-12-09 重新设计并实现）
+
+取代 §23.10 里描述的旧 engine 实现（2637 行的 `FlowEngine` + 只包了实验步骤的 `states.py`）。线上协议
+（`message_type`、payload、回执格式）、`stage` 名、实验 `step` 名都没变，只新增实验步骤 `probe`。
+
+### 24.1 模型
+
+前四条是你定的；第 5 条是第 4 条的延伸（回执类型不从请求名推，是接真模块时实测得出的）。
+
+1. **每个状态一个类**。run 的每个阶段一个类（`phases.py`），实验的每个步骤一个类（`experiment.py`）。
+2. **状态 = 正在等的那条消息**。进入状态时发出它要等的请求（`enter`），回执来了决定去哪
+   （`on_reply` 返回下一个状态名）。发消息只发生在进入状态的时候。
+3. **每个状态都能收到任何一种消息**；没有为某种消息写 `on_<消息>` 的状态，收到就是 `IllegalMessage`
+   ——这是代码 bug，直接报错，不吞、不绕、不记一条事故继续跑。走到没声明的出边是 `IllegalTransition`。
+4. **每条消息有自己的定义文件**（`schemas/messages/<id>.json`，见 `steps.py` 文件头）。workflow 发出的
+   消息必须与定义完全一致（字段不多不少、类型对、条件规则满足），否则什么都不发。
+5. **回执的类型写在定义里**（`reply_type`），不从请求的名字推：`eval.final` / `eval.prof` 的回执是
+   `eval.result`，`experience.cite` 的回执是 `experience.cited`；失败回执是 `<请求>.failed`。
+
+### 24.2 文件与职责
+
+| 文件 | 只管 |
+|---|---|
+| `machine.py` | `State`（一个状态）、`Machine`（一份落盘记录 + 状态类表，只有 `goto` 会换状态，离开状态时取消它留下的等待）、投给状态的七种消息、启动期自检 |
+| `waits.py` | 在途等待登记簿 `state["waits"][id]`：谁在等、等到什么时候、回执谁接；放弃一条等待（agent 任务先发 `control.cancel`） |
+| `phases.py` | run 的 8 个阶段 + 收场 `STOPPING`；基线结束、整轮结束时 run 去哪；资源池的初始化与变更；一批实验卡的登记 |
+| `experiment.py` | 实验的 12 个步骤；一步失败 / 被取消 / 被中止 / 超时怎么收尾 |
+| `engine.py` | 壳：`Ctx.send`（发消息的唯一出口，按定义严格构造并登记等待）、进来的三种消息、一步失败算谁失败的唯一判定、期限扫描、落盘与幂等重放 |
+| `spec_check.py` | 回执按"下发那一刻的定义快照"校验；不合规退回重传，次数用完判失败 |
+| `reporting.py` | 事故落盘与推送；每一类失败事故的说法（哪一级、影响什么、下一步） |
+| `commands.py` | 7 条 COMMAND → 动作 |
+| `outer_loop.py` | 经验治理、人评窗口（不阻塞内环） |
+| `steps.py` | 定义文件的加载与校验 |
+
+### 24.3 两张图
+
+**run**（`state["stage"]`，名字不变）：`SELECT_WORKDIR → ALIGN_CONTRACT → EVAL_INIT → BASELINE →
+PULL_CODE → SE_PLAN → EXPERIMENTS → SE_REVIEW → EXPERIMENTS …`。任何阶段都可能被叫停、或因这一步
+失败而结束：都是去 `STOPPING`（`RunMachine.common_targets`），收场完落到 `STOPPED` 或 `FAILED`。
+`status` 不单独维护，由阶段名推出（不是收场与终点时都是 `ACTIVE`）。
+
+**实验**（`state["experiments"][exp_id]["step"]`）：`applying → (queued ⇄ polling)* → prepare →
+probe | develop → final → compare → prof_single → prof_multi → wrap_up → release → done`。基线走
+`probe`（探并发），其余走 `develop`；基线不经过 `compare`。失败 / 被取消 / 被中止 / 超时这四种消息每个
+步骤都接受：服务已经起来的先让 subAgent 收尾（`wrap_up`）再还卡，没起来的直接还卡（`release`）。
+
+### 24.4 一次处理
+
+```
+收到消息 → 在 waits 里找等它的那一个（task_id / call_id）
+        → 交给它的 owner（run 的当前阶段，或某个实验的当前步骤）
+        → owner 换状态（此时才发消息）→ 推进（期限、人评窗口、收场、排队的实验）→ 落盘 → 发出
+```
+
+一次处理是一个整体：中途报错就不落盘，这次要发的消息也一并作废。
+
+**回执必须有人接**：挂在状态上的等待由那个状态接；不挂在状态上的 run 级调用由发出时指定的 `on_reply`
+接（卡池更新、评审包）；只有外环里"只是告知对方"的调用（登记引用、人评裁决、人评超时）可以谁都不接
+——回执按定义核对后就算完，绝不投给"当前阶段"。别的 run 级调用不指明 `on_reply` 在发出前就被拒绝。
+
+**收场**：人叫停、达标、轮数用完、失败都先进 `STOPPING`：放弃 run 名下的等待，在途的实验逐个中止；
+在途实验都收完、没有还在等回音的，才落终点并发 `control.stop`（所以收尾任务不会被 `control.stop`
+关掉）。谁先下结论谁的算数。基线失败是当场宣告的（`STOPPING`，结论 `FAILED`），基线自己的收尾在
+收场里做完——否则失败与人叫停之间会有一个"人停盖掉失败"的窗口。
+
+### 24.5 行为变化（相对 §23.10）
+
+1. 修掉三处回归：收尾中 stop / abort 不再重派 `wrap_up`；被中止后迟到的模块回执、被取消任务迟到的
+   回执不再变成事故（记在等待的 `late_replies` 里）。
+2. **只有 enforce**：shadow 模式取消（`handlers.json` 里写 shadow 按 enforce 处理）。
+3. **发不出去就不发**：workflow 自己构造的消息不合规原来只记事故、照发；现在报错、什么都不发。
+4. **模块回执不合规 → 这一步失败**：原来只记事故、带着洞继续。
+5. **没人等的回执 → 报错进死信**：原来记一条 `ignored` 事故。
+6. 基线失败：见 24.4。
+7. 卡池更新在途时又来变更：记下、回执后补发（原来丢后一条）。
+8. `resource.release` 失败后实验照样结束（原来永远卡在 `release`）。
+9. `experiments.abort` 的 `exp_id` 不存在 → 报错（原来静默忽略）。
+10. 实验的 agent 任务失败也记 `work_failed`（原来只有模块失败才记）。
+11. `state.json` 内部结构：`waits` 取代 `pending_actions` / `pending_specs` / `pending_modules` /
+    `cancels_sent`；去掉 `wrapped` / `release_sent` / `release_kind` / `agent_timeout` /
+    `resource_pool_ready` / `pool_update_in_flight` / `stop_notified`。在途 run 需重开。
+12. 给 SE 的 `results[*]` 不再带内部标志字段。
+13. run 名下的 agent 任务在收场时不再等取消的确认（`control.stop` 本来就会让协调者关闭全部实例）。
+14. driver：`STOPPING` 的 run 也会被叫醒（原来只叫醒 `ACTIVE` 的，收场期间的回执没人处理）。
+15. `compare.run` 的回执在判定为 `BLOCKED` 时 `candidate` / `baseline` 是 null：定义改成允许为空。
+    （§23 的旧表写的也是非空，但旧引擎不校验模块回执，所以一直没暴露。）
+16. 期限到点就判：driver 发现有等待过了期限就叫醒 workflow（见 §25）。原来期限只在"正好有别的消息
+    进来"时才被检查，晚到的回执常常被放过。
+17. 模块调用的期限从"轮到它"算起（见 §25.1）：一个邮箱一次只处理一条消息，发出时按它前面还有几条调用
+    给时间，前面的回了再提前。原来一律从发出时算起，并行时排在后面的调用还没开始就会被判超时。
+
+### 24.6 已知未做
+
+- 实验在 `applying` 时被中止，之后迟到的 `granted` 会被丢弃，卡可能挂在资源模块里。
+- subAgent 发给模块的消息（如 `eval.env_save`）不是 workflow 发的，没有定义文件。
+- 卡申请被拒（`denied`）、排队中被卡池变更拒排：实验按失败收尾，SE 在本轮结果里看得到，但不记事故，
+  用户不会被主动告知（旧引擎也是如此；要不要报、报成哪一级，待定）。
+- eval 一次只测一个（邮箱串行）。期限已经把排队算进去（§25.1），但排位只算本 run 发往同一邮箱的调用。
+- driver 重拉 worker 的记忆（冷却、次数）只在 driver 进程里，driver 重启后重新计数。
+
+**测试**：
+- `tests/test_flow_machine.py`（37 项，走真实的 `FlowEngine.handle`，回执是手写的）：两张图自检、每个
+  状态发的就是它等的、全流程到达标、排队轮询、中止 / 停止时的收尾与迟到回执、单个实验失败、基线失败、
+  不合规的回执与请求、没人接的回执不打扰当前阶段、卡池变更在途、期限、外环不阻塞、driver（收场中也叫醒、
+  过期就叫醒、给死掉 worker 的邮箱重拉）、模块调用排队的期限。
+- `tests/test_flow_modules.py`（6 个场景）：workflow 发给 eval / resource / compare / experience 的每条调用
+  由模块真实的 handler 在进程内执行（eval 用 dry_run），回执原样喂回。它专门抓"定义与模块实际回执
+  不一致"和"卡漏还"：整轮、排队后被释放的卡唤醒并获批、拒批、卡池变更的回收与拒排、排队中停止
+  （撤回申请）、人评窗口的开 / 裁决 / 超时；每个场景结尾用 resource 模块自己的账本核对没有卡还在占用、
+  队列为空。上面第 5 条与 24.4 的"回执必须有人接"就是它抓出来的。
+
+---
+
+## 25. 模块挂了不能拖垮 run（2026-12-09 修复，2026-12-10 补完）
+
+**现象**（一次演练里遇到的）：eval 的 worker 在基线采 prof 时死了。eval 配的是 `max_attempts=1`，那条
+`eval.prof` 留在 eval 邮箱的队列头，尝试计数已经是 1，而且没有任何回执。之后谁再往 eval 邮箱发一条消息，
+被唤醒的 worker 都会先撞上它、回一句 `exceeded max_attempts=1`（真实错误已经丢了）；如果之后再没有消息进
+这个邮箱，就没人知道这件事。这条失败回执还会被记成 FATAL，哪怕它只是一个实验的调用。
+
+**原因**：`handler_worker` 在 handler 抛异常（或要求重试）时一律把消息留在队列里然后退出，不管这次是不是
+最后一次允许的尝试。
+
+**改了四处**：
+
+| 哪里 | 改了什么 |
+|---|---|
+| msg 核心 `handler_worker.py` | handler 失败，而这次已是最后一次允许的尝试：**当场**回失败回执并进死信，不把消息留在队列里等下次唤醒。回执带真实原因（`exceeded max_attempts=1: RuntimeError: …`）。还有次数的行为不变：消息留在原地，下次这个邮箱收到消息时重试。 |
+| msg 核心 `handler_worker.py` | 次数用尽不再一律记 FATAL。带 `call_id` 的请求（workflow 发出的调用）只要回执送到了，严重级别由 workflow 判定，worker 只记 BYPASS；回执送不出去、或者消息本身不是调用（比如模块给 workflow 的回复），才记 FATAL。 |
+| workflow `driver.py` | 多一种叫醒：run 里有等待过了期限，就发 `workflow.wake`（`reason=deadline`），让 workflow 自己到期判定（重发、判失败、收场）。 |
+| workflow `engine.py` | 到期扫描是按快照遍历的：轮到某条等待时如果它已经不等了（前一条的判定把 run 送进了收场，把它取消了），跳过。原来会在这里崩（`KeyError: 'sent'`）。 |
+
+**现在的行为**：
+
+- handler 抛异常或要求重试，且次数用尽：worker 自己当场回执，与后面有没有消息无关。影响多大仍由失败的
+  是哪一步决定（规则没变）：`eval.final`、`compare` 这类失败让实验失败——普通实验只失败它自己（收尾、
+  还卡，其余实验继续），基线则先收场（停服务、还卡）再落 FAILED。采 prof 失败不算实验失败（见下）。
+- worker 进程被硬杀（内存不足、被人 kill）：没有人能当场回执。**driver 巡视时替它拉起一个**（见 §25.1）：
+  通常十几秒内新 worker 就接着处理队列，把死在那条消息上的调用回执掉。driver 不在时才轮到下一条发往这个
+  邮箱的消息，或者期限到了由 driver 叫醒 workflow 判超时。期限是 `handlers.json` 里该模块的 `timeout`
+  （eval 是 3600 秒）。
+- 尝试次数按消息各自计数：前一条失败不影响排在后面的消息，排在后面的消息被同一个 worker 接着处理。
+- "重试中 / 无需操作"的说法改准了：还有次数的消息留在原地，下次这个邮箱收到消息时重试；没有新消息时，
+  driver 巡视也会为"有信没人处理"的邮箱拉起 worker（§25.1）。
+
+**采 prof 失败不算失败**（同日的另一处改动：`engine.py` 的 `PROF_STEPS`、`ProfSingle` / `ProfMulti` 的
+`_prof_failed`）：prof 只是诊断材料，不参与性能判定（判定只认 `eval.final` / `compare`）。`eval.prof`
+失败或超时只交给步骤自己：把错误记在 `exp["profiles"][label]`、报一条 bypass 的 `prof_failed`、直接去
+`wrap_up`；不算实验失败，也不触发"基线没成 → run 失败"。所以开头那个现象（基线采 prof 时 worker 死了）
+现在的结局是：当场回执、用户被告知基线没有 prof 产物、基线照常完成、run 接着走。
+
+### 25.1 worker 被硬杀、调用排队（2026-12-10）
+
+**现象**：两个问题，都出在"一个邮箱一次只跑一个 worker"上。
+
+1. worker 进程被硬杀（不是抛异常）：锁随进程消失，消息还在邮箱里，但没有任何东西会再拉起 worker。要等
+   下一条发往这个邮箱的消息，或者等 workflow 的期限到了由 driver 叫醒——eval 的期限是一小时。
+2. eval 一次只测一个，几个实验同时申请最终测试就排队。workflow 给每次调用的期限从**发出**时算起，排队
+   时间算在里面：排在后面的实验可能还没开始测就被判超时。
+
+   （并行时还有一个误报：排队久了，等锁的 worker 等满 `timeout` 后被记成 `worker_crashed`。）
+
+**怎么判断 worker 活着**：worker 干活期间一直持着它那个邮箱的锁（`<邮箱>/<收件人>/.handler.lock`），进程
+死了操作系统会收回这把锁。所以"锁被人持着 = 有 worker 在干"；"邮箱里有信、锁却没人持 = worker 死了"。
+
+| 哪里 | 改了什么 |
+|---|---|
+| msg 核心 `post_send.py` | `worker_is_active(mailbox, recipient)`：试一下能不能拿到邮箱的锁，拿得到就立刻放掉、说明没人在干。`MessageBus.start_worker(recipient)`：不发消息也能拉起一个 worker，像分离进程那样不等它。 |
+| msg 核心 `handler_worker.py` | 等锁等满 `timeout`：安静退出（退出码 0），不再记 `worker_crashed`。邮箱忙不是崩溃，持锁的那个 worker 清完队列会接着处理。 |
+| workflow `driver.py` | 每轮巡视查各模块邮箱：有未读、最早那封已经在邮箱里放了 15 秒以上、而且没人持锁 → 重新拉起一个 worker，告诉协调者（`worker_restarted`，retryable，无需操作）。同一个邮箱 60 秒内不重复拉；同一条消息最多为它拉 3 次，之后只告诉一次 `worker_stalled`（fatal，需人工介入）就不再管它。 |
+| workflow `waits.py` / `engine.py` | 模块调用的期限从"轮到它"算起：发出时 `deadline = now + timeout × (排在它前面的调用数 + 1)`；前面那条的回执到了，后面的按新的排位提前（只提前，不推后）；超时重发的那条排到队尾重新算。 |
+
+**现在的行为**：
+
+- worker 被硬杀：下一轮巡视（默认 5 秒一轮）加上 15 秒的宽限，新 worker 就起来了。它接着处理队列——死在
+  那条消息上的调用，尝试次数已经记在案：eval（`max_attempts=1`）当场回 `exceeded max_attempts=1`、进死信，
+  只失败它所属的实验；还有次数的模块从下一次接着重试。
+- 几个实验同时申请最终测试：第一个的期限是发出后 `timeout`，第二个是 `2 × timeout`……第一个测完，第二个
+  的期限改成"从现在起 `timeout`"。每个调用都拿到自己完整的一份时间，排队本身不再导致超时。
+- 刚到的信不算（它的 worker 可能还在启动）；有人持锁的邮箱不动。
+
+**边界 / 没改的**：
+
+- eval 仍然一次只测一个。并发要改 msg 核心的锁粒度、确认 eval 的 handler 并发安全，而且几个实验同时压测
+  会互相扰动测量结果——要不要并发，另行决定。
+- 排位只算本 run 发往同一邮箱的调用；同一个邮箱里若有别的 run 的调用排在前面，不在计算内。
+- 重拉的记忆（冷却、次数）只在 driver 进程里，driver 重启后重新计数。
+- 模块本身起不来（entrypoint 配错、一启动就死）：worker 自己每次启动都会记一条 FATAL（§22），巡视最多再
+  重拉 3 次就收手，不会无限拉下去。
+- 基线的 `eval.final` 失败仍然等于 run 失败——没有基线就没有参照。
+
+**测试**：
+
+- `tests/test_post_send.py::HandlerAttemptTests`（8 项，在进程内跑 worker）：只有一次机会的 handler 失败当场
+  回执、排在后面的消息从零计数、还有次数时留给下次触发、要求重试到最后一次当场回执、worker 死在调用上
+  只回执一次且不记 FATAL、没人判定的死信仍记 FATAL、模块的回复不算请求、等不到锁的 worker 安静退出。原有的
+  `test_retry_is_bounded_by_max_attempts_and_moves_to_dead_letter` 口径随之更新：第 2 次（最后一次）就回执并
+  进死信，原因是真实错误。
+- `tests/test_post_send.py::WorkerLivenessTests`（2 项，真子进程）：邮箱的锁能说明 worker 在不在；等锁等不满
+  就退出，不记事故，持锁的 worker 把两条消息都处理掉。`StartWorkerTests`（2 项）：不发消息拉起 worker、
+  自己就站在这个邮箱的 worker 位置上时不重复拉。
+- `tests/test_flow_machine.py`（37 项）里与 §25 有关的是：driver 发现过期的等待并叫醒、巡视一轮就能让
+  workflow 到期判定、问人的事永不超时、被取消的等待不重复处理；调用排在后面不会没轮到就被判超时、前面的
+  那条回了后面提前、重发的排到队尾（`QueueTests` 4 项单独核对排位的算法）；driver 给死掉 worker 的邮箱重拉、
+  刚到的信不管、有人持锁不管、冷却、同一条消息最多 3 次然后只告知一次、workflow 邮箱交给叫醒。
+- `tests/test_flow_recovery.py` 6 个场景（真邮箱、真 worker 循环、真 workflow handler、真模块、真 driver，
+  只是不起子进程）：基线采 prof 时 eval 的 worker 死掉（只损失 prof，run 接着走）；基线最终测试时 worker
+  死掉（收场还卡后 run FAILED）；并行时死 worker 留下的一条调用只失败它自己的实验；死后没有后续消息，
+  期限一到由 driver 叫醒判定（巡视不在时的兜底）；worker 被硬杀后由巡视拉起，不等期限；两个实验排队测，
+  不因等待被判超时。
+- `tests/test_worker_restart.py` 1 项（真进程）：真杀掉一个正在干活的 worker → 锁随进程消失 → driver 重拉
+  一个新进程 → 两条消息都被处理完，没有记成崩溃。

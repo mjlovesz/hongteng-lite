@@ -1,0 +1,17 @@
+{
+  "id": "event.subagent.task.failed",
+  "kind": "event",
+  "message_type": "subagent.task.failed",
+  "objective": "任务的回执不符合定义：退回给同一个 subAgent，修正后用同一 task_id 重传",
+  "to": "coordinator",
+  "inputs": {
+    "step_id"    : {"type": "str", "required": true, "description": "哪一步的定义（定义文件名）"},
+    "operation"  : {"type": "str", "required": true, "description": "哪个任务"},
+    "task_id"    : {"type": "str", "required": true, "description": "重传时用同一个 task_id，state_version 不变"},
+    "violations" : {"type": "list[dict]", "required": true, "description": "每处不合规：field / rule / message"},
+    "attempt"    : {"type": "int", "required": true, "description": "这是第几次退回"},
+    "max_attempts": {"type": "int", "required": true, "description": "到这个次数就不再退回，按失败处理"},
+    "io_spec"    : {"type": "dict", "required": true, "description": "这一步输入输出的权威定义"},
+    "note"       : {"type": "str", "required": true, "description": "给协调者的处理说明"}
+  }
+}

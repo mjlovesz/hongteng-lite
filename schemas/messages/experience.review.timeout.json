@@ -1,0 +1,20 @@
+{
+  "id": "experience.review.timeout",
+  "kind": "outer_call",
+  "message_type": "experience.review.timeout",
+  "reply_type": "experience.review.timed_out",
+  "objective": "人评超时：条目只在项目内可用，永不提升",
+  "to": "experience_module",
+  "inputs": {
+    "workdir"            : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "review_id"          : {"type": "str", "required": true},
+    "experience_ids"     : {"type": "list[str]", "required": true},
+    "auto_project_accept": {"type": "bool", "required": true}
+  },
+  "outputs": {
+    "expired"            : {"type": "list[dict]", "required": true, "description": "超时条目：experience_id / status / project_visible / shared_status"},
+    "auto_project_accept": {"type": "bool", "required": false},
+    "review_id"          : {"type": "str", "required": false},
+    "warnings"           : {"type": "list[str]", "required": false}
+  }
+}

@@ -1,19 +1,13 @@
 """Step input/output contracts (`DESIGN.md` §23): declaration, validation, and enforcement.
 
-Covers `rsi.flow.steps` on its own (field checking, conditional rules, snapshot round trip,
-read-only export) and the engine wiring (io_spec on every task, structured failure receipts
-instead of dead letters, shadow mode, attempt limits, agent task deadlines, command rejection).
+Covers `rsi.flow.steps` on its own: the definition files, field checking, conditional rules,
+snapshot round trip, read-only export. How the engine uses them is covered by
+`test_flow_machine.py`.
 """
 
-import json
-import tempfile
 import unittest
-from pathlib import Path
 
 from rsi.flow import steps
-from rsi.flow.engine import FlowEngine
-from rsi.incident import IncidentLog
-from rsi.messages import MessageEnvelope, MessageKind, MessageStatus, ProtocolError
 
 CONTRACT = {
     "project": {"name": "demo", "code_path": "/tmp/demo"},
@@ -175,178 +169,6 @@ class FieldCheckTests(unittest.TestCase):
         violations = steps.check_module_reply(spec, {"status": "granted", "allocation": {"cards": {}}})
         self.assertTrue(any(item.field == "allocation.alloc_id" for item in violations))
         self.assertEqual(steps.check_module_reply(spec, {"status": "granted", "allocation": {"alloc_id": "a1"}}), [])
-
-
-class EngineStepContractTests(unittest.TestCase):
-    def setUp(self):
-        self._temporary = tempfile.TemporaryDirectory()
-        self.base = Path(self._temporary.name)
-        self.workdir = self.base / "workdir"
-        self.workdir.mkdir()
-        self.now = 1_000.0
-        self.engine = FlowEngine(
-            runs_root=self.base / "runs",
-            clock=lambda: self.now,
-            step_spec_mode=steps.ENFORCE,
-        )
-        self.engine.create_and_start(run_id="run-1", workdir=str(self.workdir))
-
-    def tearDown(self):
-        self._temporary.cleanup()
-
-    # -- helpers -------------------------------------------------------
-
-    def _state(self) -> dict:
-        return self.engine.get_state("run-1")
-
-    def _action(self) -> MessageEnvelope:
-        return MessageEnvelope.from_dict(next(iter(self._state()["pending_actions"].values())))
-
-    def _answer(self, payload: dict, action: MessageEnvelope | None = None) -> list[MessageEnvelope]:
-        action = action or self._action()
-        return self.engine.handle(
-            MessageEnvelope.completion(action, actor=action.recipient, status=MessageStatus.SUCCEEDED, payload=payload)
-        )
-
-    def _command(self, message_type: str, payload: dict, key: str = "k1") -> list[MessageEnvelope]:
-        return self.engine.handle(
-            MessageEnvelope.command(
-                run_id="run-1",
-                message_type=message_type,
-                payload=payload,
-                idempotency_key=key,
-                actor="mainAgent",
-                recipient="workflow",
-            )
-        )
-
-    # -- tests ---------------------------------------------------------
-
-    def test_a_task_carries_the_definition_of_its_own_step(self):
-        action = self._action()
-        self.assertEqual(action.payload["operation"], "align_contract")
-        io = action.payload["io_spec"]
-        self.assertEqual(io["step_id"], "se.align_contract")
-        self.assertIn("contract", io["skeleton"])
-        tag = self._state()["pending_specs"][action.task_id]
-        self.assertEqual(tag["step_id"], "se.align_contract")
-        self.assertEqual(tag["hash"], steps.io_spec_hash(io))
-        self.assertGreater(tag["deadline"], self.now)
-
-    def test_the_run_records_which_definition_version_it_uses(self):
-        self.assertEqual(self._state()["spec_version"], steps.spec_version())
-
-    def test_a_missing_field_comes_back_as_a_structured_failure_not_a_dead_letter(self):
-        action = self._action()
-        outbound = self._answer({"output": {}}, action)
-        failed = [item for item in outbound if item.message_type == "subagent.task.failed"]
-        self.assertEqual(len(failed), 1)
-        self.assertEqual(failed[0].recipient, "mainAgent")
-        self.assertEqual(failed[0].payload["task_id"], action.task_id)
-        self.assertEqual(failed[0].payload["attempt"], 1)
-        self.assertTrue(any(item["field"] == "contract" for item in failed[0].payload["violations"]))
-        # The task is still open and nothing moved.
-        state = self._state()
-        self.assertIn(action.task_id, state["pending_actions"])
-        self.assertEqual(state["stage"], "ALIGN_CONTRACT")
-
-    def test_the_same_task_id_can_be_answered_again_after_a_fix(self):
-        action = self._action()
-        self._answer({"output": {}}, action)
-        outbound = self._answer({"output": {"contract": CONTRACT}}, action)
-        self.assertFalse([item for item in outbound if item.message_type == "subagent.task.failed"])
-        state = self._state()
-        self.assertEqual(state["stage"], "EVAL_INIT")
-        self.assertNotIn(action.task_id, state["pending_actions"])
-        self.assertNotIn(action.task_id, state["pending_specs"])
-
-    def test_a_replayed_bad_answer_returns_the_same_failure(self):
-        action = self._action()
-        first = self._answer({"output": {}}, action)
-        replay = self._answer({"output": {}}, action)
-        # A new message id means a new attempt; the old one is replayed from the state.
-        self.assertEqual(len(first), len(replay))
-        self.assertEqual(first[0].message_type, replay[0].message_type)
-
-    def test_running_out_of_attempts_fails_the_step_with_its_real_impact(self):
-        action = self._action()
-        for _ in range(3):
-            outbound = self._answer({"output": {}}, action)
-        incidents = [item for item in outbound if item.message_type == "workflow.incident"]
-        self.assertTrue(any(item.payload["action"] == "spec_rejected" for item in incidents))
-        state = self._state()
-        self.assertEqual(state["status"], "FAILED")
-        self.assertEqual(state["pending_actions"], {})
-
-    def test_shadow_mode_records_the_violation_and_keeps_the_engines_own_guards(self):
-        engine = FlowEngine(runs_root=self.base / "runs2", clock=lambda: self.now, step_spec_mode=steps.SHADOW)
-        engine.create_and_start(run_id="run-2", workdir=str(self.workdir))
-        state = engine.get_state("run-2")
-        action = MessageEnvelope.from_dict(next(iter(state["pending_actions"].values())))
-        # Shadow only softens the contract layer; the engine's own guard still refuses an
-        # empty contract, and the violation is on record either way.
-        with self.assertRaises(ProtocolError):
-            engine.handle(
-                MessageEnvelope.completion(
-                    action, actor=action.recipient, status=MessageStatus.SUCCEEDED, payload={"output": {}}
-                )
-            )
-        records = IncidentLog(self.base / "runs2" / "run-2" / "incidents.jsonl").read()
-        self.assertTrue(any(item["error_type"] == "StepSpecViolation" for item in records))
-        self.assertEqual(engine.get_state("run-2")["stage"], "ALIGN_CONTRACT")
-
-    def test_a_command_that_breaks_its_contract_is_rejected(self):
-        with self.assertRaises(ProtocolError):
-            self._command("experiments.abort", {"exp_ids": []})
-        with self.assertRaises(ProtocolError):
-            self._command("experience.review", {"experience_ids": ["a"], "decision": "maybe"}, key="k2")
-        with self.assertRaises(ProtocolError):
-            self._command("experience.review", {"experience_ids": ["a"], "decision": "edit"}, key="k3")
-
-    def test_an_agent_task_that_never_answers_does_not_hang_the_run(self):
-        self.now += 4_000.0
-        outbound = self._command("workflow.wake", {}, key="wake-1")
-        incidents = [item for item in outbound if item.message_type == "workflow.incident"]
-        self.assertTrue(any(item.payload["error_type"] == "AgentTimeout" for item in incidents))
-        state = self._state()
-        self.assertEqual(state["status"], "FAILED")
-        self.assertEqual(state["pending_actions"], {})
-        self.assertEqual(state["pending_specs"], {})
-
-    def test_a_module_reply_with_a_hole_is_reported_but_never_blocks(self):
-        self._answer({"output": {"contract": CONTRACT}})
-        self._answer({"output": {"ready": True, "eval_env_file": "/tmp/env.yaml"}})
-        state = self._state()
-        token, tag = next(iter(state["pending_modules"].items()))
-        request = MessageEnvelope.from_dict(tag["request"])
-        self.assertEqual(request.message_type, "resource.update")
-        outbound = self.engine.handle(
-            MessageEnvelope(
-                kind=MessageKind.EVENT,
-                message_type="resource.result",
-                run_id="run-1",
-                actor="resource",
-                recipient="workflow",
-                payload={"call_id": token, "machines": [{"name": "node-1", "usable": 2}]},
-            )
-        )
-        incidents = [item for item in outbound if item.message_type == "workflow.incident"]
-        self.assertTrue(any(item.payload["error_type"] == "StepSpecViolation" for item in incidents))
-        # The flow went on: the baseline work item was created and asked for cards.
-        self.assertIn("exp0", self._state()["experiments"])
-        self.assertTrue([item for item in outbound if item.message_type == "resource.apply"])
-
-    def test_the_engine_checks_what_it_sends_itself(self):
-        # `align_contract` is issued by the engine, so its own payload must satisfy the spec.
-        action = self._action()
-        spec = steps.agent_spec("align_contract")
-        self.assertEqual(steps.check_agent_inputs(spec, action.payload), [])
-
-    def test_step_definitions_are_read_only_at_runtime(self):
-        # There is no command that could register or change a definition.
-        with self.assertRaises(ProtocolError):
-            self._command("steps.register", {"step_id": "x"}, key="k4")
-        self.assertEqual(len(steps.REGISTRY), 28)
 
 
 if __name__ == "__main__":

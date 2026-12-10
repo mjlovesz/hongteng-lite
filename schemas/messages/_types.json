@@ -1,0 +1,32 @@
+{
+  "experiment_card": {
+    "title"               : {"type": "str", "required": true, "allow_empty": false, "description": "实验标题"},
+    "cards"               : {"type": "int", "required": true, "description": "申请卡数（正整数，可多卡/跨机）"},
+    "rationale"           : {"type": "str", "required": true, "allow_empty": false, "description": "前因后果：针对哪个瓶颈、证据、改动范围"},
+    "expected_gain"       : {"type": "str", "required": true, "allow_empty": false, "description": "预期单卡 QPS 收益与风险"},
+    "may_affect_accuracy" : {"type": "bool", "required": true, "description": "为 true 时最终测试必须带精度"},
+    "baseline_exp_id"     : {"type": "str", "required": false, "description": "缺省为当前 main 对应的实验"},
+    "branch_from"         : {"type": "str", "required": false, "description": "分支起点：main（默认）或被舍弃特性的标签/分支"},
+    "card_file"           : {"type": "path", "required": false, "description": "卡片正文：改动范围、验证口径、回滚方案"}
+  },
+  "final_record": {
+    "exp_id"      : {"type": "str", "required": false},
+    "endpoint"    : {"type": "str", "required": false},
+    "device_count": {"type": "int", "required": false, "nullable": true},
+    "scenario"    : {"type": "dict", "required": false},
+    "concurrencies": {"type": "list[int]", "required": false},
+    "complete"    : {"type": "bool", "required": false, "description": "false 表示记录有洞，engine 会转成 degraded 事件"},
+    "problems"    : {"type": "list[str]", "required": false},
+    "points"      : {"type": "list[dict]", "required": false, "description": "每个并发点的 runs 与 qps_per_card"},
+    "accuracy"    : {"type": "dict", "required": false, "nullable": true},
+    "record_file" : {"type": "path", "required": false}
+  },
+  "allocation": {
+    "alloc_id" : {"type": "str", "required": true, "allow_empty": false},
+    "cards"    : {"type": "dict", "required": false, "description": "机器 → 卡号列表"},
+    "ports"    : {"type": "dict", "required": false, "description": "机器 → 端口列表"},
+    "contiguous": {"type": "bool", "required": false},
+    "split"    : {"type": "bool", "required": false},
+    "card_count": {"type": "int", "required": false}
+  }
+}

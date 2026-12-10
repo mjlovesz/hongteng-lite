@@ -1,0 +1,36 @@
+{
+  "id": "eval.prof",
+  "kind": "module_call",
+  "message_type": "eval.prof",
+  "reply_type": "eval.result",
+  "objective": "采集 prof（single / multi）",
+  "to": "eval_module",
+  "inputs": {
+    "workdir"    : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "endpoint"   : {"type": "str", "required": true},
+    "exp_dir"    : {"type": "path", "required": true},
+    "concurrency": {"type": "int", "required": true},
+    "isl"        : {"type": "int", "required": false, "nullable": true},
+    "osl"        : {"type": "int", "required": false, "nullable": true},
+    "apc"        : {"type": "number", "required": false, "nullable": true},
+    "label"      : {"type": "enum", "required": true, "enum": ["single", "multi"]},
+    "ttft_ms"    : {"type": "number", "required": false, "nullable": true, "description": "可选：前一次测试的平均 ttft，用来估 step；不给则 eval 按 exp_dir 找这个实验的最终测试记录取平均值"},
+    "tpot_ms"    : {"type": "number", "required": false, "nullable": true, "description": "可选：前一次测试的平均 tpot，同上"},
+    "prof_steps" : {"type": "int", "required": false, "nullable": true, "description": "可选：直接指定步数（1 步 prefill + decode），优先于估算"},
+    "warmup_runs": {"type": "int", "required": false, "description": "可选：采 prof 前丢弃的 warmup 次数，默认 eval_env.defaults.warmup_runs，至少 1"},
+    "dry_run"    : {"type": "bool", "required": false}
+  },
+  "outputs": {
+    "concurrency" : {"type": "int", "required": true, "description": "实际采集的并发"},
+    "prof_dir"    : {"type": "path", "required": true},
+    "hostprof_dir": {"type": "path", "required": true},
+    "parse_dir"   : {"type": "path", "required": true},
+    "prof_steps"  : {"type": "int", "required": false, "description": "实际采的步数（1 步 prefill + decode）"},
+    "ttft_ms"     : {"type": "number", "required": false, "nullable": true, "description": "估 step 用的平均 ttft"},
+    "tpot_ms"     : {"type": "number", "required": false, "nullable": true, "description": "估 step 用的平均 tpot"},
+    "steps_source": {"type": "enum", "required": false, "enum": ["given", "final_record", "default"], "description": "step 的依据：调用方给、最终测试记录、兜底默认值"},
+    "parse_ok"    : {"type": "bool", "required": false, "nullable": true, "description": "解析成功且关键产物齐全；没解析或解析失败为 null"},
+    "warnings"    : {"type": "list[str]", "required": false}
+  },
+  "writes": {"prof_dir": "work.profiles[label].prof_dir", "hostprof_dir": "work.profiles[label].hostprof_dir"}
+}

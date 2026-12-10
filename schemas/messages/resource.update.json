@@ -1,0 +1,21 @@
+{
+  "id": "resource.update",
+  "kind": "module_call",
+  "message_type": "resource.update",
+  "reply_type": "resource.result",
+  "objective": "初始化或替换资源池",
+  "to": "resource_module",
+  "inputs": {
+    "workdir" : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "machines": {"type": "list[dict]", "required": true, "allow_empty": false, "description": "机器与可用卡"},
+    "ports"   : {"type": "dict", "required": false, "nullable": true, "description": "端口范围 {start, end}"}
+  },
+  "outputs": {
+    "machines"       : {"type": "list[dict]", "required": true},
+    "capacity"       : {"type": "int", "required": true, "description": "资源池总卡数"},
+    "revoked"        : {"type": "list[dict]", "required": false, "description": "被回收的分配"},
+    "denied_requests": {"type": "list[dict]", "required": false, "description": "已不可能满足的排队申请"},
+    "warnings"       : {"type": "list[str]", "required": false}
+  },
+  "writes": {"machines": "state.pool.machines", "capacity": "state.pool.capacity"}
+}

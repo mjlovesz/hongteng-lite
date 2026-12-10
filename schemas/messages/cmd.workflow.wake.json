@@ -1,0 +1,7 @@
+{
+  "id": "cmd.workflow.wake",
+  "kind": "command",
+  "message_type": "workflow.wake",
+  "objective": "driver 的心跳：只跑正常推进",
+  "to": "workflow"
+}

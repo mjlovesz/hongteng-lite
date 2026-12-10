@@ -1,0 +1,23 @@
+{
+  "id": "event.experience.review.requested",
+  "kind": "event",
+  "message_type": "experience.review.requested",
+  "objective": "请人评审未评的经验；窗口超时则条目只在项目内可用，永不提升到共享库",
+  "to": "coordinator",
+  "inputs": {
+    "review_id"         : {"type": "str", "required": true, "description": "这轮人评的编号，裁决时带上"},
+    "exp_ids"           : {"type": "list[str]", "required": true, "description": "待人评的经验条目"},
+    "window_seconds"    : {"type": "number", "required": true, "description": "人评窗口多长"},
+    "deadline_at"       : {"type": "str", "required": true, "description": "窗口截止时间（ISO 8601）"},
+    "summary"           : {"type": "dict", "required": true, "nullable": true, "description": "评审包摘要"},
+    "retire_suggestions": {"type": "list[dict]", "required": true, "nullable": true, "description": "退休建议"},
+    "duplicates"        : {"type": "list[dict]", "required": true, "nullable": true, "description": "重复候选"},
+    "conflicts"         : {"type": "list[dict]", "required": true, "nullable": true, "description": "冲突候选"},
+    "metrics"           : {"type": "dict", "required": true, "nullable": true, "description": "四个指标的快照"},
+    "library"           : {"type": "dict", "required": true, "nullable": true, "description": "共享库现状"},
+    "detail_path"       : {"type": "str", "required": true, "nullable": true, "description": "完整评审包的落盘路径"},
+    "trigger"           : {"type": "dict", "required": true, "nullable": true, "description": "触发来源：experiment / human"},
+    "how_to_decide"     : {"type": "dict", "required": true, "description": "怎么裁决：发给谁、什么命令、带什么 payload"},
+    "note"              : {"type": "str", "required": true, "description": "超时后的处理说明"}
+  }
+}

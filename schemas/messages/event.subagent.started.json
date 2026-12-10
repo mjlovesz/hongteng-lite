@@ -1,0 +1,7 @@
+{
+  "id": "event.subagent.started",
+  "kind": "event",
+  "message_type": "subagent.started",
+  "objective": "协调者告知某个任务已经开始执行（payload 为空，按 task_id 认领）",
+  "to": "workflow"
+}

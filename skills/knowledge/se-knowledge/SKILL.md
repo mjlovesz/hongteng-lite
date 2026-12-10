@@ -1,6 +1,6 @@
 ---
 name: rsi-se-knowledge
-description: SE 知识库（知识）。分析与调优的入口：基础调优 skills 怎么找、历史调优/执行经验怎么加载、测试记录与 prof 怎么读、判定规则与门槛字段、增量分析原则。被立项对齐、分析与出卡、开发实验、复盘等事务技能加载。
+description: SE 知识库（知识）。分析与调优的入口：基础调优 skills 怎么找、历史调优/执行经验怎么加载、测试记录与 prof 怎么读、判定规则与门槛字段、增量分析原则、第一步诊断方法、从诊断升成 Plan 的技能库。被立项对齐、分析与出卡、开发实验、复盘等事务技能加载。
 ---
 
 # SE 知识库（知识）
@@ -46,3 +46,25 @@ description: SE 知识库（知识）。分析与调优的入口：基础调优 
 ## 5. 增量分析原则
 
 第 2 轮及以后，对照上一轮分析报告只做**变化部分**的分析：模型结构/并行配置变了吗、prof 的主瓶颈有没有转移、上一轮结论哪些被证伪。不要每轮从头重做全量分析。
+
+## 6. 从诊断升成 Plan：技能库
+
+**正文**：`skills/knowledge/se-knowledge/plan-skill-library.md`（`doc_id: hongteng-plan-skill-library`，v0.1）—— 15 张技能卡（`OPT-01` ~ `OPT-15`）。输入是诊断产出的 `Signature` / `Diagnosis` 加上契约与范围，输出是 `PlanCandidate[]`（候选，不是决定）。它不是流程，也不是诊断方法：诊断只交 `Signature` / `Diagnosis`，挑哪张卡是这里的事。
+
+| 在哪一步 | 怎么用 |
+|---|---|
+| `plan-round` 提优化点、排序 | 拿诊断的 `Signature` / `Diagnosis` 按卡的 `when.signals` / `when.signature` / `when.scope` 匹配，命中的就是候选 |
+| `review-round` 出下一轮卡 | 同上；`history` 里已证伪的方向对应卡的 `status` / `boundary`，不再当候选 |
+| `develop-experiment` 动手前 | 读这张卡的 `plan`（surface、最小改动、guards、fallback）与 `boundary` |
+
+- 字段含义见正文第 1 节；候选必须落在契约 `optimization` 允许的 `surface` 里。
+- 卡上的 `conflicts` 不能叠进同一个实验，否则无法归因。
+- `equivalence` 不是 `bit_exact` 的卡，正文逐张写明了要给什么（输出比对、反例窗口、人审），照做；`status` / `expect.evidence` 说明了这张卡是验证过还是假设，引用时如实带上。
+
+## 7. 第一步：诊断方法
+
+**正文**：`skills/knowledge/se-knowledge/diagnosis-method.md`（`doc_id: hongteng-diagnosis-method`，v0.2）—— 从 profiling 到 `Signature` / `Diagnosis`：场景确认 → 计数对账（先做）→ 全局利用与重叠 → 算子 roofline → 八类发现模式 → 生成 `Signature` → 生成 `Diagnosis`。它只回答"哪里慢、为什么慢、有多确定"，不回答"改什么"；第 6 节技能库的输入就是这里的 `Signature` / `Diagnosis`。
+
+读正文时按本项目的口径：
+- P/D 口径（P 的 forward 窗口、D 的 step marker 等）只在 PD 分离时需要；没有 PD 分离就不分析这部分，正文里"缺 P/D 口径降置信度"的规则也不适用。
+- CANN 版本默认取镜像里的，除非特别指定。

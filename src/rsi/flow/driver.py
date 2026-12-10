@@ -2,7 +2,10 @@
 
 职责范围（只管“叫醒”和“巡视”，不管流程内容）：
 - 管：定时看 workflow 邮箱——有未读就发一条 `workflow.wake` 让 handler 去处理；
-  有实验在排队时定期叫醒 workflow 去轮询资源池；人评窗口到期时叫醒它收尾。
+  有实验在排队时定期叫醒 workflow 去轮询资源池；人评窗口到期时叫醒它收尾；
+  有等待过了期限（模块没回音、agent 没回执、收场的任务没回音）也叫醒它，让它自己到期判定。
+- 管：模块的 worker 死了（邮箱里有信、却没有人持着它的锁）就重新拉起一个，并告诉协调者；
+  同一条消息拉了几次还在，就不再拉，告诉人来看。
 - 管：把 worker 写下的异常、死信、坏掉的 run 状态转成 `workflow.incident` 告诉协调者，
   让用户不必去翻日志才知道出了事。
 - 不管：不读不改 run 的状态内容，不替 workflow 推进任何步骤，不判定异常属于哪一类。
@@ -17,16 +20,26 @@ from __future__ import annotations
 import json
 import os
 import time
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from ..incident import BYPASS, FATAL, RETRYABLE, Incident, IncidentLog
 from ..mailbox import FileMailbox
 from ..messages import MessageEnvelope, MessageKind, new_id
-from ..post_send import DeliveryError, MessageBus
+from ..post_send import MessageBus, PostSendError, PostSendRegistry, worker_is_active
 
 DRIVER_ACTOR = "driver"
 DEFAULT_COORDINATOR = "mainAgent"
+WORKFLOW_MAILBOX = "workflow"
+# Mail younger than this with no worker on its mailbox is only a worker that is still starting.
+STALLED_MAIL_SECONDS = 15.0
+# A worker that dies at once every time it is started must not come back as an incident every round.
+RESTART_COOLDOWN_SECONDS = 60.0
+# Nor forever: while the same message stays at the head of a mailbox, the patrol starts at most this
+# many workers for it. A module that cannot take one step needs a person, not a worker every minute.
+RESTARTS_PER_MESSAGE = 3
 # Environment variable through which the msg core tells child workers which mailboxes are
 # already being processed. The driver is not a worker: it must always be allowed to start one.
 _ACTIVE_RECIPIENTS_ENV = "RSI_ACTIVE_RECIPIENTS"
@@ -61,14 +74,18 @@ def unreadable_run_ids(runs_root: str | Path) -> list[str]:
 
 
 def active_run_ids(runs_root: str | Path) -> list[str]:
-    """Runs that are still ACTIVE (not yet stopped or failed)."""
+    """Runs that are not over yet: ACTIVE, or STOPPING while its experiments wind down.
+
+    A stopping run still waits for replies (wrap-up tasks, cards given back), and those need the
+    knock as much as an active run's do — without it the run would never reach STOPPED / FAILED.
+    """
     root = Path(runs_root)
     if not root.exists():
         return []
     found = []
     for run_dir in sorted(root.iterdir()):
         state = _load_state(root, run_dir.name) if run_dir.is_dir() else None
-        if state and state.get("status") == "ACTIVE":
+        if state and state.get("status") in ("ACTIVE", "STOPPING"):
             found.append(run_dir.name)
     return found
 
@@ -80,6 +97,30 @@ def queued_run_ids(runs_root: str | Path) -> list[str]:
         state = _load_state(Path(runs_root), run_id) or {}
         experiments = state.get("experiments") or {}
         if any(item.get("step") == "queued" for item in experiments.values()):
+            found.append(run_id)
+    return found
+
+
+def overdue_run_ids(runs_root: str | Path, *, now: float | None = None) -> list[str]:
+    """Runs that are not over yet and have a wait whose deadline has passed.
+
+    A deadline is only ever checked when the workflow handles a message. With nothing else going
+    on — a module worker that died, an agent that never answers — nothing makes it run, and the
+    run would sit on an expired wait forever. The knock is what makes the workflow declare it.
+    """
+    root = Path(runs_root)
+    if not root.exists():
+        return []
+    moment = time.time() if now is None else float(now)
+    found = []
+    for run_id in active_run_ids(root):
+        waits = (_load_state(root, run_id) or {}).get("waits") or {}
+        if any(
+            isinstance(wait, dict)
+            and wait.get("state") == "pending"
+            and 0.0 < float(wait.get("deadline") or 0.0) <= moment
+            for wait in waits.values()
+        ):
             found.append(run_id)
     return found
 
@@ -107,6 +148,135 @@ def review_due_run_ids(runs_root: str | Path, *, now: float | None = None) -> li
         ):
             found.append(run_dir.name)
     return found
+
+
+def _mail_age(message: MessageEnvelope, now: float) -> float:
+    try:
+        return now - datetime.fromisoformat(message.created_at).timestamp()
+    except (TypeError, ValueError):
+        return float("inf")  # unknown when it arrived: old enough to be looked at
+
+
+def stalled_mailboxes(
+    mailbox: FileMailbox,
+    handlers_file: str | Path,
+    *,
+    stale: float | None = None,
+    now: float | None = None,
+) -> list[tuple[str, MessageEnvelope]]:
+    """Registered module mailboxes whose oldest message has been waiting with nobody working on it.
+
+    A worker that was killed leaves its mail where it is, and nothing starts another one — only a
+    new send to that mailbox would. A worker holds its mailbox's lock while it works, so a lock that
+    is free says there is none; mail that only just arrived is left alone, its worker may still be
+    starting.
+    """
+    stale = STALLED_MAIL_SECONDS if stale is None else stale
+    moment = time.time() if now is None else float(now)
+    found = []
+    for recipient in sorted(PostSendRegistry.from_file(handlers_file).items()):
+        if recipient == WORKFLOW_MAILBOX or not (mailbox.root / recipient).is_dir():
+            continue  # the workflow's worker is started by the knock; a mailbox nobody wrote to has none
+        try:
+            waiting = mailbox.peek(recipient, limit=1)
+        except Exception:  # noqa: BLE001 - a broken mailbox must not stop the patrol
+            continue
+        if waiting and _mail_age(waiting[0], moment) >= stale and not worker_is_active(mailbox, recipient):
+            found.append((recipient, waiting[0]))
+    return found
+
+
+@dataclass
+class _Restarts:
+    """What one driver remembers of the workers it started for a mailbox. In memory only: a driver
+    that is started again simply counts again."""
+
+    at: float = float("-inf")  # when a worker was last started for this mailbox
+    head: str = ""  # the message that was at the head of the mailbox then
+    tries: int = 0  # how many workers were started while that message stayed at the head
+    given_up: bool = False  # whether the user was told that the patrol stops starting workers
+
+
+def _call_of(message: MessageEnvelope) -> str | None:
+    return str(message.payload.get("call_id") or "") or None if isinstance(message.payload, dict) else None
+
+
+def restart_dead_workers(
+    bus: MessageBus,
+    mailbox: FileMailbox,
+    handlers_file: str | Path,
+    runs_root: str | Path,
+    *,
+    stale: float | None = None,
+    now: float | None = None,
+    memory: dict[str, _Restarts] | None = None,
+) -> list[str]:
+    """Start a worker for every module mailbox whose worker died with mail still in it, and say so.
+
+    Without this, whatever waits for that mail — an experiment's final test, for one — is answered
+    only when somebody else writes to that mailbox, or when its deadline runs out (an hour, for eval).
+
+    `memory` is where the driver keeps what it did per mailbox. The same mailbox gets a new worker at
+    most every `RESTART_COOLDOWN_SECONDS`, and at most `RESTARTS_PER_MESSAGE` times while the same
+    message stays at the head of it. After that the user is told once that the patrol gives up on
+    that message: a module that cannot take one step is not helped by starting it again.
+    """
+    moment = time.time() if now is None else float(now)
+    restarted = []
+    for recipient, head in stalled_mailboxes(mailbox, handlers_file, stale=stale, now=moment):
+        seen = memory.setdefault(recipient, _Restarts()) if memory is not None else _Restarts()
+        if moment - seen.at < RESTART_COOLDOWN_SECONDS:
+            continue
+        if seen.head == head.message_id:
+            if seen.tries >= RESTARTS_PER_MESSAGE:
+                if not seen.given_up:
+                    seen.given_up = True
+                    report(bus, _worker_that_never_came_back(recipient, head, seen.tries), _coordinator(runs_root, head.run_id))
+                continue
+            seen.tries += 1
+        else:
+            seen.head, seen.tries, seen.given_up = head.message_id, 1, False
+        if not bus.start_worker(recipient):
+            continue
+        seen.at = moment
+        run_id = str(head.run_id or "") or None
+        report(
+            bus,
+            Incident(
+                severity=RETRYABLE,
+                source=recipient,
+                action="worker_restarted",
+                error=f"{recipient} 的 worker 不在了，邮箱里的消息没人处理",
+                error_type="DeadWorker",
+                impact="这些消息后面的调用都在排队，等它们的实验停在这一步",
+                next_step="无需操作：已经重新拉起一个 worker；反复出现请查这个模块的 handler.log",
+                run_id=run_id,
+                message_type=head.message_type,
+                call_id=_call_of(head),
+                attempt=seen.tries,
+                max_attempts=RESTARTS_PER_MESSAGE,
+            ),
+            _coordinator(runs_root, run_id),
+        )
+        restarted.append(recipient)
+    return restarted
+
+
+def _worker_that_never_came_back(recipient: str, head: MessageEnvelope, tries: int) -> Incident:
+    return Incident(
+        severity=FATAL,
+        source=recipient,
+        action="worker_stalled",
+        error=f"{recipient} 的 worker 拉起了 {tries} 次，邮箱里排头的消息还是没人处理",
+        error_type="DeadWorker",
+        impact=f"巡视不再为它拉起 worker；发给 {recipient} 的调用到期限会判失败",
+        next_step=f"需人工介入：查 {recipient} 的 handler.log；修好后这个邮箱一有新消息就会恢复",
+        run_id=str(head.run_id or "") or None,
+        message_type=head.message_type,
+        call_id=_call_of(head),
+        attempt=tries,
+        max_attempts=RESTARTS_PER_MESSAGE,
+    )
 
 
 def _coordinator(runs_root: str | Path, run_id: str | None) -> str:
@@ -267,7 +437,7 @@ def wake(bus: MessageBus, run_id: str, reason: str) -> None:
             payload={"reason": reason},
             idempotency_key=new_id("wake"),
             actor=DRIVER_ACTOR,
-            recipient="workflow",
+            recipient=WORKFLOW_MAILBOX,
         )
     )
 
@@ -284,25 +454,31 @@ def drive(
     os.environ.pop(_ACTIVE_RECIPIENTS_ENV, None)
     mailbox = FileMailbox(mailbox_root)
     handlers = Path(handlers_file)
+    restarts: dict[str, _Restarts] = {}
     while True:
         try:
             # A fresh bus each round: it reads its environment at construction.
             bus = MessageBus(mailbox, config_file=handlers)
             active = active_run_ids(runs_root)
-            if active and mailbox.unread_count("workflow"):
+            if active and mailbox.unread_count(WORKFLOW_MAILBOX):
                 for run_id in active:
                     wake(bus, run_id, "unread")
             else:
                 for run_id in queued_run_ids(runs_root):
                     wake(bus, run_id, "queue")
+            # Something has run out of time: only the workflow can declare it, so make it run.
+            for run_id in overdue_run_ids(runs_root):
+                wake(bus, run_id, "deadline")
             # Outer loop: an expired review window has to be handled even after the run ended.
             for run_id in review_due_run_ids(runs_root):
                 wake(bus, run_id, "review")
+            # A module worker that was killed leaves its mail waiting and nothing starts another one.
+            restart_dead_workers(bus, mailbox, handlers, runs_root, memory=restarts)
             # Anything that went wrong anywhere has to reach the user, not just a log file.
             forward_worker_incidents(bus, Path(mailbox_root), runs_root)
             report_broken_runs(bus, runs_root)
             report_dead_letters(bus, mailbox, runs_root)
-        except (DeliveryError, OSError, ValueError) as error:
+        except (PostSendError, OSError, ValueError) as error:
             print(f"[drive] {type(error).__name__}: {error}", flush=True)
             try:
                 IncidentLog(Path(mailbox_root) / "incidents.jsonl").append(

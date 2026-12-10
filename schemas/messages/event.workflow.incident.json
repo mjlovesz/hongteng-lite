@@ -1,0 +1,28 @@
+{
+  "id": "event.workflow.incident",
+  "kind": "event",
+  "message_type": "workflow.incident",
+  "objective": "告诉协调者出了什么事、影响什么、下一步该谁做什么",
+  "to": "coordinator",
+  "inputs": {
+    "incident_id" : {"type": "str", "required": true, "description": "事故编号，确认已阅时用它"},
+    "occurred_at" : {"type": "str", "required": true, "description": "发生时间（ISO 8601）"},
+    "severity"    : {"type": "enum", "required": true, "enum": ["fatal", "retryable", "bypass"], "description": "fatal 继续不了；retryable 正在自动重试；bypass 已绕过"},
+    "source"      : {"type": "str", "required": true, "description": "出问题的一方：模块名 / workflow / driver"},
+    "action"      : {"type": "str", "required": true, "description": "workflow 对它做了什么"},
+    "error"       : {"type": "str", "required": true, "description": "出了什么事"},
+    "error_type"  : {"type": "str", "required": true, "description": "错误的类别"},
+    "impact"      : {"type": "str", "required": true, "description": "对项目的影响"},
+    "next"        : {"type": "str", "required": true, "description": "下一步该谁做什么"},
+    "run_id"      : {"type": "str", "required": true, "nullable": true},
+    "exp_id"      : {"type": "str", "required": true, "nullable": true, "description": "涉及哪个实验"},
+    "stage"       : {"type": "str", "required": true, "nullable": true, "description": "run 当时所在的阶段"},
+    "step"        : {"type": "str", "required": true, "nullable": true, "description": "实验当时所在的步骤"},
+    "message_type": {"type": "str", "required": true, "nullable": true, "description": "涉及的消息类型"},
+    "call_id"     : {"type": "str", "required": true, "nullable": true, "description": "涉及的模块调用"},
+    "attempt"     : {"type": "int", "required": true, "nullable": true, "description": "第几次"},
+    "max_attempts": {"type": "int", "required": true, "nullable": true, "description": "最多几次"},
+    "detail"      : {"type": "dict", "required": true, "description": "细节"},
+    "handled"     : {"type": "bool", "required": true, "description": "用户是否已确认知悉"}
+  }
+}

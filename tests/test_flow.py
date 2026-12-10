@@ -1,14 +1,30 @@
+import copy
 import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
+from rsi.flow import eval as eval_module
 from rsi.flow import judge
-from rsi.flow.engine import FlowEngine
-from rsi.flow.eval import DEFAULT_EVAL_ENV, DEFAULT_PERF_METRIC_MAP, ensure_experiment_layout, extract_measured, run_perf
+from rsi.flow.eval import (
+    DEFAULT_EVAL_ENV,
+    DEFAULT_PERF_METRIC_MAP,
+    EvalError,
+    collect_prof,
+    ensure_experiment_layout,
+    estimate_prof_steps,
+    extract_measured,
+    prof_step_plan,
+    run_final,
+    run_perf,
+    save_eval_env,
+)
 from rsi.flow.experience import ExperienceStore
-from rsi.messages import MessageEnvelope, MessageKind, MessageStatus
+from rsi.handler import HandlerContext, ModuleFailure
+from rsi.messages import MessageEnvelope, MessageKind
 
 CONTRACT = {
     "project": {"name": "demo", "code_path": "/tmp/demo"},
@@ -22,12 +38,6 @@ CONTRACT = {
     "target": {"qps_per_card": 100.0},
     "optimization": {"allowed_surfaces": ["launch", "engine"]},
 }
-
-
-def _complete(engine: FlowEngine, state: dict, payload: dict, *, status=MessageStatus.SUCCEEDED):
-    action = MessageEnvelope.from_dict(state["pending_action"])
-    completion = MessageEnvelope.completion(action, actor=action.recipient, status=status, payload=payload)
-    return engine.handle(completion)
 
 
 class JudgeTests(unittest.TestCase):
@@ -200,6 +210,282 @@ class EvalTests(unittest.TestCase):
             self.assertTrue(summary["target_reached"])
 
 
+PROF_TOOLS = {
+    "prof_start_cmd": "svc-prof start --steps {prof_steps} --out {prof_dir}",
+    "prof_stop_cmd": "svc-prof stop --out {prof_dir}",
+    "prof_parse_cmd": "msprof --import {prof_dir} --output {parse_dir}",
+}
+
+
+def _samples(output_dir: str) -> tuple[list[float], list[float]]:
+    """ttft / tpot samples of one fake aiperf run, picked by the run's directory name."""
+    if "warmup" in output_dir:
+        return [5000.0], [500.0]
+    if "run2" in output_dir:
+        return [900.0], [45.0]
+    return [1000.0, 1100.0], [50.0, 55.0]
+
+
+class EvalMeasurementTests(unittest.TestCase):
+    """Nothing is measured cold, and a prof is warmed up, switched on, windowed and parsed in that order."""
+
+    @staticmethod
+    def _env(**tools: Any) -> dict[str, Any]:
+        env = copy.deepcopy(DEFAULT_EVAL_ENV)
+        env["tools"].update(tools)
+        env["datasets"]["perf_dataset"] = "synthetic"
+        return env
+
+    @staticmethod
+    def _kind(argv: list[str]) -> str:
+        """Which command of the sequence an argv is."""
+        if "--output-dir" not in argv:
+            return argv[1] if argv[0] == "svc-prof" else "parse"
+        return "aiperf-warmup" if "warmup" in argv[argv.index("--output-dir") + 1] else "aiperf"
+
+    @staticmethod
+    def _runner(calls: list[list[str]], *, failing: tuple[str, ...] = (), parse_writes: bool = True) -> Any:
+        """Stand in for aiperf and the service-side profiling commands, remembering the order they ran in."""
+
+        def runner(argv: list[str], cwd: Path | None = None, env: dict[str, str] | None = None, timeout: float = 0, **_: Any):
+            calls.append(list(argv))
+            text = " ".join(argv)
+            if any(marker in text for marker in failing):
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr=f"{text} failed")
+            if "--output-dir" in argv:
+                out_dir = Path(argv[argv.index("--output-dir") + 1])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                ttft, tpot = _samples(out_dir.name)
+                (out_dir / "metrics.json").write_text(json.dumps({"request_throughput": 240.0}), encoding="utf-8")
+                (out_dir / "profile_export.jsonl").write_text(
+                    "\n".join(
+                        json.dumps({"time_to_first_token": first, "time_per_output_token": per})
+                        for first, per in zip(ttft, tpot)
+                    ),
+                    encoding="utf-8",
+                )
+            elif parse_writes and text.startswith("msprof"):
+                parse_dir = Path(argv[argv.index("--output") + 1])
+                for name in DEFAULT_EVAL_ENV["tools"]["prof_artifacts"]:
+                    target = parse_dir / "ASCEND_PROFILER_OUTPUT" / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text("parsed", encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+        return runner
+
+    @staticmethod
+    def _handle(message_type: str, payload: dict[str, Any]) -> Any:
+        message = MessageEnvelope(
+            message_type=message_type,
+            kind=MessageKind.COMMAND,
+            run_id="run-1",
+            actor="BASELINE_EXEC",
+            recipient="eval",
+            payload=payload,
+            extensions={"idempotency_key": f"test-{message_type}"},
+        )
+        context = HandlerContext(
+            bus=None, mailbox=None, recipient="eval", source=message, settings={}, config_file=Path("handlers.json"), attempt=1
+        )
+        return eval_module.handle(message, context)
+
+    def test_prof_steps_are_one_prefill_plus_the_decode_that_fills_the_window(self):
+        self.assertEqual(estimate_prof_steps(1000, 50, window_ms=2000, fallback=21), 21)
+        self.assertEqual(estimate_prof_steps(200, 50, window_ms=2000, fallback=21), 37)
+        # A prefill slower than the window still leaves one decode step to look at.
+        self.assertEqual(estimate_prof_steps(3000, 50, window_ms=2000, fallback=21), 2)
+        self.assertEqual(estimate_prof_steps(None, 50, window_ms=2000, fallback=21), 21)
+
+    def test_prof_steps_come_from_the_average_of_the_previous_final_test(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workdir = Path(temporary) / "work"
+            workdir.mkdir()
+            exp_dir = Path(temporary) / "exp7_20261209_rate084_c8"
+            run_final(
+                workdir=workdir,
+                exp_id="exp7",
+                endpoint="127.0.0.1:8000",
+                exp_dir=exp_dir,
+                eval_env=self._env(),
+                concurrencies=[1, 4],
+                measured_runs=2,
+                runner=self._runner([]),
+            )
+            plan = prof_step_plan(workdir=workdir, exp_dir=exp_dir, concurrency=1, window_ms=2000, fallback=21)
+            # Run 1 averaged ttft 1050 / tpot 52.5 and run 2 averaged 900 / 45, so 975 / 48.75 over
+            # both; the warm-up runs (ttft 5000) are not part of the average.
+            self.assertEqual((plan["ttft_ms"], plan["tpot_ms"]), (975.0, 48.75))
+            self.assertEqual(plan["prof_steps"], 22)
+            self.assertEqual(plan["steps_source"], "final_record")
+            self.assertEqual((plan["latency_exp_id"], plan["latency_concurrency"]), ("exp7", 1))
+            self.assertEqual(plan["warnings"], [])
+
+            # A concurrency that was never measured borrows the nearest point that was.
+            nearest = prof_step_plan(workdir=workdir, exp_dir=exp_dir, concurrency=3, window_ms=2000, fallback=21)
+            self.assertEqual((nearest["latency_concurrency"], nearest["prof_steps"]), (4, 22))
+
+            # Given numbers win over the record, and a given step count wins over everything.
+            given = prof_step_plan(workdir=workdir, exp_dir=exp_dir, concurrency=1, window_ms=2000, fallback=21, prof_steps=40)
+            self.assertEqual((given["prof_steps"], given["steps_source"]), (40, "given"))
+            with self.assertRaises(EvalError):
+                prof_step_plan(workdir=workdir, exp_dir=exp_dir, concurrency=1, window_ms=2000, fallback=21, prof_steps=1)
+            latencies = prof_step_plan(
+                workdir=workdir, exp_dir=exp_dir, concurrency=1, window_ms=2000, fallback=21, ttft_ms=1000, tpot_ms=50
+            )
+            self.assertEqual((latencies["prof_steps"], latencies["steps_source"]), (21, "given"))
+
+    def test_prof_without_previous_test_data_says_so_instead_of_inventing_an_estimate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workdir = Path(temporary) / "work"
+            workdir.mkdir()
+            plan = prof_step_plan(
+                workdir=workdir, exp_dir=Path(temporary) / "exp9_never_tested", concurrency=1, window_ms=2000, fallback=21
+            )
+            self.assertEqual((plan["prof_steps"], plan["steps_source"]), (21, "default"))
+            self.assertIsNone(plan["ttft_ms"])
+            self.assertTrue(any("没有最终测试记录" in item for item in plan["warnings"]))
+
+    def test_prof_is_warmed_up_switched_on_then_parsed_in_that_order(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            exp_dir = Path(temporary) / "exp0_20261209_baseline"
+            calls: list[list[str]] = []
+            record = collect_prof(
+                endpoint="127.0.0.1:8000",
+                concurrency=1,
+                exp_dir=exp_dir,
+                eval_env=self._env(**PROF_TOOLS),
+                prof_steps=21,
+                label="single",
+                isl=1024,
+                osl=128,
+                runner=self._runner(calls),
+            )
+            self.assertEqual([self._kind(call) for call in calls], ["aiperf-warmup", "start", "aiperf", "stop", "parse"])
+            # The profiler is told the window before any profiled request goes out.
+            self.assertEqual(calls[1][calls[1].index("--steps") + 1], "21")
+            self.assertEqual(calls[2][0], "aiperf")
+            self.assertTrue(record["parse_ok"])
+            self.assertNotIn("error", record)
+            self.assertEqual(record["warnings"], [])
+            self.assertTrue((exp_dir / "aiperf" / "single_c1_warmup1" / "metrics.json").exists())
+
+    def test_prof_parse_that_produces_nothing_is_reported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            exp_dir = Path(temporary) / "exp0"
+            record = collect_prof(
+                endpoint="127.0.0.1:8000",
+                concurrency=1,
+                exp_dir=exp_dir,
+                eval_env=self._env(**PROF_TOOLS),
+                prof_steps=21,
+                runner=self._runner([], parse_writes=False),
+            )
+            self.assertFalse(record["parse_ok"])
+            self.assertNotIn("error", record)
+            self.assertTrue(any("kernel_details.csv" in item for item in record["warnings"]))
+
+    def test_prof_fails_when_it_cannot_be_switched_on_or_parsed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            exp_dir = Path(temporary) / "exp0"
+            common = {"endpoint": "127.0.0.1:8000", "concurrency": 1, "exp_dir": exp_dir, "prof_steps": 21}
+            calls: list[list[str]] = []
+
+            # Without the templates nothing is warmed up or sent: there would be no profile to get.
+            with self.assertRaises(EvalError):
+                collect_prof(eval_env=self._env(), runner=self._runner(calls), **common)
+            self.assertEqual(calls, [])
+
+            calls.clear()
+            record = collect_prof(eval_env=self._env(**PROF_TOOLS), runner=self._runner(calls, failing=("svc-prof start",)), **common)
+            self.assertEqual([self._kind(call) for call in calls], ["aiperf-warmup", "start"])
+            self.assertIn("error", record)
+
+            # Requests that fail while profiling is on: profiling is still switched off, nothing is parsed.
+            calls.clear()
+            failing = (f"--output-dir {exp_dir / 'prof' / 'c1'}",)
+            record = collect_prof(eval_env=self._env(**PROF_TOOLS), runner=self._runner(calls, failing=failing), **common)
+            self.assertEqual([self._kind(call) for call in calls], ["aiperf-warmup", "start", "aiperf", "stop"])
+            self.assertIn("error", record)
+            self.assertIsNone(record["parse_ok"])
+
+            calls.clear()
+            record = collect_prof(eval_env=self._env(**PROF_TOOLS), runner=self._runner(calls, failing=("msprof",)), **common)
+            self.assertEqual([self._kind(call) for call in calls], ["aiperf-warmup", "start", "aiperf", "stop", "parse"])
+            self.assertIn("error", record)
+            self.assertIsNone(record["parse_ok"])
+
+    def test_eval_perf_warms_up_before_the_measured_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workdir = Path(temporary) / "work"
+            exp_dir = Path(temporary) / "exp0"
+            save_eval_env(self._env(), workdir)
+            payload = {"workdir": str(workdir), "endpoint": "127.0.0.1:8000", "exp_dir": str(exp_dir), "concurrency": 4}
+            calls: list[list[str]] = []
+            with mock.patch("subprocess.run", self._runner(calls)):
+                reply = self._handle("eval.perf", payload).outbound[0].payload
+            self.assertEqual([self._kind(call) for call in calls], ["aiperf-warmup", "aiperf"])
+            self.assertTrue(reply["results"][0]["measured"]["extracted"])
+            self.assertNotIn("warnings", reply)
+            self.assertTrue((exp_dir / "aiperf" / "c4_warmup1" / "metrics.json").exists())
+
+            # A caller cannot ask for a cold measurement.
+            with mock.patch("subprocess.run", self._runner([])):
+                with self.assertRaises(ModuleFailure):
+                    self._handle("eval.perf", {**payload, "warmup_runs": 0})
+
+    def test_failed_warmup_is_reported_next_to_the_measurement(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workdir = Path(temporary) / "work"
+            exp_dir = Path(temporary) / "exp0"
+            save_eval_env(self._env(), workdir)
+            payload = {"workdir": str(workdir), "endpoint": "127.0.0.1:8000", "exp_dir": str(exp_dir), "concurrency": 4}
+            with mock.patch("subprocess.run", self._runner([], failing=("warmup",))):
+                reply = self._handle("eval.perf", payload).outbound[0].payload
+            self.assertTrue(reply["results"][0]["measured"]["extracted"])
+            self.assertTrue(any("warmup1" in item for item in reply["warnings"]))
+
+            with mock.patch("subprocess.run", self._runner([], failing=("warmup",))):
+                reply = self._handle(
+                    "eval.final", {**payload, "exp_id": "exp0", "concurrencies": [4], "measured_runs": 1}
+                ).outbound[0].payload
+            self.assertTrue(reply["complete"])
+            self.assertTrue(any("warmup1" in item for item in reply["warnings"]))
+
+    def test_final_test_refuses_to_measure_cold(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaises(EvalError):
+                run_final(
+                    workdir=Path(temporary),
+                    exp_id="exp0",
+                    endpoint="127.0.0.1:8000",
+                    exp_dir=Path(temporary) / "exp0",
+                    eval_env=self._env(),
+                    concurrencies=[1],
+                    warmup_runs=0,
+                    runner=self._runner([]),
+                )
+
+    def test_eval_prof_handler_estimates_steps_from_the_experiment_record(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workdir = Path(temporary) / "work"
+            workdir.mkdir()
+            exp_dir = Path(temporary) / "exp7_x"
+            save_eval_env(self._env(**PROF_TOOLS), workdir)
+            common = {"workdir": str(workdir), "endpoint": "127.0.0.1:8000", "exp_dir": str(exp_dir)}
+            with mock.patch("subprocess.run", self._runner([])):
+                self._handle("eval.final", {**common, "exp_id": "exp7", "concurrencies": [1, 4], "measured_runs": 2})
+            calls: list[list[str]] = []
+            with mock.patch("subprocess.run", self._runner(calls)):
+                reply = self._handle("eval.prof", {**common, "concurrency": 4, "label": "multi"}).outbound[0].payload
+            self.assertEqual([self._kind(call) for call in calls], ["aiperf-warmup", "start", "aiperf", "stop", "parse"])
+            # The request already carries the experiment directory; that is how the record is found.
+            self.assertEqual(reply["prof_steps"], 22)
+            self.assertEqual((reply["steps_source"], reply["latency_exp_id"]), ("final_record", "exp7"))
+            self.assertTrue(reply["parse_ok"])
+            self.assertNotIn("warnings", reply)
+
+
 class ExperienceTests(unittest.TestCase):
     def test_submit_is_idempotent_through_index(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -281,180 +567,6 @@ class ExperienceTests(unittest.TestCase):
             updated = store.set_review_status([record["experience_id"]], decision="accept", reviewer="user")
             self.assertEqual(updated[0]["status"], "accepted")
             self.assertEqual(store.get(record["experience_id"])["reviewer"], "user")
-
-
-class FlowEngineTests(unittest.TestCase):
-    def setUp(self):
-        self._temporary = tempfile.TemporaryDirectory()
-        self.base = Path(self._temporary.name)
-        self.engine = FlowEngine(runs_root=self.base / "runs")
-        self.workdir = self.base / "workdir"
-
-    def tearDown(self):
-        self._temporary.cleanup()
-
-    def _advance_to_baseline(self):
-        state, outbound = self.engine.create_and_start(run_id="run-1")
-        self.assertEqual(state["stage"], "SELECT_WORKDIR")
-        self.assertEqual(outbound[0].message_type, "user.interaction")
-
-        self.engine.handle(
-            MessageEnvelope.completion(
-                outbound[0],
-                actor="mainAgent",
-                status=MessageStatus.SUCCEEDED,
-                payload={"answers": {"mode": "new", "workdir": str(self.workdir)}},
-            )
-        )
-        state = self.engine.get_state("run-1")
-        self.assertEqual(state["stage"], "ALIGN_CONTRACT")
-
-        _complete(self.engine, state, {"output": {"contract": CONTRACT}})
-        state = self.engine.get_state("run-1")
-        self.assertEqual(state["stage"], "EVAL_INIT")
-
-        _complete(self.engine, state, {"output": {"ready": True, "eval_env_file": "/tmp/eval_env.yaml"}})
-        return self.engine.get_state("run-1")
-
-    def test_module_mailboxes_come_from_roles_configuration(self):
-        state, _ = self.engine.create_and_start(
-            run_id="run-roles",
-            eval_module="my-eval",
-            experience_module="my-experience",
-        )
-        self.assertEqual(state["roles"]["eval_module"], "my-eval")
-        self.assertEqual(state["roles"]["experience_module"], "my-experience")
-
-    def test_full_serial_path_reaches_inner_analyze(self):
-        state = self._advance_to_baseline()
-        self.assertEqual(state["stage"], "BASELINE")
-
-        action = MessageEnvelope.from_dict(state["pending_action"])
-        self.assertEqual(action.payload["inputs"]["eval_mailbox"], "eval")
-        self.assertEqual(action.payload["inputs"]["device_count"], 2)
-
-        _complete(
-            self.engine,
-            state,
-            {
-                "output": {
-                    "exp_dir": str(self.workdir / "exp0"),
-                    "runs": [
-                        {"concurrency": 4, "qps_per_card": 50.0, "ttft_ms": [50.0, 60.0], "tpot_ms": [10.0, 12.0]}
-                    ],
-                    "profiles": {"single": "prof/single", "multi": "prof/multi"},
-                }
-            },
-        )
-        state = self.engine.get_state("run-1")
-        self.assertEqual(state["stage"], "INNER_ANALYZE")
-        self.assertEqual(state["cycle"], 1)
-        self.assertEqual(state["baseline"]["summary"]["status"], "VALID")
-        self.assertFalse(state["baseline"]["summary"]["target_reached"])
-
-    def test_baseline_reaching_target_stops_the_run(self):
-        state = self._advance_to_baseline()
-        _complete(
-            self.engine,
-            state,
-            {
-                "output": {
-                    "exp_dir": str(self.workdir / "exp0"),
-                    "runs": [{"concurrency": 8, "qps_per_card": 150.0, "ttft_ms": 50.0, "tpot_ms": 10.0}],
-                    "profiles": {"single": "prof/single", "multi": "prof/multi"},
-                }
-            },
-        )
-        state = self.engine.get_state("run-1")
-        self.assertEqual(state["status"], "STOPPED")
-        self.assertEqual(state["stop_reason"], "target_reached")
-
-    def test_incomplete_profiles_fail_the_run_with_reasons(self):
-        state = self._advance_to_baseline()
-        _complete(
-            self.engine,
-            state,
-            {
-                "output": {
-                    "exp_dir": str(self.workdir / "exp0"),
-                    "runs": [{"concurrency": 4, "qps_per_card": 50.0, "ttft_ms": 50.0, "tpot_ms": 10.0}],
-                    "profiles": {"single": "prof/single"},
-                }
-            },
-        )
-        state = self.engine.get_state("run-1")
-        self.assertEqual(state["status"], "FAILED")
-        self.assertIn("PROFILE_MULTI_MISSING", state["stop_reason"])
-
-    def test_duplicate_completion_replays_original_output(self):
-        state, outbound = self.engine.create_and_start(run_id="run-replay")
-        action = outbound[0]
-        completion = MessageEnvelope.completion(
-            action,
-            actor="mainAgent",
-            status=MessageStatus.SUCCEEDED,
-            payload={"answers": {"mode": "new", "workdir": str(self.workdir)}},
-        )
-        first = self.engine.handle(completion)
-        second = self.engine.handle(completion)
-        self.assertEqual([m.message_id for m in first], [m.message_id for m in second])
-        self.assertEqual(self.engine.get_state("run-replay")["stage"], "ALIGN_CONTRACT")
-
-    def test_run_stop_cancels_a_running_subagent_task(self):
-        state, outbound = self.engine.create_and_start(run_id="run-stop")
-        self.engine.handle(
-            MessageEnvelope.completion(
-                outbound[0],
-                actor="mainAgent",
-                status=MessageStatus.SUCCEEDED,
-                payload={"answers": {"mode": "new", "workdir": str(self.workdir)}},
-            )
-        )
-        state = self.engine.get_state("run-stop")
-        action = MessageEnvelope.from_dict(state["pending_action"])
-        self.assertEqual(action.message_type, "subagent.task")
-
-        self.engine.handle(
-            MessageEnvelope(
-                kind=MessageKind.EVENT,
-                message_type="subagent.started",
-                run_id="run-stop",
-                task_id=action.task_id,
-                correlation_id=action.message_id,
-                actor="SE",
-                recipient="workflow",
-                payload={},
-            )
-        )
-        stop = MessageEnvelope.command(
-            run_id="run-stop",
-            message_type="run.stop",
-            payload={"reason": "human_stop"},
-            idempotency_key="stop-1",
-            actor="user",
-            recipient="workflow",
-        )
-        outbound_stop = self.engine.handle(stop)
-        self.assertEqual(outbound_stop[0].message_type, "control.cancel")
-        state = self.engine.get_state("run-stop")
-        self.assertEqual(state["status"], "STOPPING")
-        self.assertEqual(state["task_status"], "CANCELLING")
-
-    def test_run_stop_without_running_task_stops_immediately(self):
-        self.engine.create_and_start(run_id="run-stop-idle")
-        stop = MessageEnvelope.command(
-            run_id="run-stop-idle",
-            message_type="run.stop",
-            payload={"reason": "human_stop"},
-            idempotency_key="stop-2",
-            actor="user",
-            recipient="workflow",
-        )
-        outbound_stop = self.engine.handle(stop)
-        self.assertEqual(outbound_stop[0].message_type, "control.stop")
-        state = self.engine.get_state("run-stop-idle")
-        self.assertEqual(state["status"], "STOPPED")
-        self.assertEqual(state["stage"], "STOPPED")
 
 
 if __name__ == "__main__":

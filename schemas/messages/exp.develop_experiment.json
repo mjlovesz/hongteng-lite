@@ -1,0 +1,42 @@
+{
+  "id": "exp.develop_experiment",
+  "kind": "agent_task",
+  "message_type": "subagent.task",
+  "operation": "develop_experiment",
+  "role": "experimenter",
+  "objective": "按实验卡开发并调试到可交付，回报就绪",
+  "to": "coordinator",
+  "output_type": "experiment.ready",
+  "interruptible": true,
+  "inputs": {
+    "workdir"           : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "exp_id"            : {"type": "str", "required": true},
+    "kind"              : {"type": "enum", "required": true, "enum": ["baseline", "cards", "merge"]},
+    "contract"          : {"type": "dict", "required": false, "description": "立项契约"},
+    "round"             : {"type": "int", "required": true},
+    "title"             : {"type": "str", "required": true},
+    "card"              : {"type": "dict", "required": false, "nullable": true},
+    "baseline"          : {"type": "dict", "required": false, "nullable": true},
+    "code_repo"         : {"type": "dict", "required": false, "nullable": true},
+    "exp_dir"           : {"type": "path", "required": true},
+    "branch"            : {"type": "str", "required": false, "nullable": true},
+    "worktree"          : {"type": "str", "required": false, "nullable": true},
+    "allocation"        : {"type": "dict", "required": false, "nullable": true},
+    "eval_mailbox"      : {"type": "str", "required": false, "description": "测试模块邮箱名"},
+    "experience_mailbox": {"type": "str", "required": false, "description": "经验模块邮箱名"},
+    "keep_agent_alive"  : {"type": "bool", "required": false, "description": "完成后是否保留实例"},
+    "citation"          : {"type": "dict", "required": false, "description": "引用声明要求：cited_experiences / failure_tags"}
+  },
+  "outputs": {
+    "exp_id"             : {"type": "str", "required": true, "description": "必须与任务里的 exp_id 一致"},
+    "endpoint"           : {"type": "str", "required": true, "allow_empty": false, "description": "被测服务地址"},
+    "extra_concurrencies": {"type": "list[int]", "required": false, "description": "基线之外额外要测的并发点"},
+    "notes"              : {"type": "str", "required": false, "description": "开发过程备注"},
+    "cited_experiences"  : {"type": "list[str]", "required": false, "description": "本步实际依据的经验 id；一条没用就给 []（缺失不阻塞流程）"},
+    "failure_tags"       : {"type": "list[str]", "required": false, "description": "本步踩到的坑，复用经验条目的 tag"}
+  },
+  "deadline_seconds": 14400.0,
+  "max_attempts": 3,
+  "writes": {"endpoint": "work.endpoint", "extra_concurrencies": "work.extra_concurrencies", "notes": "work.develop_notes"},
+  "rules": {"output": ["exp_id_matches_task"]}
+}

@@ -1,0 +1,12 @@
+{
+  "id": "cmd.incident.ack",
+  "kind": "command",
+  "message_type": "incident.ack",
+  "objective": "用户已看到异常",
+  "to": "workflow",
+  "inputs": {
+    "incident_ids": {"type": "list[str]", "required": false},
+    "all"         : {"type": "bool", "required": false}
+  },
+  "rules": {"request": ["incident_ids_or_all"]}
+}

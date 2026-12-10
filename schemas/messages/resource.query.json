@@ -1,0 +1,21 @@
+{
+  "id": "resource.query",
+  "kind": "module_call",
+  "message_type": "resource.query",
+  "reply_type": "resource.result",
+  "objective": "轮询排队中的申请",
+  "to": "resource_module",
+  "inputs": {
+    "workdir"   : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "request_id": {"type": "str", "required": true}
+  },
+  "outputs": {
+    "status"    : {"type": "enum", "required": true, "enum": ["granted", "queued", "denied", "revoked", "released", "active", "not_found"], "description": "轮询结果；已不在队列且已分配时回 allocation 的状态"},
+    "allocation": {"type": "allocation", "required": false},
+    "request_id": {"type": "str", "required": false},
+    "position"  : {"type": "int", "required": false},
+    "reason"    : {"type": "str", "required": false},
+    "warnings"  : {"type": "list[str]", "required": false}
+  },
+  "writes": {"allocation": "work.allocation", "position": "work.queue_position"}
+}

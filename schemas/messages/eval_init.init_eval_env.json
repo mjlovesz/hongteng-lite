@@ -1,0 +1,26 @@
+{
+  "id": "eval_init.init_eval_env",
+  "kind": "agent_task",
+  "message_type": "subagent.task",
+  "operation": "init_eval_env",
+  "role": "eval_initializer",
+  "objective": "检查或准备测压端环境，并通过 msg 保存到 eval 模块",
+  "to": "coordinator",
+  "output_type": "eval.env_ready",
+  "interruptible": true,
+  "inputs": {
+    "workdir"           : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "contract"          : {"type": "dict", "required": false, "description": "立项契约"},
+    "eval_mailbox"      : {"type": "str", "required": false, "description": "测试模块邮箱名"},
+    "experience_mailbox": {"type": "str", "required": false, "description": "经验模块邮箱名"},
+    "citation"          : {"type": "dict", "required": false, "description": "引用声明要求：cited_experiences / failure_tags"}
+  },
+  "outputs": {
+    "ready"        : {"type": "bool", "required": true, "description": "环境已保存到 eval 模块后为 true"},
+    "eval_env_file": {"type": "path", "required": false, "description": "eval 模块落盘的环境文件"}
+  },
+  "deadline_seconds": 3600.0,
+  "max_attempts": 3,
+  "writes": {"ready": "state.eval_env_ready", "eval_env_file": "state.eval_env_file"},
+  "rules": {"output": ["ready_must_be_true"]}
+}

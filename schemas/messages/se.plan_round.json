@@ -1,0 +1,39 @@
+{
+  "id": "se.plan_round",
+  "kind": "agent_task",
+  "message_type": "subagent.task",
+  "operation": "plan_round",
+  "role": "optimizer",
+  "objective": "分析模型 / prof / host→device，产出分析报告与一轮实验卡",
+  "to": "coordinator",
+  "output_type": "se.plan",
+  "interruptible": true,
+  "inputs": {
+    "round"                   : {"type": "int", "required": true, "description": "第几轮"},
+    "workdir"                 : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "contract"                : {"type": "dict", "required": false, "description": "立项契约"},
+    "baseline"                : {"type": "dict", "required": false, "nullable": true, "description": "事务基线记录"},
+    "current_main"            : {"type": "dict", "required": false, "nullable": true, "description": "当前 main 对应的实验"},
+    "code_repo"               : {"type": "dict", "required": false, "nullable": true, "description": "代码仓信息"},
+    "pool"                    : {"type": "dict", "required": false, "nullable": true, "description": "资源池快照"},
+    "previous_analysis_report": {"type": "str", "required": false, "nullable": true, "description": "上一轮分析报告路径"},
+    "history"                 : {"type": "list[dict]", "required": true, "description": "已完成实验的历史"},
+    "experiments_per_round"   : {"type": "int", "required": true, "description": "本轮必须给出的卡片数"},
+    "output_dir"              : {"type": "path", "required": true, "description": "本轮产物目录"},
+    "resource_mailbox"        : {"type": "str", "required": false, "description": "资源模块邮箱名"},
+    "experience_mailbox"      : {"type": "str", "required": false, "description": "经验模块邮箱名"},
+    "citation"                : {"type": "dict", "required": false, "description": "引用声明要求：cited_experiences / failure_tags"},
+    "keep_agent_alive"        : {"type": "bool", "required": false, "description": "完成后是否保留实例"}
+  },
+  "outputs": {
+    "analysis_report"  : {"type": "path", "required": true, "allow_empty": false, "description": "分析报告路径"},
+    "experiment_cards" : {"type": "list[experiment_card]", "required": true, "allow_empty": false, "description": "实验卡，数量必须正好等于 experiments_per_round"},
+    "code_repo"        : {"type": "dict", "required": false, "description": "本轮更正后的代码仓信息"},
+    "cited_experiences": {"type": "list[str]", "required": false, "description": "本步实际依据的经验 id；一条没用就给 []（缺失不阻塞流程）"},
+    "failure_tags"     : {"type": "list[str]", "required": false, "description": "本步踩到的坑，复用经验条目的 tag"}
+  },
+  "deadline_seconds": 3600.0,
+  "max_attempts": 3,
+  "writes": {"analysis_report": "state.analysis_report", "code_repo": "state.code_repo?"},
+  "rules": {"output": ["analysis_report_non_empty", "experiment_card_count_matches_round"]}
+}

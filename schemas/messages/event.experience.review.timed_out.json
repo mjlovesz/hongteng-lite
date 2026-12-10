@@ -1,0 +1,13 @@
+{
+  "id": "event.experience.review.timed_out",
+  "kind": "event",
+  "message_type": "experience.review.timed_out",
+  "objective": "人评窗口到期：条目在项目内继续可用，永不进共享库",
+  "to": "coordinator",
+  "inputs": {
+    "review_id"          : {"type": "str", "required": true, "description": "哪一轮人评"},
+    "exp_ids"            : {"type": "list[str]", "required": true, "description": "到期的经验条目"},
+    "auto_project_accept": {"type": "bool", "required": true, "description": "是否按项目内接受处理"},
+    "note"               : {"type": "str", "required": true, "description": "给协调者的说明"}
+  }
+}

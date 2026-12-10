@@ -1,0 +1,27 @@
+{
+  "id": "experience.cite",
+  "kind": "outer_call",
+  "message_type": "experience.cite",
+  "reply_type": "experience.cited",
+  "objective": "登记这一步实际引用了哪些经验",
+  "to": "experience_module",
+  "inputs": {
+    "workdir"       : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "run_id"        : {"type": "str", "required": true},
+    "exp_id"        : {"type": "str", "required": true, "description": "SE 级引用为空串"},
+    "role"          : {"type": "str", "required": true},
+    "round"         : {"type": "int", "required": true},
+    "experience_ids": {"type": "list[str]", "required": true, "description": "可为空数组"},
+    "declared"      : {"type": "bool", "required": true, "description": "agent 是否声明过引用"},
+    "decision"      : {"type": "str", "required": false, "nullable": true},
+    "failure_tags"  : {"type": "list[str]", "required": true},
+    "kind"          : {"type": "str", "required": false, "description": "实验级引用才有"},
+    "status"        : {"type": "str", "required": false, "description": "实验级引用才有"}
+  },
+  "outputs": {
+    "event_id" : {"type": "str", "required": true},
+    "declared" : {"type": "bool", "required": true},
+    "duplicate": {"type": "bool", "required": true},
+    "warnings" : {"type": "list[str]", "required": false}
+  }
+}

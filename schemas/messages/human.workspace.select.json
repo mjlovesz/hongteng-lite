@@ -1,0 +1,22 @@
+{
+  "id": "human.workspace.select",
+  "kind": "human_input",
+  "message_type": "user.interaction",
+  "operation": "workspace.select",
+  "objective": "确定工作目录（仅在调用方拿不到工作目录时使用）",
+  "to": "coordinator",
+  "inputs": {
+    "interaction_kind": {"type": "str", "required": true},
+    "title"           : {"type": "str", "required": true},
+    "questions"       : {"type": "list[dict]", "required": true, "allow_empty": false},
+    "response_type"   : {"type": "str", "required": true}
+  },
+  "outputs": {
+    "workdir"          : {"type": "path", "required": true, "allow_empty": false},
+    "mode"             : {"type": "enum", "required": false, "enum": ["existing", "new"], "description": "缺省按 existing_files 推断"},
+    "existing_files"   : {"type": "list[str]", "required": false},
+    "existing_contract": {"type": "dict", "required": false, "nullable": true}
+  },
+  "writes": {"workdir": "state.workdir", "mode": "state.workspace_mode"},
+  "rules": {"output": ["workdir_non_empty", "mode_in_existing_new"]}
+}

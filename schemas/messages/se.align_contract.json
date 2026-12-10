@@ -1,0 +1,27 @@
+{
+  "id": "se.align_contract",
+  "kind": "agent_task",
+  "message_type": "subagent.task",
+  "operation": "align_contract",
+  "role": "optimizer",
+  "objective": "与人类对齐立项信息并返回契约",
+  "normalize": "contract_unwrapped",
+  "to": "coordinator",
+  "output_type": "contract.aligned",
+  "interruptible": true,
+  "inputs": {
+    "workdir"                : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "workspace_mode"         : {"type": "enum", "required": true, "enum": ["existing", "new"], "description": "已有目录还是新建"},
+    "existing_files"         : {"type": "list[str]", "required": true, "description": "工作目录现有内容（不含 .rsi）"},
+    "existing_contract"      : {"type": "dict", "required": false, "nullable": true, "description": "已读出的 contract.yaml，读不出为 null"},
+    "existing_contract_error": {"type": "str", "required": false, "nullable": true, "description": "contract.yaml 读不出时的原因"},
+    "contract_template"      : {"type": "dict", "required": true, "description": "契约模板"}
+  },
+  "outputs": {
+    "contract": {"type": "dict", "required": true, "allow_empty": false, "description": "完整立项契约"}
+  },
+  "deadline_seconds": 3600.0,
+  "max_attempts": 3,
+  "writes": {"contract": "state.contract", "contract_path": "state.contract_path"},
+  "rules": {"output": ["contract_non_empty"]}
+}

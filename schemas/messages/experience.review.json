@@ -1,0 +1,26 @@
+{
+  "id": "experience.review",
+  "kind": "outer_call",
+  "message_type": "experience.review",
+  "reply_type": "experience.reviewed",
+  "objective": "应用人评裁决",
+  "to": "experience_module",
+  "inputs": {
+    "workdir"       : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "experience_ids": {"type": "list[str]", "required": true, "allow_empty": false},
+    "decision"      : {"type": "enum", "required": true, "enum": ["accept", "reject", "retire", "edit"]},
+    "reviewer"      : {"type": "str", "required": true},
+    "review_id"     : {"type": "str", "required": false, "nullable": true},
+    "patch"         : {"type": "dict", "required": false, "nullable": true, "description": "decision=edit 时必填"},
+    "note"          : {"type": "str", "required": false}
+  },
+  "outputs": {
+    "review_id"        : {"type": "str", "required": true},
+    "decision"         : {"type": "str", "required": true},
+    "updated"          : {"type": "list[dict]", "required": true},
+    "promoted"         : {"type": "list[str]", "required": true, "description": "提升到共享库的条目"},
+    "withdrawn"        : {"type": "list[str]", "required": true},
+    "promotion_skipped": {"type": "list[dict]", "required": true, "description": "该提升却没提升的原因"},
+    "warnings"         : {"type": "list[str]", "required": false}
+  }
+}

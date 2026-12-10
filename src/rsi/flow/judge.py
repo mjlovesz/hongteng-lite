@@ -199,23 +199,91 @@ def _run_slo(run: dict[str, Any], policy: dict[str, Any]) -> tuple[float, bool] 
     return qps, ttft <= policy["ttft_ms"] and tpot <= policy["tpot_ms"]
 
 
-def record_side(view: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any] | None:
+def record_side(
+    view: dict[str, Any],
+    policy: dict[str, Any],
+    *,
+    require_slo: bool = True,
+    concurrencies: set[int] | None = None,
+) -> dict[str, Any] | None:
     """Per measured run, the best per-card QPS among the concurrency points that meet the SLO.
+
+    `require_slo=False` 时不管 SLO，取每个 run 所有可用并发点里最高的单卡 QPS——基线本身就
+    没有任何满足 SLO 的并发点时（长 prefill / 小 batch 的典型情形），比较只能退回"原始吞吐"
+    维度，否则永远 BLOCKED、一张卡都进不了 main。
+    `concurrencies` 限定只看这些并发点（退回原始吞吐时用两方共同测过的点，避免拿候选的 c=4
+    去比基线的 c=1）。
 
     Returns None when any run of the view is missing or was not measured.
     """
     per_run: dict[int, list[float]] = {}
     for point in view.get("points") or []:
+        concurrency = point.get("concurrency")
+        if concurrencies is not None and concurrency is not None and int(concurrency) not in concurrencies:
+            continue
         for index, run in enumerate(point.get("runs") or []):
             parsed = _run_slo(run, policy)
             if parsed is None:
                 return None
-            if parsed[1]:
+            if parsed[1] or not require_slo:
                 per_run.setdefault(index, []).append(parsed[0])
     run_count = int(view.get("measured_runs") or 0)
     if run_count < 1:
         return None
     values = [max(per_run.get(index, []), default=0.0) for index in range(run_count)]
+    return spread(values)
+
+
+def measured_concurrencies(view: dict[str, Any]) -> set[int]:
+    """这份记录视图实际测过的并发点。"""
+    out: set[int] = set()
+    for point in view.get("points") or []:
+        value = point.get("concurrency")
+        if value is not None:
+            try:
+                out.add(int(value))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def latency_side(
+    view: dict[str, Any], policy: dict[str, Any], *, concurrencies: set[int] | None = None
+) -> dict[str, Any] | None:
+    """每个 run 的"隐含单请求延迟"(ms)：`ttft_p50 + (osl-1)*tpot_p50`，取给定并发点里最小的一次。
+
+    为什么不用 QPS：aiperf 的吞吐是"窗口内完成的请求数 / 窗口长度"，低并发时被整数量化（c=1
+    只有 4~6 个请求，台阶 ~20%），窗口长度本身也带 60s+10s grace 的抖动（同配置两次能差 4%）。
+    延迟与窗口无关，而且契约的 SLO 本来就是延迟口径，所以在"基线没有任何满足 SLO 的点"时用它
+    比 QPS 更稳。
+    """
+    scenario = view.get("scenario") or {}
+    try:
+        osl = int(scenario.get("osl") or 0)
+    except (TypeError, ValueError):
+        osl = 0
+    if osl < 1:
+        return None
+    per_run: dict[int, list[float]] = {}
+    for point in view.get("points") or []:
+        concurrency = point.get("concurrency")
+        if concurrencies is not None and concurrency is not None and int(concurrency) not in concurrencies:
+            continue
+        for index, run in enumerate(point.get("runs") or []):
+            if not run.get("ok") or run.get("returncode") not in (None, 0):
+                return None
+            try:
+                ttft = metric_value(run["ttft_ms"], policy["percentile"])
+                tpot = metric_value(run["tpot_ms"], policy["percentile"])
+            except (KeyError, TypeError, ValueError):
+                return None
+            per_run.setdefault(index, []).append(ttft + (osl - 1) * tpot)
+    run_count = int(view.get("measured_runs") or 0)
+    if run_count < 1:
+        return None
+    values = [min(per_run.get(index, []), default=0.0) for index in range(run_count)]
+    if any(value <= 0 for value in values):
+        return None
     return spread(values)
 
 
@@ -336,11 +404,55 @@ def compare_records(candidate: dict[str, Any], baseline: dict[str, Any], policy:
         return result
 
     base_median = float(base["median"])
+    fallback_raw = False
+    # 基线没有满足 SLO 的并发点（本次 qwen4 就是：c=1 就 TTFT/TPOT 双超）时，SLO 口径下永远
+    # 0 分、永远 BLOCKED。退到"原始单卡 QPS"再比一次，并在 reasons 里标明这是无 SLO 的比较。
+    if base_median <= 0:
+        # 只在两方都测过的并发点上比（基线通常只有 c=1，别拿候选的 c=4 去比基线的 c=1）。
+        common = measured_concurrencies(baseline) & measured_concurrencies(candidate)
+        window = common or None
+        raw_base = record_side(baseline, policy, require_slo=False, concurrencies=window)
+        raw_cand = record_side(candidate, policy, require_slo=False, concurrencies=window)
+        if not raw_base or not raw_cand or float(raw_base["median"]) <= 0:
+            result["reasons"] = ["BASELINE_NO_SLO_POINT"]
+            return result
+        base, cand = raw_base, raw_cand
+        base_median = float(base["median"])
+        fallback_raw = True
+        result["baseline"] = base
+        result["candidate"] = cand
+        result["notes"].append(
+            "基线没有任何并发点满足 SLO（TTFT/TPOT 上界），这次比较用的是原始单卡 QPS（不看 SLO），"
+            "并发点取两方共同测过的 %s" % (sorted(common) if common else "全部可用点")
+        )
+        # 优先用延迟口径判：QPS 在低并发下被整数量化、且随 aiperf 窗口长度漂移（同配置两次可差
+        # 4%），延迟没有这两个毛病，且契约的 SLO 本来就是延迟。
+        lat_base = latency_side(baseline, policy, concurrencies=window)
+        lat_cand = latency_side(candidate, policy, concurrencies=window)
+        if lat_base and lat_cand and float(lat_base["median"]) > 0:
+            lat_threshold = float(lat_base["median"]) * (1.0 - policy["min_improvement_ratio"])
+            result["baseline_latency_ms"] = lat_base
+            result["candidate_latency_ms"] = lat_cand
+            result["threshold_latency_ms"] = round(lat_threshold, 3)
+            result["notes"].append(
+                "本次按隐含单请求延迟判（ttft_p50+(osl-1)*tpot_p50，取 %s 上最小的一次）；"
+                "门槛 = 基线中位 × %.3f" % (sorted(common) if common else "全部可用点", 1.0 - policy["min_improvement_ratio"])
+            )
+            noisy_lat = float(lat_cand["cv"]) > policy["max_cv"] or float(lat_base["cv"]) > policy["max_cv"]
+            if noisy_lat:
+                verdict, reasons = "INCONCLUSIVE", ["NOISY_MEASUREMENT"]
+            elif float(lat_cand["median"]) <= lat_threshold:
+                verdict, reasons = "PASS", []
+            else:
+                verdict, reasons = "FAIL", ["LATENCY_IMPROVEMENT_TOO_SMALL"]
+            reasons = list(reasons) + ["BASELINE_NO_SLO_POINT_COMPARE_LATENCY"]
+            result["verdict"] = verdict
+            result["decision"] = {"PASS": "ADOPT", "FAIL": "REJECT"}.get(verdict)
+            result["reasons"] = reasons
+            result["target_reached"] = False
+            return result
     threshold = base_median * (1.0 + policy["min_improvement_ratio"])
     result["threshold_qps_per_card"] = round(threshold, 6)
-    if base_median <= 0:
-        result["reasons"] = ["BASELINE_NO_SLO_POINT"]
-        return result
 
     lower = float(cand["min"])
     upper = float(cand["max"])
@@ -363,6 +475,8 @@ def compare_records(candidate: dict[str, Any], baseline: dict[str, Any], policy:
 
     result["verdict"] = verdict
     result["decision"] = {"PASS": "ADOPT", "FAIL": "REJECT"}.get(verdict)
+    if fallback_raw:
+        reasons = list(reasons) + ["BASELINE_NO_SLO_POINT_COMPARE_RAW"]
     result["reasons"] = reasons
     result["target_reached"] = verdict == "PASS" and lower >= policy["target_qps_per_card"]
     return result

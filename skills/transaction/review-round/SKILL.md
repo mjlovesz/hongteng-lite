@@ -11,7 +11,7 @@ loads: rsi-se-knowledge, rsi-module-interfaces, rsi-messaging, rsi-overview
 **输入输出以任务为准**：本事务的输入输出定义由 engine 持有，随任务下发在 `payload.io_spec`（`inputs` / `outputs` 字段表 + `skeleton` 回报骨架）。**以 `io_spec` 为准**——本文件里的字段说明只是解读，两者不一致时按 `io_spec` 回报；不要在这里维护另一份字段表。
 **回执不合规会被退回**：回报缺字段或类型不对时，你会收到 `EVENT subagent.task.failed`（`payload.violations` 逐条列出 `field` / `rule` / `message`）。按它补齐后**用同一 `task_id` 重传 COMPLETION**（`state_version` 不变），不要重起服务、不要重复申请卡。连续 3 次不合规，这一步按失败处理。
 
-**加载**：`skills/knowledge/se-knowledge`（判定规则、数据怎么读）、`skills/knowledge/module-interfaces`、`rsi-messaging`、`rsi-overview`。
+**加载**：`skills/knowledge/se-knowledge`（判定规则、数据怎么读）、`skills/knowledge/module-interfaces`、`rsi-messaging`、`rsi-overview`。下一轮卡片按 SE 分析的规则出，同样必须加载两份正文：`skills/knowledge/se-knowledge/diagnosis-method.md`、`skills/knowledge/se-knowledge/plan-skill-library.md`。
 
 **边界**：判断与合入由你做（你有完整代码权限，git 操作也归你）；workflow 只负责把结果送来、按你的结论安排下一步。
 
@@ -24,7 +24,7 @@ loads: rsi-se-knowledge, rsi-module-interfaces, rsi-messaging, rsi-overview
    - 能解决 → 把它们合到一个分支，安排**一次**特性合并实验（`merge_experiment`）实测整体收益，再决定怎么合入；
    - 不能解决 → 取舍：只合入一部分，其余保留分支。
    - 被舍弃的特性只要有后续思路，仍可用下一轮卡片的 `branch_from` 指向它继续做，效果好再回来走冲突处理。
-4. **下一轮卡片**：`next_cards` **正好 `experiments_per_round` 张**，规则同“分析与出卡”（排序、卡数之和大于总卡数、正文落盘、`baseline_exp_id` 缺省为当前 main）。确实没有可做的实验就返回空列表 `[]`（流程会结束），不要用无意义卡片凑数。
+4. **下一轮卡片**：`next_cards` **正好 `experiments_per_round` 张**，规则同“分析与出卡”（先用 `diagnosis-method.md` 对本轮产出的 prof 做增量诊断，再用 `plan-skill-library.md` 选候选；排序、卡数之和大于总卡数、正文落盘、`baseline_exp_id` 缺省为当前 main）。确实没有可做的实验就返回空列表 `[]`（流程会结束），不要用无意义卡片凑数。
 5. **更新分析报告**（可选）：本轮哪些成立、哪些被证伪、main 现状，增量写进 `analysis_report.md`。
 
 ## 回报（不关闭实例）

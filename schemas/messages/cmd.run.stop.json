@@ -1,0 +1,11 @@
+{
+  "id": "cmd.run.stop",
+  "kind": "command",
+  "message_type": "run.stop",
+  "objective": "人要求停止整个 run",
+  "to": "workflow",
+  "inputs": {
+    "reason": {"type": "str", "required": false, "description": "停止原因"}
+  },
+  "writes": {"reason": "state.stop_reason"}
+}

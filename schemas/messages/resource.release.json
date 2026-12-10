@@ -1,0 +1,20 @@
+{
+  "id": "resource.release",
+  "kind": "module_call",
+  "message_type": "resource.release",
+  "reply_type": "resource.result",
+  "objective": "归还卡（排队中则取消申请）",
+  "to": "resource_module",
+  "inputs": {
+    "workdir"   : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "alloc_id"  : {"type": "str", "required": false, "description": "释放已分配的卡"},
+    "request_id": {"type": "str", "required": false, "description": "取消排队中的申请"}
+  },
+  "outputs": {
+    "released"          : {"type": "list[dict]", "required": false, "description": "已释放的分配"},
+    "cancelled_requests": {"type": "list[dict]", "required": false, "description": "已取消的排队申请"},
+    "warnings"          : {"type": "list[str]", "required": false}
+  },
+  "writes": {"released": "work.allocation.state"},
+  "rules": {"request": ["release_exactly_one_target"]}
+}

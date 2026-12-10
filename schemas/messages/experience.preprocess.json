@@ -1,0 +1,28 @@
+{
+  "id": "experience.preprocess",
+  "kind": "outer_call",
+  "message_type": "experience.preprocess",
+  "reply_type": "experience.preprocessed",
+  "objective": "生成人评评审包（监控与退休建议）",
+  "to": "experience_module",
+  "inputs": {
+    "workdir" : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "scope"   : {"type": "enum", "required": true, "enum": ["experiment", "all"]},
+    "contract": {"type": "dict", "required": false, "description": "立项契约"},
+    "trigger" : {"type": "dict", "required": true, "description": "触发来源：experiment / human"}
+  },
+  "outputs": {
+    "review_id"         : {"type": "str", "required": true},
+    "summary"           : {"type": "dict", "required": true},
+    "entry_ids"         : {"type": "list[str]", "required": true, "description": "待人评条目；为空则不开人评窗口"},
+    "retire_suggestions": {"type": "list[dict]", "required": true},
+    "duplicates"        : {"type": "list[dict]", "required": true},
+    "conflicts"         : {"type": "list[dict]", "required": true},
+    "metrics"           : {"type": "dict", "required": true},
+    "library"           : {"type": "dict", "required": true},
+    "detail_path"       : {"type": "path", "required": true, "description": "完整评审包落盘路径"},
+    "trigger"           : {"type": "dict", "required": false},
+    "warnings"          : {"type": "list[str]", "required": false}
+  },
+  "writes": {"review_id": "state.experience_reviews[].review_id", "entry_ids": "state.experience_reviews[].exp_ids"}
+}

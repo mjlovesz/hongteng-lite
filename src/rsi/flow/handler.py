@@ -3,7 +3,7 @@
 职责范围（只做接入）：
 - 管：把 workflow 邮箱里的消息交给 `FlowEngine`，把 engine 产生的消息发出去；提供命令行
   `start`（发起一个 run）、`status`（看状态）、`drive`（启动驱动进程）。
-- 不管：任何流程内容（都在 `FlowEngine` 里）。
+- 不管：任何流程内容（在 `engine.py` 及其状态机各模块里）。
 
 `handlers.json` 里 `workflow` 的 `settings`：
 - `poll_interval_seconds`：实验排队时两次轮询资源池的最短间隔（默认 15）。

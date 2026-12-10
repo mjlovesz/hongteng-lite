@@ -1,0 +1,10 @@
+{
+  "id": "receipt.task_cancelled",
+  "kind": "receipt",
+  "message_type": "subagent.task",
+  "objective": "任务取消回执：COMPLETION(status=cancelled) 的 payload。按 task_id 认领",
+  "to": "workflow",
+  "inputs": {
+    "reason": {"type": "str", "required": true, "description": "取消原因"}
+  }
+}

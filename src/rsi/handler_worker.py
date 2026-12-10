@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import traceback
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable
 
@@ -15,7 +16,7 @@ from .handler import HandlerContext, HandlerResult, ModuleFailure, PermanentMess
 from .incident import BYPASS, FATAL, RETRYABLE, Incident, IncidentLog
 from .mailbox import FileMailbox
 from .messages import MessageEnvelope, MessageKind
-from .post_send import MessageBus, PostSendRegistry
+from .post_send import MessageBus, PostSendRegistry, worker_lock
 from .filelock import FileLock
 
 
@@ -179,10 +180,16 @@ def _run(args: argparse.Namespace, config_file: Path, mailbox: FileMailbox) -> i
         _error("handler entrypoint could not be loaded", recipient=args.recipient, detail=str(error))
         return 2
     bus = MessageBus(mailbox, registry, config_file)
-    lock_path = mailbox.root / args.recipient / ".handler.lock"
     processed: list[dict[str, Any]] = []
 
-    with FileLock(lock_path, timeout=registration.timeout):
+    with ExitStack() as held:
+        try:
+            held.enter_context(FileLock(worker_lock(mailbox, args.recipient), timeout=registration.timeout))
+        except TimeoutError:
+            # The worker already on this mailbox was still busy when the wait ran out. That is not a
+            # crash: the mail stays, and that worker takes it once it is done with what is ahead.
+            print(json.dumps({"busy": args.recipient, "remaining": mailbox.unread_count(args.recipient)}, ensure_ascii=False))
+            return 0
         while True:
             # Invalid records are dead-lettered by the mailbox so one bad record
             # can never block the queue head.
@@ -192,6 +199,7 @@ def _run(args: argparse.Namespace, config_file: Path, mailbox: FileMailbox) -> i
             message = pending[0]
             attempt = mailbox.record_attempt(args.recipient, message.message_id)
             if attempt > registration.max_attempts:
+                # A worker died on this message and spent its attempts without answering.
                 # Retrying is over: tell the requester, so it stops waiting, and say why.
                 _answer_failure(
                     mailbox,
@@ -253,6 +261,11 @@ def _run(args: argparse.Namespace, config_file: Path, mailbox: FileMailbox) -> i
                 processed.append({"message_id": message.message_id, "disposition": "reject"})
                 continue
             except Exception as error:  # handler failure leaves the message retryable
+                if _answer_last_attempt(
+                    mailbox, bus, args.recipient, message, registration, attempt, f"{type(error).__name__}: {error}"
+                ):
+                    processed.append({"message_id": message.message_id, "disposition": "reject", "reason": "max_attempts"})
+                    continue
                 mailbox.record_error(args.recipient, message.message_id, f"{type(error).__name__}: {error}")
                 _record(
                     mailbox,
@@ -262,7 +275,7 @@ def _run(args: argparse.Namespace, config_file: Path, mailbox: FileMailbox) -> i
                     error=f"{type(error).__name__}: {error}",
                     error_type=type(error).__name__,
                     impact="这条消息处理失败，仍在邮箱里等待重试",
-                    next_step="无需操作；重试次数用尽后会通知请求方",
+                    next_step="无需操作；下次这个邮箱收到消息时重试，重试次数用完会通知请求方",
                     message=message,
                     attempt=attempt,
                     max_attempts=registration.max_attempts,
@@ -295,16 +308,20 @@ def _run(args: argparse.Namespace, config_file: Path, mailbox: FileMailbox) -> i
                 processed.append({"message_id": message.message_id, "disposition": "reject"})
                 continue
             if result.disposition == "retry":
-                mailbox.record_error(args.recipient, message.message_id, result.reason or "handler requested retry")
+                reason = result.reason or "handler requested retry"
+                if _answer_last_attempt(mailbox, bus, args.recipient, message, registration, attempt, reason):
+                    processed.append({"message_id": message.message_id, "disposition": "reject", "reason": "max_attempts"})
+                    continue
+                mailbox.record_error(args.recipient, message.message_id, reason)
                 _record(
                     mailbox,
                     severity=RETRYABLE,
                     source=args.recipient,
                     action="retrying",
-                    error=result.reason or "handler requested retry",
+                    error=reason,
                     error_type="HandlerRetry",
                     impact="这条消息处理失败，仍在邮箱里等待重试",
-                    next_step="无需操作；重试次数用尽后会通知请求方",
+                    next_step="无需操作；下次这个邮箱收到消息时重试，重试次数用完会通知请求方",
                     message=message,
                     attempt=attempt,
                     max_attempts=registration.max_attempts,
@@ -330,6 +347,32 @@ def _run(args: argparse.Namespace, config_file: Path, mailbox: FileMailbox) -> i
     return 0
 
 
+def _answer_last_attempt(
+    mailbox: FileMailbox,
+    bus: MessageBus,
+    recipient: str,
+    message: MessageEnvelope,
+    registration: Any,
+    attempt: int,
+    cause: str,
+) -> bool:
+    """The handler failed on an attempt that no retry is allowed after: settle the message now.
+
+    Such a message used to be left in the mailbox and was only answered when some later message
+    happened to wake this mailbox — by then the real error was lost ("exceeded max_attempts").
+    Answer now, while the cause is known, and move on to the next message: every message counts
+    its own attempts, so nothing of this one rubs off on the ones behind it.
+
+    Returns False when attempts are left: the message then stays where it is, to be retried.
+    """
+    if attempt < registration.max_attempts:
+        return False
+    reason = f"exceeded max_attempts={registration.max_attempts}: {cause}"
+    _answer_failure(mailbox, bus, message, reason, "MaxAttemptsExceeded", registration, attempt)
+    mailbox.reject(recipient, message.message_id, reason, handler=registration.entrypoint)
+    return True
+
+
 def _answer_failure(
     mailbox: FileMailbox,
     bus: MessageBus,
@@ -343,29 +386,39 @@ def _answer_failure(
 
     Whoever sent it is waiting for something that will never arrive; without this the
     caller hangs and the user sees a stalled run instead of a failure.
+
+    The requester is told first. How serious the failure then is, is for the requester to say:
+    a request that carries a `call_id` is answered to a caller that waits for it and judges it
+    (the workflow: one failed experiment is not a dead run), so the record made here stays
+    informational. FATAL is for when nobody could be told. A reply to a call carries the same
+    `call_id` but is nobody's request: for a reply the old rule stands.
     """
-    severity = FATAL if error_type == "MaxAttemptsExceeded" else BYPASS
+    try:
+        bus.send(_failure_envelope(message, reason, error_type))
+        answered = True
+    except Exception as error:  # noqa: BLE001
+        answered = False
+        _error("could not answer the requester", recipient=message.recipient, detail=str(error))
+    is_call = (
+        message.kind == MessageKind.COMMAND and isinstance(message.payload, dict) and bool(message.payload.get("call_id"))
+    )
+    fatal = error_type == "MaxAttemptsExceeded" and not (answered and is_call)
     try:
         _record(
             mailbox,
-            severity=severity,
+            severity=FATAL if fatal else BYPASS,
             source=message.recipient,
             action="dead_lettered",
             error=reason,
             error_type=error_type,
             impact="这条消息已进死信，不会再被处理",
-            next_step="需人工介入：修好发送方或消息内容后重发" if severity == FATAL else "无需操作",
+            next_step="需人工介入：修好发送方或消息内容后重发" if fatal else "无需操作",
             message=message,
             attempt=attempt,
             max_attempts=registration.max_attempts,
         )
     except OSError:
         pass
-    try:
-        reply = _failure_envelope(message, reason, error_type)
-        bus.send(reply)
-    except Exception as error:  # noqa: BLE001 - never let the report hide the reject
-        _error("could not answer the requester", recipient=message.recipient, detail=str(error))
 
 
 if __name__ == "__main__":

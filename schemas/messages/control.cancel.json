@@ -1,0 +1,11 @@
+{
+  "id": "control.cancel",
+  "kind": "control",
+  "message_type": "control.cancel",
+  "objective": "中止一个在途任务：协调者让对应 subAgent 停下，并按原 action 回 cancelled",
+  "to": "coordinator",
+  "inputs": {
+    "reason"        : {"type": "str", "required": true, "description": "为什么中止"},
+    "original_action": {"type": "dict", "required": true, "description": "被中止的那条 ACTION（原样），协调者按它找到在途任务"}
+  }
+}

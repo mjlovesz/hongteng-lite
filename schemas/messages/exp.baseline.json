@@ -1,0 +1,36 @@
+{
+  "id": "exp.baseline",
+  "kind": "agent_task",
+  "message_type": "subagent.task",
+  "operation": "baseline",
+  "role": "baseline_executor",
+  "objective": "基线探并发：起服务、逐级探到首次超约束，回报全部已测并发点",
+  "to": "coordinator",
+  "output_type": "baseline.ready",
+  "interruptible": true,
+  "inputs": {
+    "workdir"           : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "exp_id"            : {"type": "str", "required": true},
+    "kind"              : {"type": "enum", "required": true, "enum": ["baseline", "cards", "merge"]},
+    "contract"          : {"type": "dict", "required": false, "description": "立项契约"},
+    "exp_dir"           : {"type": "path", "required": true},
+    "allocation"        : {"type": "dict", "required": false, "nullable": true},
+    "eval_mailbox"      : {"type": "str", "required": false, "description": "测试模块邮箱名"},
+    "experience_mailbox": {"type": "str", "required": false, "description": "经验模块邮箱名"},
+    "keep_agent_alive"  : {"type": "bool", "required": false, "description": "完成后是否保留实例"},
+    "citation"          : {"type": "dict", "required": false, "description": "引用声明要求：cited_experiences / failure_tags"}
+  },
+  "outputs": {
+    "exp_id"           : {"type": "str", "required": true, "description": "必须与任务里的 exp_id 一致"},
+    "endpoint"         : {"type": "str", "required": true, "allow_empty": false, "description": "被测服务地址"},
+    "concurrencies"    : {"type": "list[int]", "required": true, "allow_empty": false, "description": "已测的全部并发点"},
+    "accuracy"         : {"type": "any", "required": false, "nullable": true, "description": "按契约可选测的精度结果"},
+    "accuracy_datasets": {"type": "list[str]", "required": false, "description": "精度数据集"},
+    "cited_experiences": {"type": "list[str]", "required": false, "description": "本步实际依据的经验 id；一条没用就给 []（缺失不阻塞流程）"},
+    "failure_tags"     : {"type": "list[str]", "required": false, "description": "本步踩到的坑，复用经验条目的 tag"}
+  },
+  "deadline_seconds": 7200.0,
+  "max_attempts": 3,
+  "writes": {"endpoint": "work.endpoint", "concurrencies": "work.concurrencies", "accuracy": "work.accuracy", "accuracy_datasets": "work.accuracy_datasets"},
+  "rules": {"output": ["exp_id_matches_task"]}
+}

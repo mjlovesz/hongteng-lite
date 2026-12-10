@@ -44,12 +44,16 @@ description: Python 模块接口（知识）。resource / eval / compare / exper
 
 | 消息 | payload | 回执要点 |
 |---|---|---|
-| `eval.perf` | `workdir`、`endpoint`、`exp_dir`、`concurrency`、`isl`、`osl`、`apc`、`dataset`、`device_count` | `results[]`，每条含 `measured`（`concurrency`、`qps_total`、`qps_per_card`、`ttft_ms`、`tpot_ms`、`extracted`）与 `measured_file` |
+| `eval.perf` | `workdir`、`endpoint`、`exp_dir`、`concurrency`、`isl`、`osl`、`apc`、`dataset`、`device_count`、`warmup_runs?` | `results[]`，每条含 `measured`（`concurrency`、`qps_total`、`qps_per_card`、`ttft_ms`、`tpot_ms`、`extracted`）与 `measured_file` |
 | `eval.accuracy` | `workdir`、`endpoint`、`exp_dir`、`datasets` | `score`、`details` |
-| `eval.prof` | `workdir`、`endpoint`、`exp_dir`、`concurrency`、`isl`、`osl`、`apc`、`label`（`single`/`multi`） | `prof_dir`、`hostprof_dir`、`parse_dir` |
+| `eval.prof` | `workdir`、`endpoint`、`exp_dir`、`concurrency`、`isl`、`osl`、`apc`、`label`（`single`/`multi`）；可选 `ttft_ms`/`tpot_ms`（估 step 用的平均值）、`prof_steps`（直接给步数）、`warmup_runs` | `prof_dir`、`hostprof_dir`、`parse_dir`、`prof_steps`、`steps_source`、`parse_ok`、`warnings` |
 | `eval.final` | `workdir`、`exp_id`、`endpoint`、`exp_dir`、`device_count`、`sweep_from`（基线 exp）或 `concurrencies`、`isl`/`osl`/`apc`/`dataset`、`accuracy_datasets?` | 记录视图：每点每轮的 `qps_per_card` 与 `ttft_ms`/`tpot_ms` 分位数、`complete`、`problems`、`record_file`（**只由 workflow 调**） |
 | `eval.record_get` | `workdir`、`exp_id` | 同上的记录视图（读历史结果用） |
 | `eval.env_get` / `eval.env_save` | `workdir` / `workdir` + `eval_env` | `eval_env` 内容 / `eval_env_file`（测试环境准备用） |
+
+**eval 采的数据都是 warmup 之后的**：`eval.perf`、`eval.final`、`eval.prof` 在正式测（采 prof）之前都先跑同参数的 warmup（默认 1 次，结果丢弃），`warmup_runs` 不能给 0。warmup 没跑成会在回执 `warnings` 里说明。
+
+**`eval.prof` 的顺序**：warmup → 开启 profiling → 发请求 → 停止 → 解析 → 检查产物。开启和解析的命令模板（`eval_env.tools.prof_start_cmd` / `prof_parse_cmd`）没配，`eval.prof` 直接失败。步数按"约 2 秒"估：`1 步 prefill + (2000 − ttft) / tpot 步 decode`，ttft / tpot 取这个实验最终测试记录里该并发的平均值（eval 按 `exp_dir` 自己找记录）；没做过最终测试就给 `ttft_ms`/`tpot_ms` 或直接给 `prof_steps`，都不给则用默认步数并在 `warnings` 里说明。
 
 ## 4. `compare`（判定，同步）
 

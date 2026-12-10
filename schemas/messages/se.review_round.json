@@ -1,0 +1,42 @@
+{
+  "id": "se.review_round",
+  "kind": "agent_task",
+  "message_type": "subagent.task",
+  "operation": "review_round",
+  "role": "optimizer",
+  "objective": "复盘本轮全部结果，合入 main，按需安排特性合并实验，并给出下一轮实验卡",
+  "to": "coordinator",
+  "output_type": "se.review",
+  "interruptible": true,
+  "inputs": {
+    "round"                   : {"type": "int", "required": true},
+    "workdir"                 : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "contract"                : {"type": "dict", "required": false, "description": "立项契约"},
+    "code_repo"               : {"type": "dict", "required": false, "nullable": true},
+    "current_main"            : {"type": "dict", "required": false, "nullable": true},
+    "pool"                    : {"type": "dict", "required": false, "nullable": true},
+    "batch"                   : {"type": "dict", "required": true, "description": "本轮批次：kind 与 exp_ids"},
+    "results"                 : {"type": "list[dict]", "required": true, "description": "本轮每个实验的结果报告"},
+    "history"                 : {"type": "list[dict]", "required": true},
+    "previous_analysis_report": {"type": "str", "required": false, "nullable": true},
+    "experiments_per_round"   : {"type": "int", "required": true},
+    "output_dir"              : {"type": "path", "required": true},
+    "experience_mailbox"      : {"type": "str", "required": false, "description": "经验模块邮箱名"},
+    "citation"                : {"type": "dict", "required": false, "description": "引用声明要求：cited_experiences / failure_tags"},
+    "citation_report"         : {"type": "dict", "required": true, "description": "未声明引用的实验统计"},
+    "keep_agent_alive"        : {"type": "bool", "required": false, "description": "完成后是否保留实例"}
+  },
+  "outputs": {
+    "merged_exp_ids"   : {"type": "list[str]", "required": false, "description": "已合入 main 的实验"},
+    "analysis_report"  : {"type": "str", "required": false, "description": "本轮复盘报告路径"},
+    "code_repo"        : {"type": "dict", "required": false, "description": "合入后的代码仓信息"},
+    "merge_experiment" : {"type": "experiment_card", "required": false, "description": "需要单独验证的特性合并实验"},
+    "next_cards"       : {"type": "list[experiment_card]", "required": false, "description": "下一轮实验卡（数量须等于 experiments_per_round）"},
+    "cited_experiences": {"type": "list[str]", "required": false, "description": "本步实际依据的经验 id；一条没用就给 []（缺失不阻塞流程）"},
+    "failure_tags"     : {"type": "list[str]", "required": false, "description": "本步踩到的坑，复用经验条目的 tag"}
+  },
+  "deadline_seconds": 3600.0,
+  "max_attempts": 3,
+  "writes": {"merged_exp_ids": "state.last_review.merged_exp_ids", "analysis_report": "state.analysis_report?", "code_repo": "state.code_repo?"},
+  "rules": {"output": ["next_card_count_matches_round", "merge_experiment_is_card"]}
+}

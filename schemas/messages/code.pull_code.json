@@ -1,0 +1,24 @@
+{
+  "id": "code.pull_code",
+  "kind": "agent_task",
+  "message_type": "subagent.task",
+  "operation": "pull_code",
+  "role": "code_puller",
+  "objective": "把被测框架源码拉到本地并用 git 管起来，main 分支即 exp0 基线",
+  "to": "coordinator",
+  "output_type": "code_repo.ready",
+  "interruptible": true,
+  "inputs": {
+    "workdir"   : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "contract"  : {"type": "dict", "required": false, "description": "立项契约"},
+    "framework" : {"type": "str", "required": true, "description": "被测推理框架名"},
+    "target_dir": {"type": "path", "required": true, "description": "代码落盘目录"}
+  },
+  "outputs": {
+    "code_repo": {"type": "dict", "required": true, "description": "代码仓信息，必须含 path；可选 branch / main_tag / remote"}
+  },
+  "deadline_seconds": 3600.0,
+  "max_attempts": 3,
+  "writes": {"code_repo": "state.code_repo"},
+  "rules": {"output": ["code_repo_path_required"]}
+}

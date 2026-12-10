@@ -1,0 +1,26 @@
+{
+  "id": "resource.apply",
+  "kind": "module_call",
+  "message_type": "resource.apply",
+  "reply_type": "resource.result",
+  "objective": "为一个实验申请卡",
+  "to": "resource_module",
+  "inputs": {
+    "workdir"  : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "requester": {"type": "str", "required": true},
+    "exp_id"   : {"type": "str", "required": true},
+    "purpose"  : {"type": "str", "required": true},
+    "cards"    : {"type": "int", "required": true},
+    "wait"     : {"type": "bool", "required": true, "description": "true 时排队等待而不是立即拒绝"}
+  },
+  "outputs": {
+    "status"    : {"type": "enum", "required": true, "enum": ["granted", "queued", "denied"]},
+    "allocation": {"type": "allocation", "required": false, "description": "granted 时必带"},
+    "request_id": {"type": "str", "required": false, "description": "queued 时必带"},
+    "position"  : {"type": "int", "required": false, "description": "排队位置"},
+    "reason"    : {"type": "str", "required": false, "description": "denied 原因"},
+    "warnings"  : {"type": "list[str]", "required": false}
+  },
+  "writes": {"allocation": "work.allocation", "request_id": "work.request_id", "position": "work.queue_position"},
+  "rules": {"reply": ["granted_needs_alloc_id", "queued_needs_request_id", "denied_needs_reason"]}
+}

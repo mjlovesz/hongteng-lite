@@ -1,0 +1,37 @@
+{
+  "id": "exp.prepare_experiment",
+  "kind": "agent_task",
+  "message_type": "subagent.task",
+  "operation": "prepare_experiment",
+  "role": "baseline_executor | experimenter",
+  "objective": "按实验目录规范准备好实验目录与分支",
+  "to": "coordinator",
+  "output_type": "experiment.prepared",
+  "interruptible": true,
+  "inputs": {
+    "workdir"          : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "exp_id"           : {"type": "str", "required": true},
+    "kind"             : {"type": "enum", "required": true, "enum": ["baseline", "cards", "merge"]},
+    "title"            : {"type": "str", "required": true},
+    "card"             : {"type": "dict", "required": false, "nullable": true, "description": "实验卡（基线为 null）"},
+    "baseline"         : {"type": "dict", "required": false, "nullable": true, "description": "基线实验信息"},
+    "code_repo"        : {"type": "dict", "required": false, "nullable": true, "description": "基线不拉分支时为 null"},
+    "suggested_exp_dir": {"type": "path", "required": true},
+    "allocation"       : {"type": "dict", "required": false, "nullable": true, "description": "分到的卡与端口"},
+    "keep_agent_alive" : {"type": "bool", "required": false, "description": "完成后是否保留实例"},
+    "citation"         : {"type": "dict", "required": false, "description": "引用声明要求：cited_experiences / failure_tags"}
+  },
+  "outputs": {
+    "exp_id"           : {"type": "str", "required": true, "description": "必须与任务里的 exp_id 一致"},
+    "exp_dir"          : {"type": "path", "required": true, "allow_empty": false, "description": "实验目录"},
+    "branch"           : {"type": "str", "required": false, "description": "代码分支（基线不拉分支）"},
+    "worktree"         : {"type": "str", "required": false, "description": "worktree 路径"},
+    "notes"            : {"type": "str", "required": false, "description": "准备过程备注"},
+    "cited_experiences": {"type": "list[str]", "required": false, "description": "本步实际依据的经验 id；一条没用就给 []（缺失不阻塞流程）"},
+    "failure_tags"     : {"type": "list[str]", "required": false, "description": "本步踩到的坑，复用经验条目的 tag"}
+  },
+  "deadline_seconds": 1800.0,
+  "max_attempts": 3,
+  "writes": {"exp_dir": "work.exp_dir", "branch": "work.branch", "worktree": "work.worktree", "notes": "work.prepare_notes"},
+  "rules": {"output": ["exp_id_matches_task"]}
+}

@@ -1,0 +1,12 @@
+{
+  "id": "cmd.resource.changed",
+  "kind": "command",
+  "message_type": "resource.changed",
+  "objective": "人告知卡池变化",
+  "to": "workflow",
+  "inputs": {
+    "machines": {"type": "list[dict]", "required": true, "allow_empty": false},
+    "ports"   : {"type": "dict", "required": false, "nullable": true}
+  },
+  "rules": {"request": ["machines_non_empty"]}
+}

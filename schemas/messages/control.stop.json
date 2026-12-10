@@ -1,0 +1,10 @@
+{
+  "id": "control.stop",
+  "kind": "control",
+  "message_type": "control.stop",
+  "objective": "run 已结束：协调者关闭全部在途与常驻实例、向用户汇报后退出循环",
+  "to": "coordinator",
+  "inputs": {
+    "reason": {"type": "str", "required": true, "description": "为什么结束：human_stop / target_reached / max_cycles_reached / no_more_experiments / 失败原因"}
+  }
+}

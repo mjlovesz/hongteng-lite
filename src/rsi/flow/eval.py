@@ -8,6 +8,14 @@
 - 不管：不读 `contract.yaml`，不知道约束与目标；不决定测哪些并发、何时停（由调用方传）；
   不做“是否采纳 / 是否达标”的判定（归 `compare` 与 workflow）；不启动、不停止被测服务。
 
+Nothing here is measured cold. The first request after a service start has no APC and pays
+the one-off start-up costs, so every measurement (`eval.perf`, `eval.final`, `eval.prof`)
+runs discarded warm-up runs of the same scenario first. A prof is collected as
+warm-up -> profiling on -> requests -> profiling off -> parse -> check the artifacts: the
+profiler is switched on before any profiled request, and it spans `prof_steps` steps
+(1 prefill + enough decode to fill about `prof_window_ms`), estimated from the average
+ttft / tpot of the experiment's own final test.
+
 `eval.perf` returns a fixed-shape `measured` record (concurrency / qps_total /
 qps_per_card / ttft_ms / tpot_ms) and persists it as `measured.json`, so consumers get the
 same structure without any agent retyping numbers. When a metric cannot be located the
@@ -43,6 +51,10 @@ DEFAULT_PERF_METRIC_MAP: dict[str, list[str]] = {
     "tpot_ms": ["time_per_output_token", "tpot", "tpot_ms"],
 }
 
+# Parsed files a usable torch_npu profile always has; one that is nowhere under the prof or
+# parse directory means the parse ran but produced nothing. Override via `eval_env.tools.prof_artifacts`.
+DEFAULT_PROF_ARTIFACTS = ["kernel_details.csv", "op_statistic.csv", "trace_view.json"]
+
 DEFAULT_EVAL_ENV: dict[str, Any] = {
     "schema_version": 1,
     "runner": {
@@ -56,8 +68,11 @@ DEFAULT_EVAL_ENV: dict[str, Any] = {
     "tools": {
         "aiperf_cmd": "aiperf",
         "evalscope_cmd": "evalscope",
-        "prof_trigger_cmd": "",   # Optional profiling trigger command template
-        "prof_parse_cmd": "",     # Optional profiling parse command template
+        "prof_start_cmd": "",     # Profiling on (service side) — required for `eval.prof`; may use {prof_steps}
+        "prof_request_cmd": "",   # Requests sent while profiling is on; empty = aiperf with the perf scenario
+        "prof_stop_cmd": "",      # Profiling off (service side); empty = the profiler stops by itself
+        "prof_parse_cmd": "",     # Analyze the collected profile — required for `eval.prof`
+        "prof_artifacts": DEFAULT_PROF_ARTIFACTS,  # Files the parse must produce; missing ones go to `warnings`
         "perf_metrics_map": DEFAULT_PERF_METRIC_MAP,
         "perf_profile_file": "profile_export.jsonl",  # Per-request export read for latency samples
         "perf_latency_scale": 1.0,  # Multiply extracted latencies to convert them to milliseconds
@@ -70,7 +85,10 @@ DEFAULT_EVAL_ENV: dict[str, Any] = {
     "defaults": {
         "timeout_seconds": 1800,
         "final_measured_runs": 3,  # measured runs per concurrency point in a final test
-        "final_warmup_runs": 1,  # discarded warm-up runs per concurrency point in a final test
+        "final_warmup_runs": 1,  # discarded warm-up runs per concurrency point in a final test (>= 1)
+        "warmup_runs": 1,  # discarded warm-up runs before an `eval.perf` run and before an `eval.prof` (>= 1)
+        "prof_window_ms": 2000,  # about how long one profile is: 1 prefill step + enough decode steps
+        "prof_steps": 21,  # steps per profile when no previous ttft / tpot is available to estimate them
     },
     "notes": "",
     "verified_at": "",
@@ -100,6 +118,13 @@ def normalize_eval_env(raw: dict[str, Any] | None = None) -> dict[str, Any]:
         raise ValueError("eval_env.tools.aiperf_cmd must be non-empty")
     if not str(env["tools"].get("evalscope_cmd") or "").strip():
         raise ValueError("eval_env.tools.evalscope_cmd must be non-empty")
+    for key in ("warmup_runs", "final_warmup_runs"):
+        if int(env["defaults"].get(key) or 0) < 1:
+            raise ValueError(f"eval_env.defaults.{key} must be >= 1: nothing is measured cold")
+    if float(env["defaults"].get("prof_window_ms") or 0) <= 0:
+        raise ValueError("eval_env.defaults.prof_window_ms must be > 0")
+    if int(env["defaults"].get("prof_steps") or 0) < 2:
+        raise ValueError("eval_env.defaults.prof_steps must be >= 2")
     return env
 
 
@@ -218,6 +243,11 @@ def _read_json_if_exists(path: Path) -> Any:
     if not path.exists():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _failure_detail(completed: subprocess.CompletedProcess[str]) -> str:
+    """The tail of what a failed command printed, its errors first."""
+    return (completed.stderr or completed.stdout or "").strip()[-1000:]
 
 
 # ----------------------------------------------------------------------
@@ -444,6 +474,37 @@ def run_perf(
     return record
 
 
+def run_warmups(count: int, *, prefix: str, **perf_kwargs: Any) -> list[dict[str, Any]]:
+    """Run `count` warm-up runs of one scenario. They are kept on disk and never measured.
+
+    Same endpoint, concurrency and scenario as the run that follows, so the prefix cache
+    (APC) and the service are already warm when the measured run starts.
+    """
+    return [run_perf(**perf_kwargs, run_tag=f"{prefix}_warmup{index}") for index in range(1, count + 1)]
+
+
+def warmup_failures(prefix: str, results: list[dict[str, Any]]) -> list[str]:
+    """Warm-up runs that produced no measurement; the run after them may still be cold."""
+    gaps: list[str] = []
+    for index, result in enumerate(results, start=1):
+        if result.get("dry_run"):
+            continue
+        measured = result.get("measured") or {}
+        if result.get("returncode", 0) == 0 and measured.get("extracted") is True:
+            continue
+        detail = result.get("error") or measured.get("extract_error") or "no metrics"
+        gaps.append(f"{prefix} 的 warmup{index} 没跑成，随后的测量可能含冷启动数据：{detail}")
+    return gaps
+
+
+def _warmup_count(raw: Any, eval_env: dict[str, Any], key: str) -> int:
+    """Warm-up runs before a measurement: the caller's number, else the `eval_env` default; never zero."""
+    count = int(raw if raw is not None else eval_env["defaults"].get(key, 1))
+    if count < 1:
+        raise EvalError(f"{key} must be >= 1: nothing is measured cold")
+    return count
+
+
 def run_accuracy(
     *,
     endpoint: str,
@@ -494,23 +555,194 @@ def run_accuracy(
     return record
 
 
+# ----------------------------------------------------------------------
+# Profiling window: how many steps, and what a parsed profile must contain
+# ----------------------------------------------------------------------
+
+
+def _same_path(value: Any) -> str | None:
+    """Compare two path strings for equality whatever way they are spelled."""
+    text = str(value or "").strip()
+    return os.path.normcase(os.path.abspath(text)) if text else None
+
+
+def _run_mean(measured: Any, field: str) -> float | None:
+    """Mean latency of one run: the average of its per-request samples, else the aggregate aiperf reported."""
+    value = measured.get(field) if isinstance(measured, dict) else None
+    if isinstance(value, list) and value:
+        samples = [item for item in value if isinstance(item, (int, float)) and not isinstance(item, bool)]
+        return sum(samples) / len(samples) if samples else None
+    return _as_number(value)
+
+
+def _point_mean(point: dict[str, Any], field: str) -> float | None:
+    """Average of one latency over every run of one concurrency point of a final test."""
+    values: list[float] = []
+    for run in point.get("runs") or []:
+        mean = _run_mean(run.get("measured"), field)
+        if mean is not None:
+            values.append(mean)
+    return sum(values) / len(values) if values else None
+
+
+def _final_record_for(workdir: str | Path, exp_dir: str | Path) -> dict[str, Any] | None:
+    """The newest final-test record measured in `exp_dir`.
+
+    Records are stored by `exp_id`; an experiment directory is the one thing every call
+    about that experiment already carries, so it is what the record is found by.
+    """
+    target = _same_path(exp_dir)
+    newest: dict[str, Any] | None = None
+    for path in sorted((Path(workdir) / "eval_records").glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or target is None or _same_path(data.get("exp_dir")) != target:
+            continue
+        if newest is None or str(data.get("created_at") or "") > str(newest.get("created_at") or ""):
+            newest = data
+    return newest
+
+
+def _closest_point(record: dict[str, Any], concurrency: int) -> dict[str, Any] | None:
+    """The concurrency point of a final test nearest to `concurrency`."""
+    points = [
+        point
+        for point in record.get("points") or []
+        if isinstance(point, dict) and isinstance(point.get("concurrency"), int)
+    ]
+    return min(points, key=lambda point: abs(point["concurrency"] - concurrency)) if points else None
+
+
+def _positive_or_none(value: Any) -> float | None:
+    number = _as_number(value)
+    return number if number is not None and number > 0 else None
+
+
+def estimate_prof_steps(ttft_ms: float | None, tpot_ms: float | None, *, window_ms: float, fallback: int) -> int:
+    """Steps one profile spans: 1 prefill step + the decode steps that fill `window_ms`.
+
+    ttft 1s and tpot 50ms in a 2s window give 1 + 20. The window is a rule of thumb: a
+    prefill slower than the window still leaves one decode step, and without both
+    latencies the fallback is used rather than skipping the profile.
+    """
+    if not ttft_ms or not tpot_ms or ttft_ms <= 0 or tpot_ms <= 0:
+        return int(fallback)
+    decode = max(1, round((window_ms - ttft_ms) / tpot_ms))
+    return 1 + int(decode)
+
+
+def prof_step_plan(
+    *,
+    workdir: str | Path,
+    exp_dir: str | Path,
+    concurrency: int,
+    window_ms: float,
+    fallback: int,
+    prof_steps: Any = None,
+    ttft_ms: Any = None,
+    tpot_ms: Any = None,
+) -> dict[str, Any]:
+    """How many steps this profile spans, where that estimate comes from, and what was missing.
+
+    Order: `prof_steps` as given -> `ttft_ms` / `tpot_ms` as given -> the averages of this
+    experiment's own final test at the closest concurrency -> the fallback, which is
+    reported so it never passes for an estimate.
+    """
+    plan: dict[str, Any] = {
+        "prof_steps": int(fallback),
+        "ttft_ms": None,
+        "tpot_ms": None,
+        "prof_window_ms": window_ms,
+        "steps_source": "default",
+        "latency_exp_id": None,
+        "latency_concurrency": None,
+        "warnings": [],
+    }
+    ttft: float | None = None
+    tpot: float | None = None
+    if prof_steps is not None:
+        plan["prof_steps"] = int(prof_steps)
+        if plan["prof_steps"] < 2:
+            raise EvalError("prof_steps must be >= 2: 1 prefill step + at least 1 decode step")
+        plan["steps_source"] = "given"
+        return plan
+    if ttft_ms is not None or tpot_ms is not None:
+        ttft, tpot = _positive_or_none(ttft_ms), _positive_or_none(tpot_ms)
+        if ttft is None or tpot is None:
+            raise EvalError("ttft_ms and tpot_ms are both needed to estimate prof_steps (both > 0)")
+        plan.update(steps_source="given", latency_concurrency=concurrency)
+    else:
+        record = _final_record_for(workdir, exp_dir)
+        point = _closest_point(record, concurrency) if record else None
+        ttft = _point_mean(point, "ttft_ms") if point else None
+        tpot = _point_mean(point, "tpot_ms") if point else None
+        if record and point and ttft and tpot:
+            plan.update(
+                steps_source="final_record",
+                latency_exp_id=record.get("exp_id"),
+                latency_concurrency=point["concurrency"],
+            )
+        else:
+            where = (
+                f"最终测试记录 {record.get('exp_id')} 里没有可用的 ttft/tpot"
+                if record
+                else f"{exp_dir} 下没有最终测试记录"
+            )
+            plan["warnings"].append(f"没有可用的前一次测试数据（{where}），step 用默认值 {fallback}")
+    plan.update(ttft_ms=ttft, tpot_ms=tpot)
+    plan["prof_steps"] = estimate_prof_steps(ttft, tpot, window_ms=window_ms, fallback=fallback)
+    return plan
+
+
+def missing_artifacts(patterns: list[str], roots: tuple[Path, ...]) -> list[str]:
+    """Declared parse artifacts that are nowhere under `roots`, at any depth."""
+    missing: list[str] = []
+    for pattern in patterns:
+        first = next((match for root in roots for match in root.rglob(pattern)), None)
+        if first is None:
+            missing.append(pattern)
+    return missing
+
+
+def _from_template(template: str, subst: dict[str, str]) -> list[str]:
+    """Fill a command template token by token: a path stays one argument, separators included."""
+    return [token.format(**subst) for token in shlex.split(template)]
+
+
 def collect_prof(
     *,
     endpoint: str,
     concurrency: int,
     exp_dir: str | Path,
     eval_env: dict[str, Any],
+    prof_steps: int,
     label: str = "",
     isl: int | None = None,
     osl: int | None = None,
     apc: float | None = None,
+    dataset: str | None = None,
+    warmup_runs: int = 1,
     extra_args: list[str] | None = None,
     dry_run: bool = False,
     runner: CommandRunner = _default_runner,
 ) -> dict[str, Any]:
-    """Collect prof once for the exact parameters supplied by caller."""
+    """Collect prof once, in the order that makes the profile usable.
+
+    warm-up (same scenario, discarded) -> profiling on -> requests -> profiling off ->
+    parse -> check the parsed artifacts. Profiling is switched on before any profiled
+    request is sent, and the profile spans `prof_steps` steps (1 prefill + decode). The
+    commands come from the `eval_env.tools` templates; `prof_start_cmd` and
+    `prof_parse_cmd` are required, because a profile that was never switched on or never
+    parsed is not a usable result.
+    """
     if concurrency <= 0:
         raise EvalError("concurrency must be a positive integer")
+    if prof_steps < 2:
+        raise EvalError("prof_steps must be >= 2: 1 prefill step + at least 1 decode step")
+    if warmup_runs < 1:
+        raise EvalError("warmup_runs must be >= 1: nothing is measured cold")
     exp_root = ensure_experiment_layout(exp_dir)
     url = _endpoint_url(endpoint)
     tag = f"{label}_c{concurrency}" if label else f"c{concurrency}"
@@ -521,8 +753,14 @@ def collect_prof(
     hostprof_out.mkdir(parents=True, exist_ok=True)
     parse_out.mkdir(parents=True, exist_ok=True)
 
-    trigger_tpl = str(eval_env["tools"].get("prof_trigger_cmd") or "").strip()
-    parse_tpl = str(eval_env["tools"].get("prof_parse_cmd") or "").strip()
+    tools = eval_env["tools"]
+    start_tpl = str(tools.get("prof_start_cmd") or "").strip()
+    request_tpl = str(tools.get("prof_request_cmd") or "").strip()
+    stop_tpl = str(tools.get("prof_stop_cmd") or "").strip()
+    parse_tpl = str(tools.get("prof_parse_cmd") or "").strip()
+    missing = [name for name, template in (("prof_start_cmd", start_tpl), ("prof_parse_cmd", parse_tpl)) if not template]
+    if missing:
+        raise EvalError("eval_env.tools is missing the prof command templates: " + ", ".join(missing))
     timeout = float(eval_env["defaults"].get("timeout_seconds", 1800))
     extra_env = eval_env["runner"].get("env_vars") or {}
 
@@ -537,22 +775,31 @@ def collect_prof(
         "isl": "" if isl is None else str(int(isl)),
         "osl": "" if osl is None else str(int(osl)),
         "apc": "" if apc is None else str(float(apc)),
+        "prof_steps": str(prof_steps),
     }
 
-    if trigger_tpl:
-        inner = shlex.split(trigger_tpl.format(**subst))
+    if request_tpl:
+        request = _from_template(request_tpl, subst)
     else:
-        aiperf_bin = shlex.split(str(eval_env["tools"]["aiperf_cmd"]))
-        inner = [*aiperf_bin, "--url", url, "--concurrency", str(concurrency), "--profile", "--output-dir", str(prof_out)]
+        aiperf_bin = shlex.split(str(tools["aiperf_cmd"]))
+        request = [*aiperf_bin, "--url", url, "--concurrency", str(concurrency), "--output-dir", str(prof_out)]
         if isl is not None:
-            inner.extend(["--isl", str(int(isl))])
+            request.extend(["--isl", str(int(isl))])
         if osl is not None:
-            inner.extend(["--osl", str(int(osl))])
+            request.extend(["--osl", str(int(osl))])
         if apc is not None:
-            inner.extend(["--apc", str(float(apc))])
+            request.extend(["--apc", str(float(apc))])
+        dataset_ref = dataset or eval_env["datasets"].get("perf_dataset") or ""
+        if dataset_ref:
+            request.extend(["--dataset", str(dataset_ref)])
     if extra_args:
-        inner.extend(str(a) for a in extra_args)
-    wrapped = _wrap_command(inner, eval_env)
+        request.extend(str(a) for a in extra_args)
+    commands = {
+        "start": _wrap_command(_from_template(start_tpl, subst), eval_env),
+        "request": _wrap_command(request, eval_env),
+        "stop": _wrap_command(_from_template(stop_tpl, subst), eval_env) if stop_tpl else [],
+        "parse": _wrap_command(_from_template(parse_tpl, subst), eval_env),
+    }
 
     record: dict[str, Any] = {
         "endpoint": url,
@@ -561,21 +808,74 @@ def collect_prof(
         "prof_dir": str(prof_out),
         "hostprof_dir": str(hostprof_out),
         "parse_dir": str(parse_out),
-        "command": wrapped,
+        "prof_steps": prof_steps,
+        "warmup_runs": warmup_runs,
+        "commands": commands,
+        "command": commands["request"],
         "dry_run": dry_run,
+        "parse_ok": None,
+        "warnings": [],
     }
-    if not dry_run:
-        completed = runner(wrapped, exp_root, extra_env, timeout)
-        record["returncode"] = completed.returncode
-        (prof_out / "stdout.log").write_text(completed.stdout or "", encoding="utf-8")
-        (prof_out / "stderr.log").write_text(completed.stderr or "", encoding="utf-8")
-        if completed.returncode != 0:
-            record["error"] = (completed.stderr or completed.stdout).strip()[-1000:]
-        elif parse_tpl:
-            parse_cmd = _wrap_command(shlex.split(parse_tpl.format(**subst)), eval_env)
-            parsed = runner(parse_cmd, exp_root, extra_env, timeout)
-            record["parse_command"] = parse_cmd
-            record["parse_returncode"] = parsed.returncode
+    if dry_run:
+        return record
+
+    warnings: list[str] = []
+    errors: list[str] = []
+
+    def run_step(name: str, log_name: str = "") -> subprocess.CompletedProcess[str]:
+        """Run one command of the sequence and keep its logs and exit code."""
+        completed = runner(commands[name], exp_root, extra_env, timeout)
+        stem = f"{log_name}." if log_name else ""
+        (prof_out / f"{stem}stdout.log").write_text(completed.stdout or "", encoding="utf-8")
+        (prof_out / f"{stem}stderr.log").write_text(completed.stderr or "", encoding="utf-8")
+        record[f"{name}_returncode"] = completed.returncode
+        if name == "request":
+            record["returncode"] = completed.returncode
+        return completed
+
+    warnings += warmup_failures(
+        tag,
+        run_warmups(
+            warmup_runs,
+            prefix=tag,
+            endpoint=url,
+            concurrency=concurrency,
+            exp_dir=exp_root,
+            eval_env=eval_env,
+            isl=isl,
+            osl=osl,
+            apc=apc,
+            dataset=dataset,
+            runner=runner,
+        ),
+    )
+    if osl is not None and osl < prof_steps - 1:
+        # One request at a time is 1 prefill + `osl` decode steps; a longer window runs into
+        # the next request's prefill instead of staying on decode.
+        warnings.append(f"osl={osl} 小于窗口里的 decode 步数 {prof_steps - 1}，单并发的 prof 会跨到下一个请求的 prefill")
+    started = run_step("start", "start")
+    if started.returncode != 0:
+        errors.append(f"profiling 没开起来：{_failure_detail(started)}")
+    else:
+        sent = run_step("request")
+        if sent.returncode != 0:
+            errors.append(f"开着 profiling 的请求没跑成：{_failure_detail(sent)}")
+        if commands["stop"]:
+            stopped = run_step("stop", "stop")
+            if stopped.returncode != 0:
+                warnings.append(f"profiling 可能没停掉：{_failure_detail(stopped)}")
+        if not errors:
+            parsed = run_step("parse", "parse")
+            if parsed.returncode != 0:
+                errors.append(f"prof 没解析出来：{_failure_detail(parsed)}")
+            else:
+                absent = missing_artifacts(list(tools.get("prof_artifacts") or []), (prof_out, parse_out))
+                record["parse_ok"] = not absent
+                if absent:
+                    warnings.append("prof 解析后缺产物：" + ", ".join(absent))
+    record["warnings"] = warnings
+    if errors:
+        record["error"] = "; ".join(errors)
     return record
 
 
@@ -636,6 +936,7 @@ def record_view(record: dict[str, Any]) -> dict[str, Any]:
         "concurrencies": record.get("concurrencies"),
         "measured_runs": record.get("measured_runs"),
         "warmup_runs": record.get("warmup_runs"),
+        "warmup_failures": record.get("warmup_failures") or [],
         "exp_dir": record.get("exp_dir"),
         "complete": record.get("complete"),
         "problems": record.get("problems") or [],
@@ -668,17 +969,18 @@ def run_final(
 ) -> dict[str, Any]:
     """Run the final test of one experiment and store it as `<workdir>/eval_records/<exp_id>.json`.
 
-    Every concurrency point gets `warmup_runs` discarded runs followed by `measured_runs`
-    measured runs. Raw per-request samples stay in the record file; replies carry
-    `record_summary` only. No SLO or improvement verdict is produced here.
+    Every concurrency point gets `warmup_runs` discarded runs (at least one: nothing is
+    measured cold) followed by `measured_runs` measured runs. Raw per-request samples stay
+    in the record file; replies carry `record_summary` only. No SLO or improvement verdict
+    is produced here.
     """
     defaults = eval_env.get("defaults") or {}
     runs_total = int(measured_runs or defaults.get("final_measured_runs") or 3)
     warmups = int(defaults.get("final_warmup_runs", 1) if warmup_runs is None else warmup_runs)
     if runs_total < 1:
         raise EvalError("measured_runs must be >= 1")
-    if warmups < 0:
-        raise EvalError("warmup_runs must be >= 0")
+    if warmups < 1:
+        raise EvalError("warmup_runs must be >= 1: nothing is measured cold")
     if not concurrencies:
         raise EvalError("concurrencies must be a non-empty list")
 
@@ -686,6 +988,7 @@ def run_final(
     url = _endpoint_url(endpoint)
     points: list[dict[str, Any]] = []
     problems: list[str] = []
+    warmup_gaps: list[str] = []
     for raw_concurrency in concurrencies:
         concurrency = int(raw_concurrency)
         common = {
@@ -701,8 +1004,7 @@ def run_final(
             "dry_run": dry_run,
             "runner": runner,
         }
-        for index in range(1, warmups + 1):
-            run_perf(**common, run_tag=f"final_c{concurrency}_warmup{index}")
+        warmup_gaps += warmup_failures(f"c{concurrency}", run_warmups(warmups, prefix=f"final_c{concurrency}", **common))
         runs: list[dict[str, Any]] = []
         for index in range(1, runs_total + 1):
             tag = f"final_c{concurrency}_run{index}"
@@ -751,6 +1053,7 @@ def run_final(
         "concurrencies": [int(item) for item in concurrencies],
         "measured_runs": runs_total,
         "warmup_runs": warmups,
+        "warmup_failures": warmup_gaps,
         "exp_dir": str(exp_root),
         "points": points,
         "accuracy": accuracy,
@@ -786,9 +1089,10 @@ def handle(message: MessageEnvelope, context: HandlerContext) -> HandlerResult:
     Accepted message_types:
       - `eval.env_save`: validate and persist `<workdir>/eval_env.yaml`
       - `eval.env_get`:  check whether `<workdir>/eval_env.yaml` exists and return it
-      - `eval.perf`:     run `aiperf` for caller-specified concurrency & scenario parameters
+      - `eval.perf`:     warm up, then run `aiperf` for caller-specified concurrency & scenario parameters
       - `eval.accuracy`: run `evalscope` for caller-specified datasets
-      - `eval.prof`:     collect prof for caller-specified concurrency & scenario parameters
+      - `eval.prof`:     warm up, profiling on, requests, profiling off, parse, check the artifacts
+                         — for caller-specified concurrency & scenario parameters
       - `eval.final`:    final test (warm-up + N measured runs per point), stored by `exp_id`
       - `eval.record_get`: return the view (per-run statistics) of an experiment's stored record
     """
@@ -894,6 +1198,7 @@ def handle(message: MessageEnvelope, context: HandlerContext) -> HandlerResult:
         view = record_view(record)
         # A record with holes in it must not look like a clean one: say what is missing.
         warnings = [f"最终测试未完成：{item}" for item in (record.get("problems") or [])]
+        warnings += list(view.get("warmup_failures") or [])
         reply = reply_envelope(
             message,
             actor="eval",
@@ -915,6 +1220,7 @@ def handle(message: MessageEnvelope, context: HandlerContext) -> HandlerResult:
     except (OSError, ValueError) as error:
         raise ModuleFailure(f"eval_env.yaml not ready under {workdir}: {error}") from error
 
+    warmup_notes: list[str] = []
     try:
         if msg_type == "eval.perf":
             if "concurrency" in payload:
@@ -927,22 +1233,24 @@ def handle(message: MessageEnvelope, context: HandlerContext) -> HandlerResult:
             osl = int(payload["osl"]) if payload.get("osl") is not None else None
             apc = float(payload["apc"]) if payload.get("apc") is not None else None
             device_count = int(payload["device_count"]) if payload.get("device_count") else None
-            results = [
-                run_perf(
-                    endpoint=endpoint,
-                    concurrency=conc,
-                    exp_dir=exp_dir,
-                    eval_env=eval_env,
-                    isl=isl,
-                    osl=osl,
-                    apc=apc,
-                    dataset=payload.get("dataset"),
-                    extra_args=extra_args,
-                    device_count=device_count,
-                    dry_run=dry_run,
-                )
-                for conc in concs
-            ]
+            warmups = _warmup_count(payload.get("warmup_runs"), eval_env, "warmup_runs")
+            results = []
+            for conc in concs:
+                common = {
+                    "endpoint": endpoint,
+                    "concurrency": conc,
+                    "exp_dir": exp_dir,
+                    "eval_env": eval_env,
+                    "isl": isl,
+                    "osl": osl,
+                    "apc": apc,
+                    "dataset": payload.get("dataset"),
+                    "extra_args": extra_args,
+                    "device_count": device_count,
+                    "dry_run": dry_run,
+                }
+                warmup_notes += warmup_failures(f"c{conc}", run_warmups(warmups, prefix=f"c{conc}", **common))
+                results.append(run_perf(**common))
             reply_payload = {
                 "operation": "perf",
                 "exp_dir": exp_dir,
@@ -966,28 +1274,43 @@ def handle(message: MessageEnvelope, context: HandlerContext) -> HandlerResult:
         else:
             if "concurrency" not in payload:
                 raise PermanentMessageError("eval.prof requires payload.concurrency (positive int)")
+            concurrency = int(payload["concurrency"])
             isl = int(payload["isl"]) if payload.get("isl") is not None else None
             osl = int(payload["osl"]) if payload.get("osl") is not None else None
             apc = float(payload["apc"]) if payload.get("apc") is not None else None
+            plan = prof_step_plan(
+                workdir=workdir,
+                exp_dir=exp_dir,
+                concurrency=concurrency,
+                window_ms=float(eval_env["defaults"].get("prof_window_ms") or 2000),
+                fallback=int(eval_env["defaults"].get("prof_steps") or 21),
+                prof_steps=payload.get("prof_steps"),
+                ttft_ms=payload.get("ttft_ms"),
+                tpot_ms=payload.get("tpot_ms"),
+            )
             res = collect_prof(
                 endpoint=endpoint,
-                concurrency=int(payload["concurrency"]),
+                concurrency=concurrency,
                 exp_dir=exp_dir,
                 eval_env=eval_env,
+                prof_steps=plan["prof_steps"],
                 label=str(payload.get("label") or ""),
                 isl=isl,
                 osl=osl,
                 apc=apc,
+                warmup_runs=_warmup_count(payload.get("warmup_runs"), eval_env, "warmup_runs"),
                 extra_args=extra_args,
                 dry_run=dry_run,
             )
-            reply_payload = {"operation": "prof", "exp_dir": exp_dir, **res}
+            # What the estimate was based on travels with the profile, so nobody has to re-derive it.
+            reply_payload = {"operation": "prof", "exp_dir": exp_dir, **plan, **res}
+            reply_payload["warnings"] = [*plan["warnings"], *(res.get("warnings") or [])]
     except (ValueError, EvalError, OSError, TypeError) as error:
         raise ModuleFailure(f"{msg_type} failed: {error}") from error
 
     # Degraded results (a run that produced no metrics, an accuracy run without a score)
     # are reported instead of being passed off as a clean answer.
-    warnings: list[str] = []
+    warnings: list[str] = list(warmup_notes)
     if msg_type == "eval.perf":
         for item in reply_payload.get("results") or []:
             measured = (item or {}).get("measured") or {}
@@ -997,6 +1320,8 @@ def handle(message: MessageEnvelope, context: HandlerContext) -> HandlerResult:
                 )
     elif msg_type == "eval.accuracy" and reply_payload.get("score") is None:
         warnings.append(f"精度测试没有分数：{reply_payload.get('error') or 'no score returned'}")
+    elif msg_type == "eval.prof":
+        warnings = list(reply_payload.pop("warnings", None) or [])
     if warnings:
         reply_payload = {**reply_payload, "warnings": warnings}
 
