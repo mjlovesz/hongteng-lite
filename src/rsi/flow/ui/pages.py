@@ -675,19 +675,41 @@ def _experiment_detail(ctx: Any) -> str:
     )
 
 
+def _prediction_text(prediction: dict[str, Any]) -> str:
+    """把 prediction（metric / direction / low..high）拼成一句人读的话。"""
+    metric = prediction.get("metric") or ""
+    if not metric:
+        return "—"
+    low, high = prediction.get("low"), prediction.get("high")
+    span = f"{low}~{high}%" if low is not None and high is not None else "—"
+    arrow = "↑" if prediction.get("direction") == "up" else ("↓" if prediction.get("direction") == "down" else "")
+    return f"{metric} {arrow} {span}".strip()
+
+
 def _experiment_card_block(ctx: Any, card: dict[str, Any]) -> str:
     """实验卡：结构化字段（账本里 SE 出的卡）+ 卡原文（md 渲染，可折叠）。"""
     if not card.get("title") and not card.get("original"):
         return '<p class="muted small">这台实验没有实验卡（基线或 SE 未给卡）。</p>'
     accuracy = card.get("may_affect_accuracy")
+    prediction = card.get("prediction") if isinstance(card.get("prediction"), dict) else {}
+    equivalence = card.get("equivalence") if isinstance(card.get("equivalence"), dict) else {}
     pairs = [
         ("卡标题", esc(card.get("title") or "—")),
+        ("诊断", esc(card.get("diagnosis_id") or "—")),
+        ("改动面", esc(f'{card.get("surface") or "—"} · {card.get("scope") or "—"}')),
+        ("预测", esc(_prediction_text(prediction))),
+        ("等价性", esc(f'{equivalence.get("level") or "—"} · {equivalence.get("evidence") or "—"}')),
         ("预期收益", esc(card.get("expected_gain") or "—")),
         ("影响精度", "是" if accuracy else ("否" if accuracy is not None else "—")),
         ("卡数", esc(card.get("cards") if card.get("cards") is not None else "—")),
         ("基线 / 分支", esc(f'{card.get("baseline_exp_id") or "—"} · 从 {card.get("branch_from") or "—"} 拉分支')),
+        ("先做判别", "是" if card.get("probe_first") else "否"),
     ]
     body = [kv(pairs)]
+    if card.get("mechanism"):
+        body.append(f'<p class="small muted">机制：{esc(card["mechanism"])}</p>')
+    if card.get("fallback"):
+        body.append(f'<p class="small muted">回滚：{esc(card["fallback"])}</p>')
     if card.get("rationale"):
         body.append(f'<p class="small muted">依据（原样）：</p><blockquote><p class="small">{esc(card["rationale"])}</p></blockquote>')
     original = card.get("original")
@@ -1339,7 +1361,11 @@ def chain(ctx: Any) -> str:
             "<b>载体</b>是信封 <code>kind</code>，<b>目的</b>是 <code>message_type</code>（agent 任务带 operation、"
             "模块调用带 call_id），<b>结果</b>按回执配对得出（五种说法：已回 / 失败回执 / 仍在等 / 不等了 / 迟到），"
             "<b>落在哪</b>是这个信封所在的 <code>inbox.jsonl</code>。</p>"
-            "<p class=\"small muted\">时间与步骤取自账本里保存的等待记录；拿不到精确步骤的会在前面加 <code>~</code> 表示推断。</p>",
+            "<p class=\"small muted\">时间与步骤取自账本里保存的等待记录；拿不到精确步骤的会在前面加 <code>~</code> 表示推断。</p>"
+            "<p class=\"small muted\"><b>和「等待簿」的区别</b>：这一页是<b>全部消息的流水</b>——workflow 派出去的请求、"
+            "各模块的回执、事件、driver 的唤醒、人直接发的消息，一条不落（只看最近 300 条）。"
+            "「等待簿」只记 <b>workflow 发出去、正在等回执</b>的那些，并带期限、剩余时间、重试次数与是否卡流程；"
+            f'想看「现在卡在等谁」去 <a href="{esc(ctx.url("waits"))}">等待簿</a>。</p>',
         ),
         f'<div id="frag-chain" data-frag="chain">{frag_chain(ctx, items)}</div>',
     ]
@@ -1553,7 +1579,11 @@ def waits(ctx: Any) -> str:
             "例如 <code>exp20 在等 mainAgent 把「按实验目录规范准备好实验目录和分支」做完"
             "（等 subAgent · 第 1/3 次 · 还剩 12m）</code>——它没回来，这台实验就不会往下走。</p>"
             "<p class=\"small muted\">「回执」= 对方发回来的那条消息；「在途」= 还在等；"
-            "「过期」= 过了期限但还没人处理（那种情况一般是 workflow 没被唤醒，去看驱动进程）。</p>",
+            "「过期」= 过了期限但还没人处理（那种情况一般是 workflow 没被唤醒，去看驱动进程）。</p>"
+            "<p class=\"small muted\"><b>和「交互链」的区别</b>：这一页记的是 <b>workflow 发出去、在等回执</b> 的请求，"
+            "带期限、重试、是否卡流程；「交互链」是<b>全部消息</b>的流水（含各模块回执、事件、driver 唤醒、人直接发的），"
+            "并把请求和回执配起来看结果与耗时。看「谁在等、等多久」在这里，"
+            f'看「消息怎么流转」去 <a href="{esc(ctx.url("chain"))}">交互链</a>。</p>',
             "why",
         ),
         f'<div id="frag-waits" data-frag="waits">{_pending_block(ctx)}<h2>登记簿</h2>'

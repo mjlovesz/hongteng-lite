@@ -515,6 +515,9 @@ class Context:
                     text = ""
                 if text:
                     original = {"rel": rel, "html": mdlite.render(text), "url": self.report_url(rel)}
+        change = card.get("change") if isinstance(card.get("change"), dict) else {}
+        prediction = card.get("prediction") if isinstance(card.get("prediction"), dict) else {}
+        equivalence = card.get("equivalence") if isinstance(card.get("equivalence"), dict) else {}
         return {
             "title": str(card.get("title") or ""),
             "rationale": str(card.get("rationale") or ""),
@@ -525,6 +528,19 @@ class Context:
             "branch_from": card.get("branch_from"),
             "card_file": path,
             "original": original,
+            "diagnosis_id": str(card.get("diagnosis_id") or ""),
+            "mechanism": str(card.get("mechanism") or ""),
+            "surface": str(change.get("surface") or ""),
+            "scope": str(change.get("scope") or ""),
+            "prediction": {
+                "metric": str(prediction.get("metric") or ""),
+                "direction": str(prediction.get("direction") or ""),
+                "low": prediction.get("low"),
+                "high": prediction.get("high"),
+            },
+            "equivalence": {"level": str(equivalence.get("level") or ""), "evidence": str(equivalence.get("evidence") or "")},
+            "fallback": str(card.get("fallback") or ""),
+            "probe_first": card.get("probe_first"),
         }
 
     def exp_entries(self, row: dict[str, Any]) -> list[dict[str, Any]]:

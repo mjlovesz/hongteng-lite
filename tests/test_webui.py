@@ -1084,6 +1084,16 @@ class ControlPlaneTests(unittest.TestCase):
         self.assertIn("baseline.result_md", page)
         self.assertIn("基线", page)
 
+    def test_waits_and_chain_explain_each_other(self) -> None:
+        """两页容易混：各自都要一句"和另一页的区别"，并互相链过去。"""
+        base = self.read_only.server_address[1]
+        waits = self.get(base, f"/r/{self.run_id}/waits")
+        self.assertIn("和「交互链」的区别", waits)
+        self.assertIn(f'href="/r/{self.run_id}/chain"', waits)
+        chain = self.get(base, f"/r/{self.run_id}/chain")
+        self.assertIn("和「等待簿」的区别", chain)
+        self.assertIn(f'href="/r/{self.run_id}/waits"', chain)
+
     def test_waits_page_explains_itself(self) -> None:
         """等待簿不能只摆字段：要说明它是干什么的，并把在途那条用人话讲出来。"""
         base = self.read_only.server_address[1]
