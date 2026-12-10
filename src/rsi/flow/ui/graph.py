@@ -63,6 +63,7 @@ class Edge:
     dst: str
     kind: str  # declared / common
     back: bool = False
+    main: bool = False  # 主链路（相邻两列）：默认画实线，其余的"兜底/跳步"边默认收起来
 
 
 @dataclass(slots=True)
@@ -75,6 +76,7 @@ class Graph:
     width: int
     height: int
     terminals: list[str]
+    show_alt: bool = False
 
     def node(self, name: str) -> Node | None:
         return next((item for item in self.nodes if item.name == name), None)
@@ -82,6 +84,10 @@ class Graph:
     @property
     def current(self) -> str:
         return next((item.name for item in self.nodes if item.current), "")
+
+    def edge_counts(self) -> dict[str, int]:
+        main = sum(1 for edge in self.edges if edge.main)
+        return {"main": main, "alt": len(self.edges) - main, "all": len(self.edges)}
 
 
 def machine_for(kind: str) -> type:
@@ -106,39 +112,59 @@ def build(
     *,
     current: str | None = None,
     visited: Iterable[str] | None = None,
+    show_alt: bool = False,
 ) -> Graph:
-    """把一台机器摊成 `Graph`。`current` / `visited` 只影响高亮，不影响拓扑。"""
+    """把一台机器摊成 `Graph`。`current` / `visited` 只影响高亮，不影响拓扑。
+
+    排层：状态类的**声明顺序**是一列一列往下走的流水线；`targets` 完全相同的两个状态是
+    "二选一"（如 `probe | develop`），放在同一列、上下两行。这样主链路是一条直线，
+    不会像单行平铺那样被 29 条边连成一团。
+    """
     machine = machine_for(kind)
     marks = {str(item) for item in (visited or [])}
     states = machine.states
     terminals = list(machine.terminals)
     common = set(machine.common_targets)
 
+    # 列号：按声明顺序，但"targets 相同"的相邻状态合并成一列（二选一分支）
+    columns: list[list[str]] = []
+    for name in states:
+        targets = frozenset(machine.exits(states[name]))
+        if columns:
+            last = columns[-1][0]
+            if frozenset(machine.exits(states[last])) == targets:
+                columns[-1].append(name)
+                continue
+        columns.append([name])
+
     nodes: list[Node] = []
-    for col, name in enumerate(states):
-        cls = states[name]
-        nodes.append(
-            Node(
-                name=name,
-                label=str(getattr(cls, "label", "") or name),
-                terminal=False,
-                col=col,
-                row=0,
-                actions=accepts(cls),
-                current=name == current,
-                visited=name in marks,
-                common=name in common,
+    col_of: dict[str, int] = {}
+    for col, names in enumerate(columns):
+        for row, name in enumerate(names):
+            cls = states[name]
+            col_of[name] = col
+            nodes.append(
+                Node(
+                    name=name,
+                    label=str(getattr(cls, "label", "") or name),
+                    terminal=False,
+                    col=col,
+                    row=row,
+                    actions=accepts(cls),
+                    current=name == current,
+                    visited=name in marks,
+                    common=name in common,
+                )
             )
-        )
-    first_terminal_col = len(states)
+    terminal_col = len(columns)
     for offset, name in enumerate(terminals):
         nodes.append(
             Node(
                 name=name,
                 label=name,
                 terminal=True,
-                col=first_terminal_col + offset,
-                row=1,
+                col=terminal_col + offset,
+                row=0,
                 current=name == current,
                 visited=name in marks,
             )
@@ -151,14 +177,18 @@ def build(
         for target in sorted(machine.exits(cls)):
             dst = by_name.get(target)
             if dst is None:
-                continue  # 自检会挡住这种图；这里不画一条假边
-            back = dst.col <= src.col and dst.row >= src.row and dst.name != src.name
+                continue
+            back = dst.col <= src.col
+            # 主链路：往右走一列（含 probe|develop 这种同列二选一之后汇到下一列）。
+            # 其余都是"跳步/兜底"边（直接去 release、wrap_up、done），默认收起来，一页只留主链。
+            main = dst.col == src.col + 1
             edges.append(
                 Edge(
                     src=name,
                     dst=target,
                     kind="common" if target in common and target not in cls.targets else "declared",
                     back=bool(back),
+                    main=bool(main),
                 )
             )
     width, height = _size(nodes)
@@ -171,6 +201,7 @@ def build(
         width=width,
         height=height,
         terminals=terminals,
+        show_alt=show_alt,
     )
 
 
@@ -215,7 +246,11 @@ def _clip(text: str, limit: int = 11) -> str:
 
 
 def svg(graph: Graph) -> str:
-    """画一张图。前向边向下鼓，回边向上绕，公共出边虚线——一眼能分出"正常流水"和"随时可能"。"""
+    """画一张图。主链路实线直箭头；回边向上小弧；"跳步/兜底"边只在 `show_alt` 时用浅虚线补上。
+
+    默认不画兜底边不是因为它们不存在，而是因为它们会把 12 个状态连成一团（每个状态都能
+    直接去 release），反而看不清主线。要全看就 `?edges=all`。
+    """
     by_name = {item.name: item for item in graph.nodes}
     parts: list[str] = [
         f'<svg viewBox="0 0 {graph.width} {graph.height}" role="img" '
@@ -227,39 +262,47 @@ def svg(graph: Graph) -> str:
     ]
     # 先画边，再画节点（节点盖住线头）
     for index, edge in enumerate(graph.edges):
+        if not edge.main and not graph.show_alt:
+            continue
         src, dst = by_name.get(edge.src), by_name.get(edge.dst)
         if src is None or dst is None:
             continue
         x1, y1, w1, h1 = node_box(src)
         x2, y2, w2, h2 = node_box(dst)
         if edge.back:
+            # 回边（queued ⇄ polling）：从顶上绕一小段
             start = (x1 + w1 / 2, y1)
             end = (x2 + w2 / 2, y2)
-            lift = 26 + 10 * (index % 3)
+            lift = 18
             path = (
                 f"M{start[0]:.0f},{start[1]:.0f} C{start[0]:.0f},{start[1] - lift:.0f} "
                 f"{end[0]:.0f},{end[1] - lift:.0f} {end[0]:.0f},{end[1]:.0f}"
             )
-        elif dst.row > src.row:
-            start = (x1 + w1 / 2, y1 + h1)
-            end = (x2 + w2 / 2, y2)
-            path = f"M{start[0]:.0f},{start[1]:.0f} C{start[0]:.0f},{(start[1] + end[1]) / 2:.0f} {end[0]:.0f},{(start[1] + end[1]) / 2:.0f} {end[0]:.0f},{end[1]:.0f}"
-        else:
+        elif edge.main:
+            # 主链路：从右边中点直着连到下一列左边中点（同行就是一条横线）
             start = (x1 + w1, y1 + h1 / 2)
             end = (x2, y2 + h2 / 2)
-            bow = 14 + 8 * (index % 3)
-            mid_y = start[1] + bow
+            path = f"M{start[0]:.0f},{start[1]:.0f} L{end[0]:.0f},{end[1]:.0f}"
+        else:
+            # 跳步/兜底：浅虚线，走在图下方，避免和主线交叉成一团
+            start = (x1 + w1 / 2, y1 + h1)
+            end = (x2 + w2 / 2, y2 + h2)
+            drop = 22 + 8 * (index % 4)
             path = (
-                f"M{start[0]:.0f},{start[1]:.0f} C{(start[0] + end[0]) / 2:.0f},{mid_y:.0f} "
-                f"{(start[0] + end[0]) / 2:.0f},{mid_y:.0f} {end[0]:.0f},{end[1]:.0f}"
+                f"M{start[0]:.0f},{start[1]:.0f} C{start[0]:.0f},{start[1] + drop:.0f} "
+                f"{end[0]:.0f},{end[1] + drop:.0f} {end[0]:.0f},{end[1]:.0f}"
             )
-        dashed = ' stroke-dasharray="4 3"' if edge.kind == "common" else ""
-        marker = "ahr" if (src.current or dst.current) else "ah"
-        stroke = "#b02a44" if (src.current or dst.current) else "#c9bdb9"
+        touched = src.current or dst.current
+        if edge.main:
+            stroke, width, dash = ("#b02a44" if touched else "#9c8f8c"), 1.6, ""
+        else:
+            stroke, width, dash = "#c9bdb9", 1.1, ' stroke-dasharray="3 3"'
+        marker = "ahr" if touched and edge.main else "ah"
         parts.append(
-            f'<path d="{path}" fill="none" stroke="{stroke}" stroke-width="1.4"{dashed} '
-            f'marker-end="url(#{marker})"><title>{_esc(edge.src)} → {_esc(edge.dst)}'
-            f'{"（公共出边）" if edge.kind == "common" else ""}</title></path>'
+            f'<path d="{path}" fill="none" stroke="{stroke}" stroke-width="{width}"{dash} '
+            f'opacity="{1 if edge.main else 0.7}" marker-end="url(#{marker})">'
+            f"<title>{_esc(edge.src)} → {_esc(edge.dst)}"
+            f'{"（兜底/跳步）" if not edge.main else ""}</title></path>'
         )
     for node in graph.nodes:
         x, y, w, h = node_box(node)

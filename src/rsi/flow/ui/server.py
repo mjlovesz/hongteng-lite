@@ -346,8 +346,50 @@ class Context:
         return (state.get("updated_at"), counts)
 
     def graph(self, kind: str, *, current: str | None = None) -> graph_mod.Graph:
-        visited = [item["name"] for item in self.track if item["visited"]]
-        return graph_mod.build(kind, current=current if current is not None else self.head.get("stage"), visited=visited)
+        """两张图：run 的"走过"来自阶段轨；实验的"走过"来自这个实验自己留下的 step 痕迹。"""
+        if kind == graph_mod.RUN:
+            visited = [item["name"] for item in self.track if item["visited"]]
+        else:
+            exp_id = self.selected_exp or (self.experiments[0]["exp_id"] if self.experiments else None)
+            visited = self.exp_steps(exp_id)
+            if current is None:
+                current = self.exp_step(exp_id)
+        show_alt = (self._query_first("edges") or "") == "all"
+        return graph_mod.build(
+            kind,
+            current=current if current is not None else self.head.get("stage"),
+            visited=visited,
+            show_alt=show_alt,
+        )
+
+    def exp_steps(self, exp_id: str | None) -> list[str]:
+        """这台实验"走过哪些步骤"的痕迹：等待簿里它名下的 `step` + 事故里的 `step` + 它当前步骤。
+
+        账本不存实验的步骤历史，但每一步都留下过一条等待（`waits[].step` 在等待结束后仍然保留），
+        所以这是实证，不是按顺序猜。
+        """
+        if not exp_id:
+            return []
+        steps: set[str] = set()
+        for wait in (self.state or {}).get("waits", {}).values():
+            if isinstance(wait, dict) and str(wait.get("owner") or "") == exp_id:
+                step = str(wait.get("step") or "")
+                if step:
+                    steps.add(step)
+        for incident in self.incidents:
+            if str(incident.get("exp_id") or "") == exp_id:
+                step = str(incident.get("step") or "")
+                if step:
+                    steps.add(step)
+        current = self.exp_step(exp_id)
+        if current:
+            steps.add(current)
+        # 按状态类的声明顺序排，读起来就是一条流水线（而不是字母序）
+        order = {
+            name: index
+            for index, name in enumerate(graph_mod.machine_for(graph_mod.EXPERIMENT).states)
+        }
+        return sorted(steps, key=lambda item: order.get(item, 99))
 
     def exp_step(self, exp_id: str | None) -> str | None:
         if not exp_id:

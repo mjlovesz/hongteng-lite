@@ -1137,13 +1137,23 @@ def state_page(ctx: Any) -> str:
     exp_graph = ctx.graph(graph_mod.EXPERIMENT, current=ctx.exp_step(exp_current))
     run_info = graph_mod.summary(run_graph)
     exp_info = graph_mod.summary(exp_graph)
+    alt = run_graph.show_alt
+    toggle = (
+        f'<a href="{esc(ctx.url("state"))}{"?" if not ctx.selected_exp else "?exp=" + esc(ctx.selected_exp) + "&"}edges=main">只看主链路</a>'
+        if alt
+        else f'<a href="{esc(ctx.url("state"))}{"?" if not ctx.selected_exp else "?exp=" + esc(ctx.selected_exp) + "&"}edges=all">显示全部兜底边</a>'
+    )
+    legend = (
+        '<p class="small muted" style="margin:6px 0 0">'
+        "红框=当前状态 · 绿边=这台机器走过（依据：等待簿/事故里留下的 step）· "
+        "实线=主链路 · 虚线=兜底/跳步边（默认收起，避免连成一团）· " + toggle + "</p>"
+    )
     body = [
         panel(
-            f'<p class="small muted">状态 {run_info["states"]} 个 · 终点 {run_info["terminals"]} 个 · 边 {run_info["edges"]} 条'
+            f'<p class="small muted">状态 {run_info["states"]} 个 · 终点 {run_info["terminals"]} 个 · '
+            f'边 {run_info["edges"]} 条（主链 {run_graph.edge_counts()["main"]}）'
             f' · 当前 <b>{esc(ctx.head["stage_label"])}</b>（{esc(ctx.head["stage"] or "—")}）</p>'
-            '<div class="flowmap">' + graph_mod.svg(run_graph) + "</div>"
-            '<p class="small muted">实线=这个状态声明的出边；虚线=公共出边（任何阶段都可能被叫停/失败）。'
-            "红框=当前状态，绿边=走过，暗红=终点。</p>",
+            '<div class="flowmap">' + graph_mod.svg(run_graph) + "</div>" + legend,
             title="run 阶段机",
             anchor="run-graph",
         ),
@@ -1175,13 +1185,28 @@ def _exp_graph_block(ctx: Any, exp_graph: graph_mod.Graph, info: dict[str, Any])
         "</form>"
     )
     current = exp_graph.current or "—"
+    picked = ctx.selected_exp or (ctx.experiments[0]["exp_id"] if ctx.experiments else "")
+    walked = ctx.exp_steps(picked)
     note = (
-        f'<p class="small muted">状态 {info["states"]} 个 · 终点 {info["terminals"]} 个 · 边 {info["edges"]} 条'
-        f' · 当前步骤 <b>{esc(view.step_label(current))}</b>（{esc(current)}）</p>'
+        f'<p class="small muted">状态 {info["states"]} 个 · 终点 {info["terminals"]} 个 · '
+        f'边 {info["edges"]} 条（主链 {exp_graph.edge_counts()["main"]}）'
+        f' · 当前步骤 <b>{esc(view.step_label(current))}</b>（{esc(current)}）'
+        f' · {esc(picked)} 走过的步骤 {len(walked)} 个：{esc(" → ".join(view.step_label(s) for s in walked) or "—")}</p>'
     )
-    return select + note + '<div class="flowmap">' + graph_mod.svg(exp_graph) + "</div>" + (
+    toggle = (
+        f'<a href="{esc(ctx.url("state"))}?exp={esc(picked)}&edges=main">只看主链路</a>'
+        if exp_graph.show_alt
+        else f'<a href="{esc(ctx.url("state"))}?exp={esc(picked)}&edges=all">显示全部兜底边</a>'
+    )
+    legend = (
+        '<p class="small muted" style="margin:6px 0 0">'
+        "绿边=这台实验走过（依据：它名下等待记录里的 step + 事故里的 step）· 实线=主链路 · "
+        f"虚线=兜底/跳步边（默认收起）· {toggle}</p>"
+    )
+    return select + note + '<div class="flowmap">' + graph_mod.svg(exp_graph) + "</div>" + legend + (
         '<p class="small muted">基线走 <code>probe</code>（探并发），其余走 <code>develop</code>；基线不经过 <code>compare</code>。'
-        "失败/取消/中止/到期四种动作每个步骤都接受：服务已起来的先 <code>wrap_up</code> 再还卡，没起来的直接 <code>release</code>。</p>"
+        "失败/取消/中止/到期四种动作每个步骤都接受：服务已起来的先 <code>wrap_up</code> 再还卡，没起来的直接 <code>release</code>"
+        "——这些就是被收起的虚线边。</p>"
     )
 
 
