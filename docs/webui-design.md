@@ -472,3 +472,141 @@ docs/webui-design.md   # 本文件
 1. **形态**：实时服务为主 + 静态快照为辅（推荐），还是只做 littlesix 那样的静态生成？
 2. **控制面**：一期就开放 5 条命令，还是先纯只读、二期再加（推荐先纯只读，先把"看"做好）？
 3. **默认端口**：`8765`（推荐，避开 littlesix 的站点常用端口），或沿用某个固定端口便于书签。
+
+**按推荐默认值执行的一期**：实时服务 + 纯只读 + 默认端口 8765（被占时报错、不自动换端口）。
+
+---
+
+## 16. 实现记录（一期，2026-12-10）
+
+**落在哪**
+
+| 位置 | 内容 |
+|---|---|
+| `src/rsi/flow/ui/facts.py` | 只读事实层：账本、事故日志、append-only 增量读（`InboxReader`）、游标/重试/死信/`handler.log` 尾部、文件指纹、`handlers.json` 注册信息 |
+| `src/rsi/flow/ui/view.py` | 纯投影：`run_head` / `stage_track` / `run_kpis` / `wait_rows` / `experiment_rows` / `incident_rows`·`incident_groups` / `bus_rows` / `chain_items` / `state_size` |
+| `src/rsi/flow/ui/graph.py` | 两张图从状态类派生（`states/label/targets/common_targets/terminals` + 覆写的 `on_*`），排层用声明顺序，输出 SVG |
+| `src/rsi/flow/ui/pages.py` | 7 张页面 + 5 个 `frag-*` 片段（服务端渲染，类名沿用 littlesix） |
+| `src/rsi/flow/ui/server.py` | 路由 / JSON 接口 / SSE（只敲门）/ 静态文件 / 错误码；`POST /api/command` 返回 403 |
+| `src/rsi/flow/ui/static/` | `style.css`（littlesix 调色板 + 组件）、`app.js`（EventSource → 换片段） |
+| `tests/test_webui.py` | 42 项：配对四路径 + 五种结果、投影、尾读、图与声明一致、只读 AST、HTTP 端到端（含"浏览前后 `.rsi/` 文件哈希不变"） |
+
+入口：`python -m rsi.flow.ui --workdir <workdir> [--port 8765] [--bind 127.0.0.1]`。**对既有文件零改动**。
+
+**与设计稿的偏差（都是踩出来的）**
+
+1. **端口被占不再静默共享**：Windows 上 `SO_REUSEADDR` 允许两个进程绑同一端口、后绑的接管连接，表现成"我的页面返回了别人的内容"（实测 8765 已被另一个 python 进程占用）。所以 `UiServer.allow_reuse_address = False`，端口占用直接报错。
+2. **`SELECT_WORKDIR` 不上阶段条/导航**：有 `--workdir` 的 run 永远不经过它，摆出来会让人以为漏了一步；状态机页的表格里保留并标"兜底未用"。
+3. **失败回执的说法**：交互链里 `<请求>.failed` / `receipt.module_failed` / `status=failed` 一律显示"失败回执：<type>"，比"已回"更不容易误读。
+4. **`stage_track` 的 `waits` 入参兼容字典与列表**：账本里是 `state["waits"]` 字典，第一版直接迭代它，把键当成了等待记录（`AttributeError: 'str' object has no attribute 'get'`）。
+5. **排层用状态类的声明顺序，不用最短路**：`applying → release` 有直接边，按最短路算会把 `release` 画在 `applying` 旁边，图就骗人了。
+6. **未读自己算**：不调 `FileMailbox.unread_count`（它会取 `.mailbox.lock`），改为按 `read_cursor.json` 的 `position` + `acked` 自己数。
+7. **SSE 只敲门**：服务端按文件指纹变化推 `summary/waits/experiments/incidents/chain/bus` 事件，前端拿 `/r/<run>/frag/<topic>` 的 HTML 换那一块；断线重连后首屏仍是对的（数据永远走 HTTP）。
+
+**回归状况**：全量 218 项里 216 通过。2 项 `test_mailbox` 的 stdin 子进程用例在沙箱里本就失败（改动前一致）；2 项 `tests/test_flow_recovery.py`（`wrap_up` 的 `final_status` 没被标 failed）在主仓库当前工作区的**纯净副本**上同样失败，属别人在途的 WIP，与本观察台无关。
+
+**一期外（未做）**：单实验页、产物浅读（`measured.json`/`RESULT.md`）、控制面 5 条命令、`--snapshot` 静态导出、多 workspace。
+
+### 16.1 接真数据后的修正（2026-12-10，`rsi-ws-qwen4-35b-t2`）
+
+拿真实 run（`qwen4-35b-t2-r2`：账本 4.1 MB、1576 条等待登记、16 台实验、workflow 邮箱 3653 条）跑了一遍，
+下面这些是"测试造的小账本"照不出来的，已改：
+
+| 现象 | 根因 | 改法 |
+|---|---|---|
+| "当前最优 —（main_exp 为空）"，实际账本里有 | `state["main_exp"]` 不是实验编号字符串，而是**一份基线样子的记录**（`exp_id/exp_dir/final_record/profiles/summary`） | `view.champion_id()` 两种形态都认（dict 取 `exp_id`、字符串原样、兜底从 `exp_dir` 前段取）；KPI 的副标题改用 `summary.status / best_qps_per_card / target_reached` 照抄 |
+| 基线 KPI 只有 "exp0 —" | `baseline` 也没有 `status/target_reached` 这两个键，都在 `baseline.summary` 里 | `view.record_digest()` 从 `summary` 读，缺就不写（不编） |
+| 实验表"并发点"几乎全是 `—` | 实验终态后 `exp["concurrencies"]` 被清空，真正的并发点在 `exp.final_record.concurrencies` | 显示时回落到 `final_record.concurrencies`（同页照抄，不算数） |
+| 等待簿里已结束的等待显示"剩 -8h14m" | `waits.finish()` 只丢 `sent/spec/io_spec`，`deadline` 还在账本里，减现在就是负数 | 已结束的一律写 `已结束（<state>）`；只有 `pending` 才谈"还剩多久" |
+| 等待簿 1576 行一页画完，浏览器会卡 | 每发一条请求就有一次登记 | 在途全画 + 已结束只画最近 40 条，页尾给"还有 N 条"+ `?all=1` |
+| `STOPPING`（收场中）被当成流水线的一站 | 它是 `RunMachine.common_targets` 的公共出边，任何阶段都可能去 | `stage_track` 标 `branch`，阶段条与导航里不画，状态机页表格里标"公共出边" |
+| 每次请求都重解析 4 MB 账本 | 没缓存 | `Workspace.read_state` 按 `(mtime_ns, size)` 缓存解析结果；文件没变就复用 |
+| 交互链每次请求重排几千条消息（≈1 s） | 配对要建全量索引 | 按"每邮箱条数 + 账本 `updated_at`"做一代缓存，只缓存最近 300 行；热态从 ~1000 ms 降到 ~60 ms |
+| **`PermissionError: [WinError 5]` 替换 `state.json` 失败**（真实账本 03:52 就有一条这个事故） | Windows 上 `os.replace` 无法覆盖正被打开的文件（本仓 `src/rsi/filelock.py` 文件头也写着这条）。实测更狠：即使 `CreateFileW` 带 `FILE_SHARE_DELETE`，`MoveFileExW` 仍报 5，只有关句柄才成功 | 观察台把"句柄开着"的窗口压到最短：`read_bytes_quickly()` 一次顺序读、立刻关，`json.loads` 在关掉之后跑（4 MB 账本解析比读慢得多）；**不抢锁**（抢锁要么在别处留下 `.lock`，要么和 worker 的 `.mailbox.lock` 抢几小时） |
+
+由此多出 4 项测试：失败等待的显示、`reads` 之后立刻 `os.replace` 必须成功（Windows 专用）、
+`read_state` 的缓存只在文件变化时失效、KPI 对 `main_exp` 两种形态都认。
+
+**仍然存在的残余风险**（写进设计边界，不假装没有）：观察台读 `state.json` 的那 ~10 ms 里，
+workflow 的一次 `os.replace` 仍可能失败，表现为一条 `retryable` 事故 + 下一次唤醒重试。
+真正的消除要改写端（例如写端失败后退避重试，或状态读走副本），不在一期。
+
+### 16.2 控制面：网页上的经验裁决（2026-12-10）
+
+**要什么**：在网页上直接裁决经验——通过（项目 + hongteng 都生效）、不通过（都不生效）、跳过
+（hongteng 不生效，项目默认生效）。
+
+**怎么落**：`--enable-control` 起服务 → 经验页多三个按钮 → 点下去经 `control.send_command()` 把
+一条 `COMMAND experience.review` 投到 `workflow` 邮箱（**和 CLI / 主 Agent 完全同一条路径**）。
+`control.py` 是 `ui` 包里唯一 import `MessageBus` 的模块，它也不写任何文件。
+
+| 按钮 | 发的 decision | 实际后果（`experience._apply_decision`） | 项目内检索 | hongteng 共享库 |
+|---|---|---|---|---|
+| 通过 | `accept` | `accepted`、`shared_status=shared`、写一份副本进共享库 | 生效 | **生效** |
+| 跳过 | `skip`（**新增**） | `project_accepted`、`project_visible=true`、`shared_status=project_only`、`promotion.reason=review_skipped` | 生效 | **不生效（写死）** |
+| 不通过 | `reject` | `rejected`、`project_visible=false`、共享库副本改写成 `rejected`（从不删除） | 不生效 | **不生效** |
+
+**为什么必须新增 `skip`**：现有四个 decision 里没有"项目内生效但不提升"。
+`retire` 是归档（项目内也不可见、不检索），`accept` 会提升，`reject` 两边都不生效，`edit` 是改完回到待评。
+而"跳过"要的正是**超时**那条路（`expire_reviews`：`project_accepted` + 永不提升）。
+所以把 `skip` 加进 `REVIEW_DECISIONS`，语义与超时完全一致，只是由人当场决定：
+
+| 改的地方 | 改了什么 |
+|---|---|
+| `src/rsi/flow/experience.py` | `REVIEW_DECISIONS` 加 `skip`；`_apply_decision` 里加 `skip` 分支（照抄超时语义）；`review()` 文档补一句 |
+| `src/rsi/flow/steps.py` | `review_decision_valid` 的枚举集加 `skip`（命令进来时先按定义校验） |
+| `schemas/messages/cmd.experience.review.json` | `decision` 的 enum 加 `skip` |
+| `src/rsi/flow/outer_loop.py` | 人评通知里的 `how_to_decide` 文案补 `skip` |
+
+**投递语义**（页面回执只报"投没投到"，不解释效果）：
+
+```
+POST /api/command {run_id, message_type, payload, confirm:true}
+  → 白名单（experience.review / experience.review.request / incident.ack / experiments.abort / run.stop）
+  → steps.definition + build_request 按定义校验（字段多一个少一个都拒）
+  → MessageEnvelope.command(actor="webui", recipient="workflow", idempotency_key="webui:<run>:<uuid>")
+  → MessageBus.send(...) → 回执 {delivered, triggered, reason, message_id}
+```
+
+- **二次确认**：页面 `confirm()` 把"这条判为 X → 项目内 / 共享库各是什么后果"写进对话，`confirm:true` 才收。
+- **幂等键带随机后缀**：一次点击一条命令；同一条消息重复投递由邮箱去重兜住。
+- **投递失败照实说**：`handlers.json` 没注册 workflow 时返回 `delivered=true, triggered=false`，页面显示"已落盘但没人处理"，不假装成功。
+- **审计**：信封 `actor="webui"`，payload 带 `reviewer="webui"` + `note="decided in web ui"`，`extensions.idempotency_key` 以 `webui:` 开头。
+
+**联调证据**（2026-12-10，demo workspace）：网页发 `run.stop` → 回执 `delivered=true, triggered=true` →
+账本 `stage=STOPPED`、`stop_reason` 记下那句话、在途等待变 `cancelled`，页面同步显示 `STOPPED`。
+
+**测试**：`tests/test_webui.py` 新增 9 项——三种决定的实际后果（含"共享库副本只改状态、从不删除"）、
+`skip` 通过命令定义校验、只读服务拒收、白名单外拒收、缺 `confirm` 拒收、payload 不合定义拒收、
+`skip` 命令落进 workflow 邮箱（`actor/decision/experience_ids/idempotency_key` 全核对）、
+按钮只在 `--enable-control` 时渲染。全量 241 项里 238 通过（3 项为改动前既有失败，见 §16.1）。
+
+### 16.3 首页驾驶舱与分析报告页（2026-12-10）
+
+**首页**按用户给的参考稿（Qwen Tuner 监控平台）重做：深色、固定侧栏（品牌 + 分组导航 + 阶段点 +
+WORKFLOW 现场卡）、顶栏面包屑与 pill、KPI 卡（值 + 基线 + Δ%）、12 栏卡片网格、表格标签化。
+
+- 两张图都从账本算：**迭代寻优**（每台实验 `final_record` 里 qps/卡 中位数最大的点，柱按判定着色 +
+  历史最优包络）、**延迟趋势**（TTFT/TPOT 双轴，没测过就断点）。缺口一律 `None`，图上写"未测"，不补零。
+- **图表是手写 SVG**（`ui/charts.py`），不引 Chart.js CDN：内网/断网也能看。坐标轴按量级取
+  （0.078 → 0~0.1），不用一刀切。
+- `main_exp` 还停在基线记录时（合并前不更新），KPI 兜底到"决定=ADOPT 里 QPS 最高"的那台，
+  卡上写明来源（`当前 exp12 · c=4 · 决定=ADOPT 里 QPS 最高（main_exp 仍是 exp0）`），不假装它已更新。
+
+**分析报告页**（`/r/<run>/reports`）：把 SE 的产出原样呈现，只认三种扫描模式：
+
+| kind | 位置 | 说明 |
+|---|---|---|
+| `report` | `cycles/round_*/analysis_report.md` | SE 每轮复盘报告；账本 `analysis_report` 指向的那份标"当前" |
+| `card` | `cycles/round_*/cards/*.md` | SE 出的实验卡（本轮卡 + 下一轮卡） |
+| `result` | `exp*/RESULT.md` | 实验收尾记录 |
+
+- 左栏清单（按 kind 分组、新轮在前），右栏渲染正文；`原文` 链接到
+  `/api/run/<run>/report?doc=<id>`（`text/plain`）。
+- **文档 id 只能来自服务端扫出来的清单**，`read_report()` 会对不在清单里的路径抛错——不接受任意路径。
+- 渲染器 `ui/mdlite.py`：标题、段落、列表、表格、代码块、引用、行内代码、粗体/斜体、http(s) 链接。
+  先整体 `html.escape` 再贴标签，所以报告里的裸 HTML 只会显示成文字；`javascript:` 这类协议不变成链接。
+  故意不做完整 CommonMark（嵌套列表、脚注、内嵌 HTML 都不支持）——文档作者写的是"给人读"的 markdown。
+
+
+

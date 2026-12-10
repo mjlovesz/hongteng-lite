@@ -55,7 +55,7 @@ VALID_STATUSES = STATUSES  # kept for callers of the previous name
 PROJECT_VISIBLE_STATUSES = ("pending_review", "project_accepted", "accepted")
 # Not judged by a human yet (a timed-out entry is still unreviewed).
 UNREVIEWED_STATUSES = ("pending_review", "project_accepted")
-REVIEW_DECISIONS = ("accept", "reject", "retire", "edit")
+REVIEW_DECISIONS = ("accept", "reject", "retire", "edit", "skip")
 # The structured experience card; a missing field is reported as `incomplete`, never invented.
 STRUCTURED_FIELDS = (
     "conclusion",
@@ -755,6 +755,18 @@ class ExperienceStore:
         record["reviewed_at"] = now
         record["review_id"] = review_id
         record["review_note"] = note
+        if decision == "skip":
+            # 人主动跳过 = 走"超时"那条路：项目内可检索可复用，但共享库永不生效。
+            # 与超时一样，这一条是写死的，不受 `review.auto_project_accept` 影响。
+            record["status"] = "project_accepted"
+            record["project_visible"] = True
+            record["shared_status"] = "project_only"
+            record["review_expired"] = True
+            record["review_expired_at"] = now
+            record["expired_review_id"] = review_id
+            outcome["withdrawn"] = self._sync_library(record, library)
+            record["promotion"] = {"status": "not_promoted", "reason": "review_skipped"}
+            return outcome
         if decision == "accept":
             record["status"] = "accepted"
             record["project_visible"] = True
