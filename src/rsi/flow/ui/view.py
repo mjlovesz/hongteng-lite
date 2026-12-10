@@ -407,9 +407,23 @@ def _experiments(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def experiment_rows(state: dict[str, Any]) -> list[dict[str, Any]]:
-    """实验列表：一台实验一行，字段全部照抄（`verdict/decision` 是 compare 给的，不重算）。"""
+    """实验列表：一台实验一行，字段全部照抄（`verdict/decision` 是 compare 给的，不重算）。
+
+    两个"最优"要分清，否则界面上会自相矛盾：
+    - `champion`：账本 `main_exp` 指向的那台（**账本自己的"当前最优"指针**，合并前可能还停在基线）；
+    - `best_adopted`：`决定=ADOPT` 的实验里单卡 QPS 最高的那台（看板 KPI 用的就是这个）。
+    两个标记各自有名字，页面上分别写成 `main_exp` 和「采纳最优」。
+    """
     rows: list[dict[str, Any]] = []
     champion = champion_id(state)
+    adopted = [
+        (exp_id, _best_point(exp.get("final_record")))
+        for exp_id, exp in _experiments(state).items()
+        if str(exp.get("decision") or "") == "ADOPT"
+    ]
+    adopted = [(exp_id, point) for exp_id, point in adopted if point.get("qps") is not None]
+    adopted.sort(key=lambda item: item[1]["qps"], reverse=True)
+    best_adopted = adopted[0][0] if adopted else ""
     for exp_id, exp in _experiments(state).items():
         allocation = exp.get("allocation") if isinstance(exp.get("allocation"), dict) else {}
         compare = exp.get("compare") if isinstance(exp.get("compare"), dict) else {}
@@ -421,8 +435,9 @@ def experiment_rows(state: dict[str, Any]) -> list[dict[str, Any]]:
             {
                 "exp_id": exp_id,
                 "champion": exp_id == champion,
-                "round": exp.get("round"),
+                "best_adopted": exp_id == best_adopted,
                 "kind": exp.get("kind"),
+                "round": exp.get("round"),
                 "title": exp.get("title"),
                 "status": exp.get("status"),
                 "status_kind": status_kind(exp.get("status")),
@@ -1258,23 +1273,24 @@ def metric_series(state: dict[str, Any]) -> dict[str, Any]:
         labels.append(exp_id)
         decision = str(exp.get("decision") or "")
         verdict = str(exp.get("verdict") or "")
-        if exp_id == champion:
-            kinds.append("best")
-        elif decision == "ADOPT":
+        # 颜色只表示"判定"，不掺账本指针：采纳=best，否决=worse，基线=base，失败=fail，其余=ctrl
+        if decision == "ADOPT":
             kinds.append("best")
         elif decision == "REJECT":
             kinds.append("worse")
-        elif verdict and not decision:
-            kinds.append("ctrl")
         elif exp.get("status") == "failed":
             kinds.append("fail")
+        elif exp.get("kind") == "baseline":
+            kinds.append("base")
+        elif verdict:
+            kinds.append("ctrl")
         else:
             kinds.append("ctrl")
         qps.append(point.get("qps"))
         ttft.append(point.get("ttft"))
         tpot.append(point.get("tpot"))
         concurrencies.append(point.get("concurrency"))
-        if point.get("qps") is not None and (decision == "ADOPT" or exp_id == champion):
+        if point.get("qps") is not None and decision == "ADOPT":
             best_so_far = point["qps"] if best_so_far is None else max(best_so_far, point["qps"])
         envelope.append(best_so_far)
     return {
@@ -1321,7 +1337,7 @@ def metric_board(state: dict[str, Any]) -> list[dict[str, Any]]:
     if use_adopted:
         current_point = best_adopted_point
         current_id = best_adopted_id
-        current_source = f"决定=ADOPT 里 QPS 最高（main_exp 仍是 {champion or '—'}）"
+        current_source = f"采纳实验里 QPS 最高（main_exp 指针仍是 {champion or '—'}）"
     else:
         current_point = champion_point
         current_id = champion

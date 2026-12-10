@@ -1065,8 +1065,10 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(["exp0", "exp2", "exp5", "exp12"], series["labels"])
         self.assertEqual([0.0286, 0.0407, None, 0.0781], series["qps"])
         self.assertEqual(3, series["with_data"])
-        self.assertEqual([0.0286, 0.0407, 0.0407, 0.0781], series["envelope"])  # 只算采纳/当前最优
-        self.assertEqual(["best", "best", "fail", "best"], series["kinds"])
+        # 包络只算采纳的实验：第一个采纳之前没有"历史最优"，所以是断点
+        self.assertEqual([None, 0.0407, 0.0407, 0.0781], series["envelope"])
+        # 颜色只表示判定：基线=base，采纳=best，失败=fail
+        self.assertEqual(["base", "best", "fail", "best"], series["kinds"])
 
     def test_metric_board_falls_back_to_best_adopted_when_champion_is_baseline(self) -> None:
         cards = {card["key"]: card for card in view.metric_board(self._state())}
@@ -1074,9 +1076,17 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual("exp12", cards["qps"]["current_exp"])
         self.assertEqual("+173.1%", cards["qps"]["delta"])
         self.assertTrue(cards["qps"]["delta_good"])
-        self.assertIn("main_exp 仍是 exp0", cards["qps"]["source"])
+        self.assertIn("main_exp 指针仍是 exp0", cards["qps"]["source"])
         self.assertTrue(cards["ttft"]["delta_good"])  # 越低越好
         self.assertEqual(-14.3, round(float(cards["ttft"]["delta"].rstrip("%")), 1))
+
+    def test_experiment_rows_separate_main_exp_from_best_adopted(self) -> None:
+        rows = {row["exp_id"]: row for row in view.experiment_rows(self._state())}
+        self.assertTrue(rows["exp0"]["champion"])       # 账本指针还在基线
+        self.assertFalse(rows["exp0"]["best_adopted"])
+        self.assertTrue(rows["exp12"]["best_adopted"])  # 采纳里 QPS 最高
+        self.assertFalse(rows["exp12"]["champion"])
+        self.assertTrue(rows["exp2"]["best_adopted"] is False)
 
     def test_metric_board_uses_champion_record_when_it_moved_on(self) -> None:
         state = self._state()

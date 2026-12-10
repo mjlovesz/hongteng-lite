@@ -270,9 +270,12 @@ def overview(ctx: Any) -> str:
         '<div class="grid">',
         '<div class="card col-12"><div class="card-head">'
         '<div class="card-title"><span class="dot"></span>迭代寻优 · 每台实验最好的并发点</div>'
-        f'<div class="card-sub">柱=该实验单卡 QPS（按判定着色）　线=历史最优包络（只算采纳/当前最优）　'
+        f'<div class="card-sub">柱=该实验单卡 QPS（颜色只表示判定）　线=历史最优包络（只算采纳的实验）　'
         f'有数据 {esc(series["with_data"])} / {esc(len(series["labels"]))} 台</div>'
-        f'</div><div class="card-body">{_iter_chart(ctx)}</div></div>',
+        f'</div><div class="card-body">{_iter_chart(ctx)}'
+        '<p class="small muted" style="margin-top:8px">'
+        + tag("采纳", "best") + tag("否决", "worse") + tag("基线", "base") + tag("失败", "fail") + tag("无裁定/进行中", "ctrl")
+        + '　灰底短柱 = 这台没有最终测试记录（画成断点，不补值）</p></div></div>',
         "</div>",
         '<div class="grid">',
         '<div class="card col-7"><div class="card-head">'
@@ -325,9 +328,12 @@ def _experiment_summary_line(ctx: Any) -> str:
     return f"共 {len(rows)} 台 · 采纳 {adopt} · 否决 {reject} · 在跑 {running}"
 
 
+def tag(text: str, kind: str) -> str:
+    return f'<span class="tag {esc(kind)}">{esc(text)}</span>'
+
+
 def _tag_for(item: dict[str, Any]) -> str:
-    if item.get("champion"):
-        return badge("当前最优", "acc")
+    """判定列只说判定（compare 给的），不掺"谁是账本指针"。"""
     decision = str(item.get("decision") or "")
     if decision == "ADOPT":
         return '<span class="tag best">采纳</span>'
@@ -342,6 +348,23 @@ def _tag_for(item: dict[str, Any]) -> str:
     return '<span class="tag ctrl">进行中</span>'
 
 
+def _exp_flags(item: dict[str, Any]) -> str:
+    """实验编号旁的标记：`main_exp`（账本指针）与「采纳最优」（KPI 用的那台）分开写。
+
+    两者政策上可能不是同一台（合并前 `main_exp` 还停在基线），界面上必须一眼看出差别，
+    否则就会出现"表格说 exp0 最优、KPI 说 exp12 最优"这种自相矛盾。
+    """
+    champion = bool(item.get("champion"))
+    best_adopted = bool(item.get("best_adopted"))
+    if champion and best_adopted:
+        return badge("最优（main_exp）", "acc")
+    if champion:
+        return badge("main_exp", "dim")
+    if best_adopted:
+        return badge("采纳最优", "acc")
+    return ""
+
+
 def _iter_chart(ctx: Any) -> str:
     series = ctx.series
     if not series["labels"]:
@@ -352,6 +375,7 @@ def _iter_chart(ctx: Any) -> str:
         "ctrl": "#a99a97",
         "fail": "#d8cfcb",
         "same": "#276f9f",
+        "base": "#a8740f",
     }
     notes = []
     for item in ctx.experiments:
@@ -596,8 +620,7 @@ def frag_experiments(ctx: Any) -> str:
         tpot = item["best_tpot"]
         rendered.append(
             [
-                f'<span class="mono">{esc(item["exp_id"])}</span>'
-                + (badge("最优", "acc") if item["champion"] else ""),
+                f'<span class="mono">{esc(item["exp_id"])}</span>{_exp_flags(item)}',
                 f'<span class="num">{esc(item["round"])}</span>',
                 badge(item["kind"] or "—", "dim"),
                 f'{esc(item["step_label"])}<div class="note">{esc(item["step"] or "")}</div>',
