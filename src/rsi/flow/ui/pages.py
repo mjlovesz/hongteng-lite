@@ -500,54 +500,15 @@ def _shown_waits(ctx: Any) -> list[dict[str, Any]]:
 
 
 def frag_waits(ctx: Any, *, compact: bool = False) -> str:
+    """等待簿片段：SSE 推送时替换「现在在等 + 登记簿」这一整块（和页面上的那块同源）。
+
+    `compact` 只为兼容老调用方保留——两种情况都画同一块。
+    """
     if ctx.state is None:
         return ""
     waiting = ctx.waiting
-    head = (
-        f'<div class="muted small" style="margin-bottom:8px">在途 {waiting["pending"]} 条 · '
-        f'阻塞收场 {waiting["gating"]} 条 · 已过期 {waiting["overdue"]} 条 · 登记簿共 {waiting["total"]} 条</div>'
-    )
-    if waiting["overdue"]:
-        head += callout(
-            "有过期的等待没人处理",
-            '<p class="small">等待已经过了期限。按设计，超时判定要靠下一次推进触发——'
-            "如果这里一直不动，说明 workflow 再没被唤醒过（driver 只在这几种情况下敲门）。</p>",
-            "bad",
-        )
-    rows = [item for item in ctx.waits if item["pending"]][:5] if compact else _shown_waits(ctx)
-    if not rows:
-        return head + '<p class="muted">现在没有在途等待——要么它在推进，要么它已经停了。</p>'
-    rendered = []
-    for item in rows:
-        rendered.append(
-            [
-                f'<span class="who">{esc(item["owner"] or "run")}</span>',
-                f'<span class="purpose">{esc(item["purpose"])}</span>'
-                + (f'<div class="note">{esc(item["step_label"])}</div>' if item["step_label"] else ""),
-                mono(item["to"]),
-                f'<span class="small">{esc(item["sent_text"])}</span>',
-                f'<span class="{_wait_remaining_class(item)}">{esc(item["remaining_text"])}</span>',
-                f'<span class="small">{esc(item["attempts"])}/{esc(item["max_attempts"])}</span>',
-                badge("阻塞" if item["gating"] else "不阻塞", "warn" if item["gating"] else "dim"),
-                badge(str(item["state"]), "info" if item["pending"] else "dim"),
-            ]
-        )
-    body = table(
-        ["谁在等", "等什么", "发到哪", "发出", "剩多久", "第几次", "收场", "状态"],
-        rendered,
-        cls="waits",
-    )
-    if compact:
-        body += f'<p class="small muted"><a href="{esc(ctx.url("waits"))}">等待簿全表</a>（含已结束的等待与 io_spec 快照）</p>'
-    return head + body
-
-
-def _wait_remaining_class(item: dict[str, Any]) -> str:
-    if item["overdue"]:
-        return "bad-text"
-    if item["pending"]:
-        return "small"
-    return "small muted"
+    finished_total = waiting["total"] - waiting["pending"]
+    return _pending_block(ctx) + "<h2>登记簿</h2>" + _register_table(ctx, _shown_waits(ctx), finished_total)
 
 
 def frag_incidents(ctx: Any, *, compact: bool = False) -> str:
@@ -1583,14 +1544,21 @@ def waits(ctx: Any) -> str:
     shown = _shown_waits(ctx)
     finished_total = waiting["total"] - waiting["pending"]
     body = [
-        f'<div id="frag-waits" data-frag="waits">{frag_waits(ctx)}</div>',
         callout(
-            "等待簿是什么",
-            "<p class=\"small\">workflow 每发出一条请求就登记一条等待：谁在等、等到什么时候、回执谁来接。"
-            "请求在账本里是 <code>state[\"waits\"]</code>；等待结束后只留一条小记录（<code>sent/spec/io_spec</code> 被丢掉），"
-            "所以迟到的回执能被认出来是「已经不等了的那条」，而不是「没人等过的消息」。</p>",
+            "这一页看什么：workflow 现在在等谁回话",
+            "<p class=\"small\">workflow 每发出一份请求——派给 subAgent 的任务、调模块的命令、问人的问题——"
+            "就登记<b>一条等待</b>：谁在等、等到什么时候、回执由谁来接。回执到了这条就结束；"
+            "过了期限还没回音，会被判超时、重发或失败。</p>"
+            "<p class=\"small\">所以这一页只回答一件事：<b>流程此刻卡在等谁</b>。"
+            "例如 <code>exp20 在等 mainAgent 把「按实验目录规范准备好实验目录和分支」做完"
+            "（等 subAgent · 第 1/3 次 · 还剩 12m）</code>——它没回来，这台实验就不会往下走。</p>"
+            "<p class=\"small muted\">「回执」= 对方发回来的那条消息；「在途」= 还在等；"
+            "「过期」= 过了期限但还没人处理（那种情况一般是 workflow 没被唤醒，去看驱动进程）。</p>",
             "why",
         ),
+        f'<div id="frag-waits" data-frag="waits">{_pending_block(ctx)}<h2>登记簿</h2>'
+        f"{_register_table(ctx, shown, finished_total)}</div>",
+        _glossary_block(),
     ]
     if not getattr(ctx, "show_all_waits", False) and finished_total > FINISHED_WAITS_SHOWN:
         body.append(
@@ -1598,6 +1566,7 @@ def waits(ctx: Any) -> str:
             f'（这里画在途的 {waiting["pending"]} 条 + 最近 {FINISHED_WAITS_SHOWN} 条）。'
             f'<a href="{esc(ctx.url("waits"))}?all=1">看全部 {waiting["total"]} 条</a></p>'
         )
+    body.append("<h2>逐条细节</h2>")
     for item in shown:
         body.append(_wait_detail(ctx, item))
     return _page(
@@ -1605,7 +1574,96 @@ def waits(ctx: Any) -> str:
         title="等待簿",
         active="waits",
         body="".join(body),
-        subtitle=f"共 {waiting['total']} 条登记 · 在途 {waiting['pending']} 条 · 阻塞收场 {waiting['gating']} 条 · 已过期 {waiting['overdue']} 条",
+        subtitle=(
+            f"共登记 {waiting['total']} 条 · 在等 {waiting['pending']} 条"
+            f"（卡住流程的 {waiting['gating']} 条、已过期 {waiting['overdue']} 条）"
+            " —— 每发一份请求就有一条，回执到了就结束"
+        ),
+    )
+
+
+def _pending_block(ctx: Any) -> str:
+    """现在在等的那几条，用人话说（谁在等谁、等它做什么、还剩多久、卡不卡流程）。"""
+    pending = [item for item in ctx.waits if item["pending"]]
+    if not pending:
+        return callout(
+            "现在没有在途等待",
+            '<p class="small">workflow 没有在等任何回音——要么它正在算，要么它已经停下（看总览的阶段与状态）。</p>',
+            "good",
+        )
+    cards = []
+    for item in pending:
+        flag = badge("已过期", "bad") if item["overdue"] else badge(item["remaining_text"], "info")
+        gating = badge("卡住后续步骤", "warn") if item["gating"] else badge("不阻塞", "dim")
+        color = "var(--bad)" if item["overdue"] else "var(--info)"
+        cards.append(
+            '<div class="card col-12"><div class="card-head">'
+            f'<div class="card-title"><span class="dot" style="background:{color}"></span>{esc(item["summary"])}</div>'
+            f'<div class="card-sub">{flag} {gating}</div></div><div class="card-body">'
+            + kv(
+                [
+                    ("等的是什么消息", f'{mono(item["message"])} · {esc(item["kind_label"])}'),
+                    ("对方要做什么", esc(item["objective"] or "—")),
+                    ("发给谁", mono(item["to"])),
+                    ("发出时间", f'{esc(item["sent_text"])}（已等 {esc(item["waited_text"])}）'),
+                    ("还要等多久", esc(item["remaining_text"]) + ("（已过期限）" if item["overdue"] else "")),
+                    ("重试", f'第 {esc(item["attempts"])}/{esc(item["max_attempts"])} 次'),
+                    ("谁在等", esc(item["owner"] or "run") + (f'（步骤 {esc(item["step"])}）' if item["step"] else "")),
+                ]
+            )
+            + "</div></div>"
+        )
+    return f'<h2>现在在等 {len(pending)} 条</h2><div class="grid">' + "".join(cards) + "</div>"
+
+
+def _register_table(ctx: Any, shown: list[dict[str, Any]], finished_total: int) -> str:
+    """登记簿：在途的全部 + 最近若干条已结束的。表头写人话，不用账本里的字段名。"""
+    rows = []
+    for item in shown:
+        if item["overdue"]:
+            left = badge("已过期", "bad")
+        elif item["pending"]:
+            left = badge(item["remaining_text"], "info")
+        else:
+            left = badge(item["remaining_text"], "dim")
+        rows.append(
+            [
+                f'<span class="who">{esc(item["owner"] or "run")}</span>',
+                f'{esc(item["objective"] or "—")}<div class="note">{esc(item["message"] or "")} · {esc(item["kind_label"])}</div>',
+                mono(item["to"]),
+                f'<span class="small">{esc(item["sent_text"])}</span>',
+                left,
+                f'<span class="small">{esc(item["attempts"])}/{esc(item["max_attempts"])}</span>',
+                badge("卡流程" if item["gating"] else "不阻塞", "warn" if item["gating"] else "dim"),
+                badge(str(item["state"]), "info" if item["pending"] else "dim"),
+            ]
+        )
+    head = (
+        f'<p class="small muted">共 {len(ctx.waits)} 条登记：在等 {sum(1 for item in ctx.waits if item["pending"])} 条，'
+        f'已结束 {finished_total} 条（下面列最近 {min(len(shown), FINISHED_WAITS_SHOWN)} 条）。</p>'
+    )
+    return head + table(
+        ["谁在等", "等的是什么（对方要做什么）", "发给", "发出", "还要等多久", "第几次", "卡不卡流程", "状态"],
+        rows,
+        cls="waits",
+        num_cols=(5,),
+    )
+
+
+def _glossary_block() -> str:
+    rows = [
+        ["在途 / pending", "还在等回音；回执一到这条就结束。"],
+        ["answered", "收到回执了。"],
+        ["cancelled", "这个状态已经离开，不等了；迟到的回执只记一笔。"],
+        ["expired", "到期限判了超时（重试也用完了）。"],
+        ["卡流程 / gating", "它不回音，run 就不能收场；外环调用（经验、评审包）不卡流程。"],
+        ["迟到回执", "等待结束之后才回来的回执：不影响流程，但会被认出来不是“没人等过的消息”。"],
+        ["等的是什么", "取消息定义里的中文目的：等 subAgent 干活 / 等模块回执 / 等人回答。"],
+    ]
+    return callout(
+        "这些词是什么意思",
+        table(["词", "含义"], [[mono(row[0]), esc(row[1])] for row in rows]),
+        "why",
     )
 
 

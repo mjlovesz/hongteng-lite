@@ -20,6 +20,7 @@ from typing import Any, Iterable
 
 from .. import experiment as experiment_machine
 from .. import phases
+from .. import steps
 from .facts import HEAVY_STATE_KEYS, env_payload, env_str, json_bytes
 
 # 交互链里"一条消息属于哪一类"：只有真正会有人等的才需要配对。
@@ -338,6 +339,21 @@ def _waits(state: dict[str, Any]) -> list[dict[str, Any]]:
     return [item for item in waits.values() if isinstance(item, dict)] if isinstance(waits, dict) else []
 
 
+# 一条等待"在等什么"的人话说法：agent 任务 / 模块调用 / 问人。
+WAIT_KIND_LABEL = {
+    "agent": "等 subAgent 干活",
+    "module": "等模块回执",
+    "human": "等人回答",
+}
+
+
+def wait_objective(message: str) -> str:
+    """这条消息要对方做什么（取消息定义里的 `objective` 中文说明；取不到就空）。"""
+    spec = steps.REGISTRY.get(str(message or ""))
+    objective = getattr(spec, "objective", "") if spec is not None else ""
+    return str(objective or "")
+
+
 def wait_rows(state: dict[str, Any], *, now: float | None = None) -> list[dict[str, Any]]:
     """等待簿的一行：谁在等、等什么、发到哪、还剩多久、第几次、是不是阻塞收场。
 
@@ -360,6 +376,21 @@ def wait_rows(state: dict[str, Any], *, now: float | None = None) -> list[dict[s
             remaining_text = f'已结束（{wait.get("state") or "?"}）'
         purpose = wait.get("message") or wait.get("message_type") or "—"
         operation = env_str(env_payload(sent), "operation") if sent else ""
+        objective = wait_objective(str(wait.get("message") or ""))
+        kind_label = WAIT_KIND_LABEL.get(str(wait.get("kind") or ""), str(wait.get("kind") or "—"))
+        waited = (moment - sent_at) if sent_at else None
+        if pending:
+            summary = (
+                f'{wait.get("owner") or "run"} 在等 {sent.get("recipient") or "对方"} '
+                f'把「{objective or purpose}」做完'
+                f'（{kind_label} · 第 {wait.get("attempts")}/{wait.get("max_attempts")} 次 · '
+                f'{"还剩 " + (remaining_text) if era is not None else "无期限"}）'
+            )
+        else:
+            summary = (
+                f'{wait.get("owner") or "run"} 等过 {sent.get("recipient") or "对方"} 的'
+                f'「{objective or purpose}」——{remaining_text}'
+            )
         rows.append(
             {
                 "id": wait.get("id"),
@@ -368,6 +399,11 @@ def wait_rows(state: dict[str, Any], *, now: float | None = None) -> list[dict[s
                 "message": wait.get("message"),
                 "message_type": wait.get("message_type"),
                 "operation": operation,
+                "objective": objective,
+                "kind_label": kind_label,
+                "waited": waited,
+                "waited_text": ago_text(waited) if waited is not None else "—",
+                "summary": summary,
                 "purpose": f"{purpose} · {operation}" if operation else purpose,
                 "step": wait.get("step"),
                 "step_label": stage_label(wait.get("step")),

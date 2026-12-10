@@ -1084,6 +1084,19 @@ class ControlPlaneTests(unittest.TestCase):
         self.assertIn("baseline.result_md", page)
         self.assertIn("基线", page)
 
+    def test_waits_page_explains_itself(self) -> None:
+        """等待簿不能只摆字段：要说明它是干什么的，并把在途那条用人话讲出来。"""
+        base = self.read_only.server_address[1]
+        page = self.get(base, f"/r/{self.run_id}/waits")
+        self.assertIn("这一页看什么", page)
+        self.assertIn("现在在等", page)
+        # 人话摘要：谁在等 → 对方要做什么
+        self.assertIn("对方要做什么", page)
+        self.assertIn("等的是什么（对方要做什么）", page)
+        # 术语表
+        self.assertIn("这些词是什么意思", page)
+        self.assertIn("卡流程", page)
+
     def test_contract_page_shows_every_agreement(self) -> None:
         base = self.read_only.server_address[1]
         page = self.get(base, f"/r/{self.run_id}/contract")
