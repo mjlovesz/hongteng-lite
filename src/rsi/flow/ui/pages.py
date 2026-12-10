@@ -347,11 +347,11 @@ def _iter_chart(ctx: Any) -> str:
     if not series["labels"]:
         return '<p class="muted small">还没有实验的最终测试记录，等第一台实验跑完就有曲线了。</p>'
     colors = {
-        "best": "#4ade80",
-        "worse": "#f87171",
-        "ctrl": "#9aa0ad",
-        "fail": "#33384a",
-        "same": "#38bdf8",
+        "best": "#1a8a64",
+        "worse": "#d6453d",
+        "ctrl": "#a99a97",
+        "fail": "#d8cfcb",
+        "same": "#276f9f",
     }
     notes = []
     for item in ctx.experiments:
@@ -373,8 +373,8 @@ def _latency_chart(ctx: Any) -> str:
         return '<p class="muted small">还没有指标数据。</p>'
     return '<div class="chartbox">' + charts.dual_line(
         [
-            {"name": "TTFT P50", "values": series["ttft"], "axis": "left", "color": "#38bdf8"},
-            {"name": "TPOT P50", "values": series["tpot"], "axis": "right", "color": "#f5b14c", "dashed": True},
+            {"name": "TTFT P50", "values": series["ttft"], "axis": "left", "color": "#276f9f"},
+            {"name": "TPOT P50", "values": series["tpot"], "axis": "right", "color": "#a8740f", "dashed": True},
         ],
         labels=series["labels"],
         unit_left="ms",
