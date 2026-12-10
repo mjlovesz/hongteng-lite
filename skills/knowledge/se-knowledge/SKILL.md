@@ -68,3 +68,35 @@ description: SE 知识库（知识）。分析与调优的入口：基础调优 
 读正文时按本项目的口径：
 - P/D 口径（P 的 forward 窗口、D 的 step marker 等）只在 PD 分离时需要；没有 PD 分离就不分析这部分，正文里"缺 P/D 口径降置信度"的规则也不适用。
 - CANN 版本默认取镜像里的，除非特别指定。
+
+## 8. 判定与计量纪律（跨来源汇入，2026-12-10 自 RSI skills package 归纳）
+
+**判定语义（只允许四种结论，不许"没检查"当通过）**
+
+| 结论 | 含义 | 后果 |
+|---|---|---|
+| `PASS` / `FAIL` | 有证据的通过 / 不通过 | PASS→ADOPT，FAIL→REJECT |
+| `UNKNOWN` | 本地无法判定（远端状态、全量覆盖率、外部构建） | **阻断推进**，不许被"自主模式"豁免 |
+| `NOT_APPLICABLE` | 该门禁对本实验不成立（如非 MoE 模型的 EP 检查） | 需写明理由与证据 |
+
+- 退出码 0 只表示"没有已知 FAIL"，**不等于可以推进**；推进还要求 blocker 列表为空。
+- **未验证项必须进最终报告的 `unverified` 列表**，不许省略（本 run 的 `problems` / `warmup_failures` / `prof status=raw_only` 都要如实写）。
+- 幂等与归属：同一 request_id 同内容复用原结果、不同内容拒绝；**名称或 PID 相同不能证明所有权**——只释放本任务明确拥有的资源（本 run：只清自己容器、绝不碰并行 run 的容器/端口）。
+- "完成"要分层报：`execution_status` / `evidence_status` / `performance_validity` / 清理状态分别写，不把请求成功写成性能有效。
+
+**计量口径对照（务必别混用）**
+
+| 维度 | 本 run（aiperf） | 外部 AISBench 体系 |
+|---|---|---|
+| 窗口 | 60 s + 10 s grace | 按 `formal_requests = k×concurrency` 的请求数（普通 4×、稳态 10×） |
+| QPS | `request_throughput` | 由完成请求数 / 统计窗口推导 |
+| TTFT / TPOT | `time_to_first_token` / `inter_token_latency` | 同名指标但由 AISBench 自算，**分布形状不同** |
+| 前缀 | `--isl + --prefix-prompt-length` 合成固定长度请求 | AISBench `SyntheticDataset`（`type=aisbench_synthetic`） |
+| 精度 | evalscope / GSM8K | AISBench accuracy（本 run 契约已关闭） |
+
+⇒ 两套数**不能直接比较**；引用外部数字前先换算到同一口径，或明确标注来源体系。
+
+**相关知识入口（本 run 已 vendor 的部分）**
+- 起服务/环境/排障 → `skills/knowledge/ascend-deploy-knowledge/SKILL.md`
+- 改 vllm / vllm-ascend 代码的纪律与验证（含死代码体检、dummy→real 两段、等价性自噪声底线） → `skills/knowledge/code-change-knowledge/SKILL.md`
+- 通用调优方法（CANNBot 引用） → `skills/knowledge/base-tuning/README.md`；外部来源登记见其 §5。
