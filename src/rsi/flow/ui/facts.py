@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -33,6 +34,15 @@ EXPERIENCE_KINDS = ("execution", "optimization", "process")
 # 经验模块自己留的事件流（检索命中、引用）与评审包。
 EXPERIENCE_EVENTS = ("citations", "retrievals")
 
+# 文档类产物：SE 的每轮复盘报告、它出的实验卡、实验收尾的 RESULT.md。
+# 只认这三种模式——观察台不接受任意路径，列表由服务端自己扫出来。
+REPORT_PATTERNS = (
+    ("report", "cycles/round_*/analysis_report.md"),
+    ("card", "cycles/round_*/cards/*.md"),
+    ("result", "exp*/RESULT.md"),
+)
+REPORT_LABELS = {"report": "SE 复盘报告", "card": "实验卡", "result": "实验 RESULT"}
+
 # 每个角色目录下会被观察的文件（有限枚举，不递归全盘）。
 ROLE_FILES = ("inbox.jsonl", "read_cursor.json", "attempts.json", "dead_letter.jsonl", "handler.log")
 # mailbox 根目录下不属于任何角色的观察项。
@@ -45,6 +55,15 @@ HEAVY_STATE_KEYS = ("message_responses", "command_responses")
 
 class FactsError(RuntimeError):
     """工作目录不可用（不存在 / 不是目录）。"""
+
+
+_ROUND_IN_PATH = re.compile(r"round_(\d+)")
+
+
+def _round_of(rel_path: str) -> int | None:
+    """`cycles/round_2/...` -> 2；不在轮次目录里就 None。"""
+    match = _ROUND_IN_PATH.search(rel_path)
+    return int(match.group(1)) if match else None
 
 
 def read_bytes_quickly(path: str | Path) -> bytes:
@@ -299,6 +318,47 @@ class Workspace:
         """`experiences/.events/<citations|retrievals>.jsonl`（append-only）。"""
         return _read_jsonl(self.experiences_root() / ".events" / f"{name}.jsonl")
 
+    # ---------------------------------------------------------------- 文档
+
+    def report_files(self) -> list[dict[str, Any]]:
+        """`cycles/round_*/analysis_report.md`、`cycles/round_*/cards/*.md`、`exp*/RESULT.md`。
+
+        `id` 就是相对 workdir 的路径（`cycles/round_2/analysis_report.md`）——页面靠它选文档，
+        而它只能来自这里扫出来的清单，不接受客户端传任意路径。
+        """
+        rows: list[dict[str, Any]] = []
+        for kind, pattern in REPORT_PATTERNS:
+            for path in sorted(self.root.glob(pattern)):
+                if not path.is_file():
+                    continue
+                try:
+                    info = path.stat()
+                except OSError:
+                    continue
+                rel = path.relative_to(self.root).as_posix()
+                rows.append(
+                    {
+                        "id": rel,
+                        "kind": kind,
+                        "kind_label": REPORT_LABELS.get(kind, kind),
+                        "rel": rel,
+                        "name": path.name,
+                        "round": _round_of(rel),
+                        "bytes": info.st_size,
+                        "mtime": info.st_mtime,
+                        "path": str(path),
+                    }
+                )
+        return rows
+
+    def read_report(self, rel_path: str) -> str:
+        """读一份文档（只允许 `report_files()` 里出现过的 id）。"""
+        known = {row["id"] for row in self.report_files()}
+        if rel_path not in known:
+            raise FactsError(f"不认识的文档：{rel_path}")
+        path = self.root / rel_path
+        return self._cached(path, lambda item: read_bytes_quickly(item).decode("utf-8", "replace"), bucket="report") or ""
+
     # ---------------------------------------------------------------- 缓存
 
     def _cached(self, path: Path, loader: Any, *, bucket: str) -> Any:
@@ -540,6 +600,9 @@ __all__ = [
     "json_bytes",
     "list_dir",
     "read_bytes_quickly",
+    "read_report",
+    "REPORT_LABELS",
+    "REPORT_PATTERNS",
     "split_front_matter",
     "tail_text",
     "EXPERIENCE_DIRNAME",

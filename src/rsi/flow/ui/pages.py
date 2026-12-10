@@ -21,7 +21,7 @@ from . import view
 # 页面 id -> 左侧导航里的名字（顺序即导航顺序）。
 NAV_GROUPS = (
     ("观测", (("overview", "总览"), ("chain", "交互链"), ("state", "状态机"))),
-    ("调优", (("waits", "等待簿"), ("experiments", "实验"))),
+    ("调优", (("waits", "等待簿"), ("experiments", "实验"), ("reports", "分析报告"))),
     ("沉淀", (("experience", "经验"), ("incidents", "事故"), ("bus", "总线"), ("steps", "定义"), ("about", "说明"))),
 )
 NAV_ITEMS = tuple((key, label) for _group, items in NAV_GROUPS for key, label in items)
@@ -976,6 +976,81 @@ def _events_block(ctx: Any) -> str:
 
 
 # ----------------------------------------------------------------------
+# 分析报告（SE 复盘 / 实验卡 / RESULT.md）
+# ----------------------------------------------------------------------
+
+
+def reports_page(ctx: Any) -> str:
+    if ctx.state is None:
+        return _state_error_page(ctx)
+    docs = ctx.reports
+    if not docs:
+        body = callout(
+            "还没有文档",
+            "<p class=\"small\">这个 workspace 里没找到 <code>cycles/round_*/analysis_report.md</code>、"
+            "<code>cycles/round_*/cards/*.md</code> 或 <code>exp*/RESULT.md</code>。</p>"
+            "<p class=\"small muted\">SE 每轮的复盘报告由 <code>se.review_round</code> 写到 <code>cycles/round_N/</code>；"
+            "观察台只读渲染，不生成文档。</p>",
+            "warn",
+        )
+        return _page(ctx, title="分析报告", active="reports", body=body, subtitle="SE 的分析与卡片，原样呈现")
+
+    selected = ctx.report_doc
+    body = [
+        '<div class="grid">',
+        f'<div class="card col-4"><div class="card-head"><div class="card-title"><span class="dot"></span>文档清单</div>'
+        f'<div class="card-sub">{len(docs)} 份</div></div><div class="card-body" style="padding:8px">'
+        f"{_doc_list(ctx, docs, selected)}</div></div>",
+        f'<div class="card col-8">{_doc_view(ctx, selected)}</div>',
+        "</div>",
+    ]
+    return _page(
+        ctx,
+        title="分析报告",
+        active="reports",
+        body="".join(body),
+        subtitle="SE 每轮的复盘报告、它出的实验卡、实验收尾的 RESULT.md——都原样渲染，不改一个字",
+    )
+
+
+def _doc_list(ctx: Any, docs: list[dict[str, Any]], selected: dict[str, Any] | None) -> str:
+    blocks: list[str] = []
+    for kind in ("report", "card", "result"):
+        items = [item for item in docs if item["kind"] == kind]
+        if not items:
+            continue
+        blocks.append(f'<div class="nav-label">{esc(items[0]["kind_label"])}（{len(items)}）</div>')
+        for item in items:
+            here = ' class="here"' if selected is not None and item["id"] == selected["id"] else ""
+            flag = badge("当前", "acc") if item["current"] else ""
+            blocks.append(
+                f'<a{here} href="{esc(ctx.url("reports"))}?doc={esc(item["id"])}" title="{esc(item["rel"])}">'
+                f'<span style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
+                f'{esc(item["title"])}</span>'
+                f'<span class="note">{esc(item["mtime_text"])} · {esc(item["bytes_text"])}</span>{flag}</a>'
+            )
+    return "".join(blocks)
+
+
+def _doc_view(ctx: Any, selected: dict[str, Any] | None) -> str:
+    if selected is None:
+        return (
+            '<div class="card-head"><div class="card-title">选一份文档</div></div>'
+            '<div class="card-body"><p class="muted small">左边点一份。</p></div>'
+        )
+    head = (
+        '<div class="card-head">'
+        f'<div class="card-title"><span class="dot" style="background:var(--harness)"></span>{esc(selected["title"])}</div>'
+        f'<div class="card-sub">{esc(selected["kind_label"])} · {esc(selected["mtime_text"])} · '
+        f'{esc(selected["bytes_text"])} · <a href="{esc(ctx.report_url(selected["id"]))}" '
+        'target="_blank" rel="noopener">原文</a></div>'
+        "</div>"
+    )
+    path_line = f'<p class="small muted" style="margin-bottom:10px"><code>{esc(selected["rel"])}</code></p>'
+    return head + f'<div class="card-body">{path_line}<div class="doc">{selected["html"]}</div></div>'
+
+
+# ----------------------------------------------------------------------
 # 交互链
 # ----------------------------------------------------------------------
 
@@ -1492,6 +1567,7 @@ __all__ = [
     "frag_waits",
     "incidents",
     "overview",
+    "reports_page",
     "state_page",
     "steps_page",
     "waits",

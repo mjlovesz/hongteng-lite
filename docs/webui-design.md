@@ -581,4 +581,32 @@ POST /api/command {run_id, message_type, payload, confirm:true}
 `skip` 命令落进 workflow 邮箱（`actor/decision/experience_ids/idempotency_key` 全核对）、
 按钮只在 `--enable-control` 时渲染。全量 241 项里 238 通过（3 项为改动前既有失败，见 §16.1）。
 
+### 16.3 首页驾驶舱与分析报告页（2026-12-10）
+
+**首页**按用户给的参考稿（Qwen Tuner 监控平台）重做：深色、固定侧栏（品牌 + 分组导航 + 阶段点 +
+WORKFLOW 现场卡）、顶栏面包屑与 pill、KPI 卡（值 + 基线 + Δ%）、12 栏卡片网格、表格标签化。
+
+- 两张图都从账本算：**迭代寻优**（每台实验 `final_record` 里 qps/卡 中位数最大的点，柱按判定着色 +
+  历史最优包络）、**延迟趋势**（TTFT/TPOT 双轴，没测过就断点）。缺口一律 `None`，图上写"未测"，不补零。
+- **图表是手写 SVG**（`ui/charts.py`），不引 Chart.js CDN：内网/断网也能看。坐标轴按量级取
+  （0.078 → 0~0.1），不用一刀切。
+- `main_exp` 还停在基线记录时（合并前不更新），KPI 兜底到"决定=ADOPT 里 QPS 最高"的那台，
+  卡上写明来源（`当前 exp12 · c=4 · 决定=ADOPT 里 QPS 最高（main_exp 仍是 exp0）`），不假装它已更新。
+
+**分析报告页**（`/r/<run>/reports`）：把 SE 的产出原样呈现，只认三种扫描模式：
+
+| kind | 位置 | 说明 |
+|---|---|---|
+| `report` | `cycles/round_*/analysis_report.md` | SE 每轮复盘报告；账本 `analysis_report` 指向的那份标"当前" |
+| `card` | `cycles/round_*/cards/*.md` | SE 出的实验卡（本轮卡 + 下一轮卡） |
+| `result` | `exp*/RESULT.md` | 实验收尾记录 |
+
+- 左栏清单（按 kind 分组、新轮在前），右栏渲染正文；`原文` 链接到
+  `/api/run/<run>/report?doc=<id>`（`text/plain`）。
+- **文档 id 只能来自服务端扫出来的清单**，`read_report()` 会对不在清单里的路径抛错——不接受任意路径。
+- 渲染器 `ui/mdlite.py`：标题、段落、列表、表格、代码块、引用、行内代码、粗体/斜体、http(s) 链接。
+  先整体 `html.escape` 再贴标签，所以报告里的裸 HTML 只会显示成文字；`javascript:` 这类协议不变成链接。
+  故意不做完整 CommonMark（嵌套列表、脚注、内嵌 HTML 都不支持）——文档作者写的是"给人读"的 markdown。
+
+
 

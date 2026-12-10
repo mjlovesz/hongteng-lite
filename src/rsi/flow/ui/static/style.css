@@ -269,6 +269,26 @@ select {
 .toast.bad { border-left-color: var(--bad); }
 .foot { color: var(--txt-3); font-size: 10.5px; line-height: 1.7; padding: 10px 2px 24px; }
 
+/* ---------------------------------------------------------------- 文档（markdown 渲染） */
+.doc { font-size: 12.5px; line-height: 1.78; overflow-wrap: anywhere; }
+.doc h1, .doc h2, .doc h3, .doc h4, .doc h5, .doc h6 { margin: 18px 0 8px; padding: 0; border: 0; }
+.doc h1 { font-size: 17px; font-weight: 700; color: var(--txt); }
+.doc h1::before, .doc h2::before, .doc h3::before { display: none; }
+.doc h2 { font-size: 15px; font-weight: 650; color: var(--txt); border-bottom: 1px solid var(--border); padding-bottom: 5px; }
+.doc h3 { font-size: 13.5px; font-weight: 600; color: var(--txt); }
+.doc h4, .doc h5, .doc h6 { font-size: 12.5px; color: var(--txt-2); }
+.doc p { margin: 7px 0; color: var(--txt-2); }
+.doc li { color: var(--txt-2); margin: 3px 0; }
+.doc ul, .doc ol { margin: 6px 0 10px; padding-left: 20px; }
+.doc hr { border: 0; border-top: 1px solid var(--border); margin: 16px 0; }
+.doc table { font-size: 11.5px; margin: 6px 0; }
+.doc th { background: var(--panel-2); }
+.doc blockquote { border-left: 3px solid var(--loop); margin: 8px 0; padding: 4px 12px; background: var(--panel-2); }
+.doc code { font-size: 11px; }
+.doc strong { color: var(--txt); }
+.nav a { align-items: flex-start; flex-direction: column; gap: 1px; }
+.nav a .note { margin-top: 0; }
+
 /* ---------------------------------------------------------------- 窄屏 */
 @media (max-width: 1080px) {
   :root { --sidebar: 0px; }

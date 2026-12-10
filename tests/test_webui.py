@@ -26,7 +26,7 @@ from types import SimpleNamespace
 
 from rsi.flow import phases, steps
 from rsi.flow.engine import FlowEngine, workspace_roots
-from rsi.flow.ui import charts, facts, graph, pages, server, view
+from rsi.flow.ui import charts, facts, graph, mdlite, pages, server, view
 from rsi.mailbox import FileMailbox
 
 UI_DIR = Path(__file__).resolve().parents[1] / "src" / "rsi" / "flow" / "ui"
@@ -857,6 +857,7 @@ class ControlPlaneTests(unittest.TestCase):
         cls.run_id = state["run_id"]
         FileMailbox(mailbox_root).send(outbound[0])
         build_experience_tree(cls.workdir)
+        build_reports_tree(cls.workdir)
         # 账本里放一个人评窗口（页面的按钮靠它出现）；测试里直接写文件是允许的
         state_path = runs_root / cls.run_id / "state.json"
         stored = json.loads(state_path.read_text(encoding="utf-8"))
@@ -1005,6 +1006,24 @@ class ControlPlaneTests(unittest.TestCase):
             self.get(base, f"/r/{self.run_id}/experience/%2e%2e.txt")
         self.assertEqual(400, bad.exception.code)
 
+    def test_reports_page_renders_analysis_report(self) -> None:
+        base = self.read_only.server_address[1]
+        page = self.get(base, f"/r/{self.run_id}/reports")
+        self.assertIn("第 2 轮复盘报告", page)
+        self.assertIn("本轮结果总表", page)
+        self.assertIn("cycles/round_2/analysis_report.md", page)
+        # 选另一份文档
+        other = self.get(base, f"/r/{self.run_id}/reports?doc=cycles/round_1/analysis_report.md")
+        self.assertIn("第 1 轮复盘", other)
+
+    def test_report_raw_endpoint(self) -> None:
+        base = self.read_only.server_address[1]
+        text = self.get(base, f"/api/run/{self.run_id}/report?doc=cycles/round_2/analysis_report.md")
+        self.assertIn("# 第 2 轮复盘报告", text)
+        with self.assertRaises(urllib.error.HTTPError) as missing:
+            self.get(base, f"/api/run/{self.run_id}/report?doc=contract.yaml")
+        self.assertEqual(404, missing.exception.code)
+
 
 def _record(points: list[tuple[int, float, float, float]]) -> dict:
     """造一份"最终测试记录"：每个并发点 (c, qps/卡, ttft p50, tpot p50)。"""
@@ -1109,6 +1128,103 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(2, html.count('<svg class="chart"'))
         self.assertIn("迭代寻优", html)
         self.assertIn("延迟趋势", html)
+
+
+REPORT_MD = """# 第 2 轮复盘报告
+
+- 生成时间：2026-12-10 06:50
+- 输入：`inputs.results`
+
+## 1. 本轮结果总表
+
+| exp | compare | 关键数字 |
+|---|---|---|
+| exp9 | **PASS → ADOPT** | 延迟 −13.1% |
+| exp7 | FAIL | TPOT +13% |
+
+```text
+latency = 585.2 + 749 × 14.519
+```
+
+> 引用一句：超时只放行循环，不放行共享库。
+
+<script>alert(1)</script>
+
+[官网](https://example.com) 与 [坏链接](javascript:alert(1))
+"""
+
+
+def build_reports_tree(root: Path) -> None:
+    (root / "cycles" / "round_1" / "cards").mkdir(parents=True, exist_ok=True)
+    (root / "cycles" / "round_2" / "cards").mkdir(parents=True, exist_ok=True)
+    (root / "cycles" / "round_1" / "analysis_report.md").write_text("# 第 1 轮复盘\n\n旧的一轮。\n", encoding="utf-8")
+    (root / "cycles" / "round_2" / "analysis_report.md").write_text(REPORT_MD, encoding="utf-8")
+    (root / "cycles" / "round_2" / "cards" / "next_r3_02_graph_kernel.md").write_text(
+        "# 卡 2 · 静态内核\n\n- baseline_exp_id: exp9\n", encoding="utf-8"
+    )
+    (root / "exp9_20261209_topology").mkdir(exist_ok=True)
+    (root / "exp9_20261209_topology" / "RESULT.md").write_text("# exp9 RESULT\n\n结论：采纳。\n", encoding="utf-8")
+
+
+class MarkdownTests(unittest.TestCase):
+    """报告渲染：结构要读得出来，裸 HTML 永远只是文字。"""
+
+    def test_blocks_are_rendered(self) -> None:
+        html = mdlite.render(REPORT_MD)
+        self.assertIn("<h1>第 2 轮复盘报告</h1>", html)
+        self.assertIn("<h2>1. 本轮结果总表</h2>", html)
+        self.assertIn("<li>生成时间", html)
+        self.assertIn("<table>", html)
+        self.assertIn("<code>inputs.results</code>", html)
+        self.assertIn("<pre><code>", html)
+        self.assertIn("<blockquote>", html)
+        self.assertIn("<strong>PASS → ADOPT</strong>", html)
+
+    def test_raw_html_and_dangerous_links_are_not_executable(self) -> None:
+        html = mdlite.render(REPORT_MD)
+        self.assertNotIn("<script>", html)
+        self.assertIn("&lt;script&gt;", html)
+        self.assertIn('href="https://example.com"', html)
+        # 非 http(s) 协议不变成链接，原样当文字留在正文里
+        self.assertNotIn('href="javascript:', html)
+        self.assertIn("[坏链接](javascript:alert(1))", html)
+
+    def test_plain_text_preview_skips_markup(self) -> None:
+        preview = mdlite.plain_text("# 标题\n\n| a | b |\n|---|---|\n正文第一句。\n")
+        self.assertIn("正文第一句", preview)
+        self.assertNotIn("#", preview)
+
+
+class ReportTests(unittest.TestCase):
+    def test_report_files_and_whitelist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_reports_tree(root)
+            workspace = facts.Workspace.open(root)
+            rows = workspace.report_files()
+            kinds = {row["kind"] for row in rows}
+            self.assertEqual({"report", "card", "result"}, kinds)
+            self.assertEqual(4, len(rows))
+            text = workspace.read_report("cycles/round_2/analysis_report.md")
+            self.assertIn("第 2 轮复盘报告", text)
+            # 只认扫出来的那三种模式：别的路径一律不读
+            for bad in ("contract.yaml", "../outside.md", "cycles/round_2/analysis_report.txt"):
+                with self.assertRaises(facts.FactsError):
+                    workspace.read_report(bad)
+
+    def test_report_rows_mark_the_ledger_one(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_reports_tree(root)
+            workspace = facts.Workspace.open(root)
+            ledger = str(root / "cycles" / "round_2" / "analysis_report.md")
+            rows = view.report_rows(workspace.report_files(), ledger_report=ledger, now=time.time())
+            current = [row for row in rows if row["current"]]
+            self.assertEqual(1, len(current))
+            self.assertEqual("cycles/round_2/analysis_report.md", current[0]["id"])
+            self.assertEqual("第 2 轮 · SE 复盘报告", current[0]["title"])
+            card = next(row for row in rows if row["kind"] == "card")
+            self.assertIn("graph kernel", card["title"])
 
 
 class ReadOnlyTests(unittest.TestCase):

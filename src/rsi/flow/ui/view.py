@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1380,6 +1381,64 @@ def _fmt(value: Any, digits: int) -> str:
     return "—"
 
 
+# ----------------------------------------------------------------------
+# 文档（SE 复盘报告 / 实验卡 / RESULT.md）
+# ----------------------------------------------------------------------
+
+_KIND_ORDER = {"report": 0, "card": 1, "result": 2}
+
+
+def _doc_title(row: dict[str, Any]) -> str:
+    name = str(row.get("name") or "")
+    stem = name[:-3] if name.endswith(".md") else name
+    if row.get("kind") == "result":
+        exp_id = str(row.get("rel") or "").split("/", 1)[0]
+        return f"{exp_id} · RESULT"
+    if row.get("kind") == "report":
+        return f"第 {row.get('round')} 轮 · SE 复盘报告" if row.get("round") is not None else stem
+    cleaned = re.sub(r"^(next_r\d+_|\d+_)", "", stem).replace("_", " ").replace("-", "·")
+    return cleaned.strip() or stem
+
+
+def report_rows(
+    rows: Iterable[dict[str, Any]],
+    *,
+    ledger_report: str | None = None,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """文档清单。`current` 标出账本里 `analysis_report` 指向的那一份（SE 最新复盘）。"""
+    moment = time.time() if now is None else float(now)
+    ledger = str(ledger_report or "")
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        mtime = row.get("mtime")
+        title = _doc_title(row)
+        out.append(
+            {
+                "id": str(row.get("id")),
+                "rel": str(row.get("rel")),
+                "kind": str(row.get("kind")),
+                "kind_label": str(row.get("kind_label") or ""),
+                "round": row.get("round"),
+                "title": title,
+                "name": str(row.get("name") or ""),
+                "bytes": int(row.get("bytes") or 0),
+                "bytes_text": f'{max(1, int(row.get("bytes") or 0) // 1024)} KiB',
+                "mtime": mtime,
+                "mtime_text": local_text(
+                    datetime.fromtimestamp(float(mtime), timezone.utc), with_date=True
+                )
+                if isinstance(mtime, (int, float))
+                else "—",
+                "age_text": ago_text(moment - float(mtime)) if isinstance(mtime, (int, float)) else "—",
+                "current": bool(ledger) and str(row.get("path") or "").lower() == ledger.lower(),
+                "sort_key": (_KIND_ORDER.get(str(row.get("kind")), 9), -(row.get("round") or 0), title),
+            }
+        )
+    out.sort(key=lambda item: item["sort_key"])
+    return out
+
+
 __all__ = [
     "EXPERIENCE_STATUS_KIND",
     "EXPERIENCE_STATUS_LABEL",
@@ -1400,6 +1459,7 @@ __all__ = [
     "metric_series",
     "parse_iso",
     "record_digest",
+    "report_rows",
     "review_rows",
     "run_head",
     "run_kpis",

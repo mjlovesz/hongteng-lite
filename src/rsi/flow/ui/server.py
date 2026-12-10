@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from ...messages import ProtocolError, validate_role_name
 from .. import steps as steps_mod
-from . import control, facts, graph as graph_mod, pages, view
+from . import control, facts, graph as graph_mod, mdlite, pages, view
 
 # 页面名 -> 渲染函数（顺序即"哪些路径是页面"）。
 PAGES = {
@@ -31,6 +31,7 @@ PAGES = {
     "waits": pages.waits,
     "experiments": pages.experiments_page,
     "experience": pages.experiences_page,
+    "reports": pages.reports_page,
     "incidents": pages.incidents,
     "bus": pages.bus,
 }
@@ -96,9 +97,13 @@ class Context:
         """同一个 workspace 里的全部 run（真实项目里会不止一个：重启 run 很常见）。"""
         return self._get("runs", self.workspace.run_ids)
 
+    def _query_first(self, key: str) -> str | None:
+        values = self.query.get(key) or []
+        return values[0] if values else None
+
     @property
     def show_all_waits(self) -> bool:
-        return (self._first(self.query, "all") or "") in ("1", "true", "yes")
+        return (self._query_first("all") or "") in ("1", "true", "yes")
 
     @property
     def state(self) -> dict[str, Any] | None:
@@ -260,6 +265,52 @@ class Context:
 
     def review_url(self, review_id: str) -> str:
         return f"/api/run/{self.run_id}/review/{review_id}.json"
+
+    # -------------------------------------------------------------- 文档
+
+    @property
+    def reports(self) -> list[dict[str, Any]]:
+        """SE 复盘报告 / 实验卡 / RESULT.md 的清单（服务端自己扫，只认三种模式）。"""
+        state = self.state or {}
+        ledger = state.get("analysis_report")
+        return self._get(
+            "reports",
+            lambda: view.report_rows(
+                self.workspace.report_files(),
+                ledger_report=str(ledger) if isinstance(ledger, str) else None,
+            ),
+        )
+
+    @property
+    def report_selected(self) -> dict[str, Any] | None:
+        docs = self.reports
+        wanted = self._query_first("doc")
+        if wanted:
+            match = next((item for item in docs if item["id"] == wanted), None)
+            if match is not None:
+                return match
+        for item in docs:
+            if item["current"]:
+                return item
+        for item in docs:
+            if item["kind"] == "report":
+                return item
+        return docs[0] if docs else None
+
+    @property
+    def report_doc(self) -> dict[str, Any] | None:
+        """选中的文档 + 渲染好的 HTML（读不到就返回 None，页面会说明）。"""
+        selected = self.report_selected
+        if selected is None:
+            return None
+        try:
+            text = self.workspace.read_report(selected["id"])
+        except facts.FactsError:
+            return None
+        return {**selected, "text": text, "html": mdlite.render(text)}
+
+    def report_url(self, doc_id: str) -> str:
+        return f"/api/run/{self.run_id}/report?doc={doc_id}"
 
     def experience_text_url(self, experience_id: str) -> str:
         """一条经验的纯文本（`text/plain`），拷不出来时可以直接开这个链接全选。"""
@@ -548,6 +599,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if tail == ["experiments.json"]:
             self._json(200, {"ok": True, "data": {"rows": ctx.experiments}})
+            return
+        if tail == ["report"]:
+            doc = self._first(query, "doc") or ""
+            try:
+                text = ctx.workspace.read_report(doc)
+            except (facts.FactsError, OSError) as error:
+                self._fail(404, "not_found", str(error))
+                return
+            self._text(text, filename=doc.rsplit("/", 1)[-1])
             return
         if tail == ["experiences.json"]:
             rows = [{key: value for key, value in row.items() if key != "body"} for row in ctx.experiences]
