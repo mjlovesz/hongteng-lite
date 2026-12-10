@@ -608,5 +608,26 @@ WORKFLOW 现场卡）、顶栏面包屑与 pill、KPI 卡（值 + 基线 + Δ%�
   先整体 `html.escape` 再贴标签，所以报告里的裸 HTML 只会显示成文字；`javascript:` 这类协议不变成链接。
   故意不做完整 CommonMark（嵌套列表、脚注、内嵌 HTML 都不支持）——文档作者写的是"给人读"的 markdown。
 
+### 16.4 静态快照：每个 workspace 一个 `web/` 目录（2026-12-10）
+
+**要什么**：不想为了看页面非得起一个端口（端口会被占、复盘/交接时没人守着服务、也不想联网）。
+
+**怎么落**：`python -m rsi.flow.ui --workdir <wd> --snapshot` → 把同一套页面写成
+`<workdir>/web/`（可用 `--out` 改），**双击 `web/index.html` 就能看**（`file://` 直接打开）。
+
+- `ui/snapshot.py`：`SnapshotContext(server.Context)` 只改"链接出口"——
+  `url()` 返回 `experiments.html` 这类相对文件名，`doc_link`/`exp_link` 指向
+  `reports--<slug>.html` / `experiments--<slug>.html`，原文链接指向 `raw/*.txt|.md|.json`。
+  投影逻辑一行没改，所以快照与在线版内容必然一致（同一批 `pages.py`）。
+- 快照里**没有 SSE、没有接口**：页面不带 `app.js`、不显示"实时"徽标，改成「快照 <更新时间>」。
+- 快照没法用 `?exp=` / `?doc=`，就把选区做成文件：每台实验一页、每份文档一页
+  （这台 run：76 页 / 187 个文件 / 110 份原文，约 12 MB）。
+- `raw/` 里放：`contract.yaml`、每份报告、每条经验的可粘贴文本、每个评审包、`state.json`。
+- **只写输出目录**：`snapshot.py` 是 `ui` 包里唯一允许写文件的模块，测试断言它里面不出现
+  `.rsi` / `mailbox_root` / `read_cursor` / `inbox.jsonl`——快照永远不碰运行中的状态。
+- 测试：`SnapshotTests` 5 项（index/style.css 存在、全站零绝对链接、无脚本无 live 徽标、
+  每实验/每文档分页、raw 文件写全）。
+
+
 
 

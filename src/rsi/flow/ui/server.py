@@ -60,6 +60,9 @@ SSE_HEARTBEAT_SECONDS = 15.0
 CHAIN_CACHE_LIMIT = 300
 _CHAIN_CACHE: dict[tuple[str, str], tuple[tuple[Any, ...], list[dict[str, Any]]]] = {}
 
+# 这些缓存项取决于"选区"（哪台实验 / 哪份文档），换选区时要重算。
+_QUERY_DEPENDENT = frozenset({"exp_selected", "report_selected", "report_doc"})
+
 
 class HttpError(Exception):
     """带状态码的失败：由 handler 统一变成 `{"ok":false,...}` 或纯文本说明。"""
@@ -266,6 +269,34 @@ class Context:
 
     def review_url(self, review_id: str) -> str:
         return f"/api/run/{self.run_id}/review/{review_id}.json"
+
+    def doc_link(self, doc: dict[str, Any]) -> str:
+        """文档清单里一条的链接（静态快照模式会改成 `reports--<slug>.html`）。"""
+        return f'{self.url("reports")}?doc={doc["id"]}'
+
+    def exp_link(self, exp_id: str) -> str:
+        """实验表一行的链接（静态快照模式会改成 `experiments--<exp>.html`）。"""
+        return f'{self.url("experiments")}?exp={exp_id}'
+
+    @property
+    def static_mode(self) -> bool:
+        """静态快照：没有端口、没有 SSE，链接全是相对文件。"""
+        return False
+
+    def with_query(self, **query: str) -> "Context":
+        """同一个 run 的另一个"选区"（换一台实验 / 换一份文档），复用已经读好的重活。"""
+        clone = type(self)(
+            workspace=self.workspace,
+            run_id=self.run_id,
+            selected_exp=query.get("exp", self.selected_exp),
+            query={key: [value] for key, value in query.items()},
+            control_enabled=self.control_enabled,
+        )
+        for key, value in self._cache.items():
+            if key in _QUERY_DEPENDENT:
+                continue
+            clone._cache[key] = value
+        return clone
 
     # -------------------------------------------------------------- 文档
 
@@ -478,7 +509,7 @@ class Context:
                 except facts.FactsError:
                     text = ""
                 if text:
-                    original = {"rel": rel, "html": mdlite.render(text), "url": f"/api/run/{self.run_id}/report?doc={rel}"}
+                    original = {"rel": rel, "html": mdlite.render(text), "url": self.report_url(rel)}
         return {
             "title": str(card.get("title") or ""),
             "rationale": str(card.get("rationale") or ""),
