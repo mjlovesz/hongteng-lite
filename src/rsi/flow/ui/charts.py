@@ -129,6 +129,72 @@ def bar_line(
     return "".join(parts)
 
 
+def line_chart(
+    values: Sequence[Any],
+    *,
+    labels: Sequence[str],
+    unit: str = "",
+    color: str = "#276f9f",
+    name: str = "",
+    height: int = 260,
+    width: int = 560,
+) -> str:
+    """单指标折线（一条线、一个纵轴）。缺口留断点，不补零。"""
+    plot_w = width - PAD_LEFT - PAD_RIGHT
+    plot_h = height - PAD_TOP - PAD_BOTTOM
+    numbers = _finite(values)
+    top = _nice_max(max(numbers) * 1.08 if numbers else 1.0)
+    slot = plot_w / max(1, len(values))
+
+    def x_of(index: int) -> float:
+        return PAD_LEFT + slot * index + slot / 2
+
+    def y_of(value: float) -> float:
+        return PAD_TOP + plot_h - (value / top) * plot_h
+
+    parts = [
+        f'<svg class="chart" viewBox="0 0 {width} {height}" role="img" xmlns="http://www.w3.org/2000/svg">'
+    ]
+    for step in range(5):
+        value = top * step / 4
+        y = y_of(value)
+        parts.append(
+            f'<line x1="{PAD_LEFT}" y1="{y:.1f}" x2="{width - PAD_RIGHT}" y2="{y:.1f}" class="grid"/>'
+            f'<text x="{PAD_LEFT - 8}" y="{y + 4:.1f}" text-anchor="end" class="axis">{value:.4g}</text>'
+        )
+    parts.append(f'<text x="{PAD_LEFT - 8}" y="{PAD_TOP - 4}" text-anchor="end" class="axis">{_esc(unit)}</text>')
+    stride = 1 if len(labels) <= 20 else 2
+    for index, label in enumerate(labels):
+        if index % stride == 0:
+            parts.append(
+                f'<text x="{x_of(index):.1f}" y="{height - PAD_BOTTOM + 14}" text-anchor="middle" '
+                f'class="axis mono">{_esc(label)}</text>'
+            )
+    segments: list[list[tuple[float, float, int]]] = [[]]
+    for index, value in enumerate(values):
+        if isinstance(value, (int, float)):
+            segments[-1].append((x_of(index), y_of(float(value)), index))
+        elif segments[-1]:
+            segments.append([])
+    for segment in segments:
+        if len(segment) < 2:
+            continue
+        path = " ".join(
+            ("M" if pos == 0 else "L") + f"{x:.1f},{y:.1f}" for pos, (x, y, _i) in enumerate(segment)
+        )
+        parts.append(f'<path d="{path}" fill="none" stroke="{color}" stroke-width="2.2"/>')
+    for segment in segments:
+        for x, y, index in segment:
+            value = values[index]
+            label = labels[index] if index < len(labels) else ""
+            parts.append(
+                f'<g><circle cx="{x:.1f}" cy="{y:.1f}" r="2.8" fill="{color}"/>'
+                f"<title>{_esc(name)} · {_esc(label)}：{float(value):.4g}{_esc(unit)}</title></g>"
+            )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
 def dual_line(
     series: Sequence[dict[str, Any]],
     *,
@@ -160,16 +226,17 @@ def dual_line(
             f'<text x="{PAD_LEFT - 8}" y="{y + 4:.1f}" text-anchor="end" class="axis">'
             f"{left_max * step / 4:.4g}</text>"
         )
-        if right_max:
+        if right:  # 没有右轴序列时不画右轴刻度（否则会画出一排无意义的数）
             parts.append(
                 f'<text x="{PAD_LEFT + plot_w + 8}" y="{y + 4:.1f}" text-anchor="start" class="axis right">'
                 f"{right_max * step / 4:.4g}</text>"
             )
     parts.append(f'<text x="{PAD_LEFT - 8}" y="{PAD_TOP - 4}" text-anchor="end" class="axis">{_esc(unit_left)}</text>')
-    parts.append(
-        f'<text x="{PAD_LEFT + plot_w + 8}" y="{PAD_TOP - 4}" text-anchor="start" class="axis right">'
-        f"{_esc(unit_right)}</text>"
-    )
+    if right:
+        parts.append(
+            f'<text x="{PAD_LEFT + plot_w + 8}" y="{PAD_TOP - 4}" text-anchor="start" class="axis right">'
+            f"{_esc(unit_right)}</text>"
+        )
     stride = 1 if len(labels) <= 26 else 2
     for index, label in enumerate(labels):
         if index % stride == 0:
@@ -208,4 +275,4 @@ def dual_line(
     return "".join(parts)
 
 
-__all__ = ["bar_line", "dual_line"]
+__all__ = ["bar_line", "dual_line", "line_chart"]

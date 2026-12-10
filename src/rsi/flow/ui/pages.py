@@ -292,24 +292,20 @@ def overview(ctx: Any) -> str:
         + '　灰底短柱 = 这台没有最终测试记录（画成断点，不补值）</p></div></div>',
         "</div>",
         '<div class="grid">',
-        '<div class="card col-7"><div class="card-head">'
-        '<div class="card-title"><span class="dot" style="background:var(--harness)"></span>延迟趋势 · TTFT / TPOT</div>'
-        '<div class="card-sub">左轴毫秒（TTFT）　右轴毫秒（TPOT）　没测过的实验留断点</div>'
-        f'</div><div class="card-body">{_latency_chart(ctx)}</div></div>',
-        '<div class="card col-5"><div class="card-head">'
+        '<div class="card col-6"><div class="card-head">'
+        '<div class="card-title"><span class="dot" style="background:var(--info)"></span>TTFT 趋势</div>'
+        '<div class="card-sub">每台实验最好并发点的 TTFT P50（毫秒）　没测过留断点</div>'
+        f'</div><div class="card-body">{_latency_chart(ctx, "ttft")}</div></div>',
+        '<div class="card col-6"><div class="card-head">'
+        '<div class="card-title"><span class="dot" style="background:var(--warn)"></span>TPOT 趋势</div>'
+        '<div class="card-sub">每台实验最好并发点的 TPOT P50（毫秒）　越低越好</div>'
+        f'</div><div class="card-body">{_latency_chart(ctx, "tpot")}</div></div>',
+        "</div>",
+        '<div class="grid">',
+        '<div class="card col-12"><div class="card-head">'
         '<div class="card-title"><span class="dot" style="background:var(--good)"></span>走到哪一步</div>'
         f'<div class="card-sub">{esc(ctx.head.get("stage_label"))} · 轮次 {esc(ctx.head.get("round"))}</div>'
         f'</div><div class="card-body">{_phase_card(ctx)}</div></div>',
-        "</div>",
-        '<div class="grid">',
-        '<div class="card col-7"><div class="card-head">'
-        '<div class="card-title"><span class="dot" style="background:var(--loop)"></span>在等谁</div>'
-        '<div class="card-sub">workflow 每发一条请求就登记一条等待</div>'
-        f'</div><div class="card-body"><div id="frag-waits" data-frag="waits">{frag_waits(ctx, compact=True)}</div></div></div>',
-        '<div class="card col-5"><div class="card-head">'
-        '<div class="card-title"><span class="dot" style="background:var(--graph)"></span>最近发生了什么</div>'
-        '<div class="card-sub">邮箱里最后几条</div>'
-        f'</div><div class="card-body">{_recent_panel(ctx)}</div></div>',
         "</div>",
         '<div class="grid">',
         '<div class="card col-12"><div class="card-head">'
@@ -405,18 +401,23 @@ def _iter_chart(ctx: Any) -> str:
     ) + "</div>"
 
 
-def _latency_chart(ctx: Any) -> str:
+def _latency_chart(ctx: Any, key: str) -> str:
+    """一条指标的折线。TTFT 一张、TPOT 一张——双轴图两个量纲要脑内换算，看着累。"""
     series = ctx.series
     if not series["labels"]:
         return '<p class="muted small">还没有指标数据。</p>'
-    return '<div class="chartbox">' + charts.dual_line(
-        [
-            {"name": "TTFT P50", "values": series["ttft"], "axis": "left", "color": "#276f9f"},
-            {"name": "TPOT P50", "values": series["tpot"], "axis": "right", "color": "#a8740f", "dashed": True},
-        ],
+    spec = {
+        "ttft": ("TTFT P50", "#276f9f"),
+        "tpot": ("TPOT P50", "#a8740f"),
+    }
+    name, color = spec.get(key, (key, "#276f9f"))
+    return '<div class="chartbox">' + charts.line_chart(
+        series[key],
         labels=series["labels"],
-        unit_left="ms",
-        unit_right="ms",
+        unit="ms",
+        color=color,
+        name=name,
+        width=560,
     ) + "</div>"
 
 
@@ -483,23 +484,6 @@ def frag_summary(ctx: Any) -> str:
         f'{"要看" if ctx.unacked_incidents else "干净"}</span></div></div>'
     )
     return f'<div class="kpis">{"".join(cards)}</div>'
-
-
-def _recent_panel(ctx: Any) -> str:
-    items = list(reversed(ctx.chain(limit=8)))
-    rows = []
-    for item in items:
-        rows.append(
-            [
-                f'<span class="muted small">{esc(item["at_text"])}</span>',
-                badge(KIND_LABEL.get(item["kind"], item["kind"]), "info" if item["kind"] in ("EVENT", "COMPLETION") else "dim"),
-                f'<span class="who">{esc(item["actor"])} → {esc(item["recipient"])}</span>',
-                f'<span class="purpose">{esc(item["purpose"])}</span>',
-                _result_cell(item),
-            ]
-        )
-    body = table(["时间", "载体", "从 → 到", "目的", "结果"], rows, cls="event") if rows else '<p class="muted small">邮箱还是空的。</p>'
-    return body + f'<p class="small muted"><a href="{esc(ctx.url("chain"))}">看完整交互链</a>：每条传输的从谁到谁、传了什么、结果、落在哪。</p>'
 
 
 def _shown_waits(ctx: Any) -> list[dict[str, Any]]:

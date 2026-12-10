@@ -1236,9 +1236,14 @@ class DashboardTests(unittest.TestCase):
             chain=lambda limit=300: [],
         )
         html = pages.overview(ctx)
-        self.assertEqual(2, html.count('<svg class="chart"'))
+        # 一张收益柱+包络，两张单指标折线（TTFT / TPOT 各一张，不再挤成双轴）
+        self.assertEqual(3, html.count('<svg class="chart"'))
         self.assertIn("迭代寻优", html)
-        self.assertIn("延迟趋势", html)
+        self.assertIn("TTFT 趋势", html)
+        self.assertIn("TPOT 趋势", html)
+        # 首页不放"在等谁 / 最近发生了什么"（用户明确不要）
+        self.assertNotIn("在等谁", html)
+        self.assertNotIn("最近发生了什么", html)
 
 
 REPORT_MD = """# 第 2 轮复盘报告
@@ -1608,10 +1613,14 @@ class ServerTests(unittest.TestCase):
             self.assertTrue(body.strip(), f"{path} 返回空内容")
 
     def test_overview_shows_the_waiting_task(self) -> None:
+        """首页只放结论与趋势；"在等谁"搬到等待簿页（用户明确不要在首页）。"""
         _status, body = self.get(f"/r/{self.run_id}/")
-        self.assertIn("在等谁", body)
-        self.assertIn("se.align_contract", body)
-        self.assertIn("仍在等", body)
+        self.assertNotIn("在等谁", body)
+        _status, waits = self.get(f"/r/{self.run_id}/waits")
+        self.assertIn("等待簿", waits)
+        self.assertIn("se.align_contract", waits)
+        self.assertIn("pending", waits)
+        self.assertIn("阻塞", waits)
 
     def test_served_pages_link_the_static_css(self) -> None:
         """服务模式下样式表必须走 /static/（写成相对路径会 404，整页没样式）。"""
