@@ -415,6 +415,7 @@ def experiment_rows(state: dict[str, Any]) -> list[dict[str, Any]]:
         profiles = exp.get("profiles") if isinstance(exp.get("profiles"), dict) else {}
         final_record = exp.get("final_record") if isinstance(exp.get("final_record"), dict) else {}
         concurrencies = exp.get("concurrencies") or final_record.get("concurrencies")
+        best = _best_point(final_record)
         rows.append(
             {
                 "exp_id": exp_id,
@@ -431,6 +432,10 @@ def experiment_rows(state: dict[str, Any]) -> list[dict[str, Any]]:
                 "alloc_id": allocation.get("alloc_id"),
                 "endpoint": exp.get("endpoint"),
                 "concurrencies": concurrencies,
+                "best_qps": best.get("qps"),
+                "best_ttft": best.get("ttft"),
+                "best_tpot": best.get("tpot"),
+                "best_concurrency": best.get("concurrency"),
                 "verdict": exp.get("verdict"),
                 "decision": exp.get("decision"),
                 "target_reached": exp.get("target_reached"),
@@ -1190,6 +1195,191 @@ def experience_text(row: dict[str, Any], *, include_body: bool = True) -> str:
     return "\n".join(header + body).strip() + "\n"
 
 
+# ----------------------------------------------------------------------
+# 首页图表：每个实验一个点（数字全部照抄 final_record，取该实验最好的并发点）
+# ----------------------------------------------------------------------
+
+
+def _best_point(record: Any) -> dict[str, Any]:
+    """一个最终测试记录里"最好的那个并发点"：qps/卡 中位数最大的点。
+
+    只做"取最大"，不做"有效/达标"的判定——那是 `compare` 的活。
+    """
+    if not isinstance(record, dict):
+        return {}
+    best: dict[str, Any] = {}
+    for point in record.get("points") or []:
+        if not isinstance(point, dict):
+            continue
+        qps = point.get("qps_per_card")
+        median = qps.get("median") if isinstance(qps, dict) else None
+        if not isinstance(median, (int, float)):
+            continue
+        if not best or median > best.get("qps", float("-inf")):
+            ttft = None
+            tpot = None
+            runs = point.get("runs") or []
+            for run in runs:
+                if not isinstance(run, dict) or not run.get("ok", True):
+                    continue
+                ttft = _num(run.get("ttft_ms"), "p50")
+                tpot = _num(run.get("tpot_ms"), "p50")
+                break
+            best = {"concurrency": point.get("concurrency"), "qps": float(median), "ttft": ttft, "tpot": tpot}
+    return best
+
+
+def _num(raw: Any, key: str) -> float | None:
+    if isinstance(raw, dict):
+        value = raw.get(key)
+        return float(value) if isinstance(value, (int, float)) else None
+    return float(raw) if isinstance(raw, (int, float)) else None
+
+
+def metric_series(state: dict[str, Any]) -> dict[str, Any]:
+    """首页两张图要的序列：每个实验一个点（按轮次与编号排序），外加"历史最优包络"。
+
+    数据来源只有账本：`experiments[exp].final_record`（最终测试记录）。没测过的实验留空（`None`），
+    不补默认值——图上就是断点，和"没测"一致。
+    """
+    experiments = _experiments(state)
+    champion = champion_id(state)
+    labels: list[str] = []
+    kinds: list[str] = []
+    qps: list[float | None] = []
+    ttft: list[float | None] = []
+    tpot: list[float | None] = []
+    concurrencies: list[Any] = []
+    envelope: list[float | None] = []
+    best_so_far: float | None = None
+    for exp_id, exp in sorted(experiments.items(), key=lambda item: (item[1].get("round") or 0, item[0])):
+        point = _best_point(exp.get("final_record"))
+        labels.append(exp_id)
+        decision = str(exp.get("decision") or "")
+        verdict = str(exp.get("verdict") or "")
+        if exp_id == champion:
+            kinds.append("best")
+        elif decision == "ADOPT":
+            kinds.append("best")
+        elif decision == "REJECT":
+            kinds.append("worse")
+        elif verdict and not decision:
+            kinds.append("ctrl")
+        elif exp.get("status") == "failed":
+            kinds.append("fail")
+        else:
+            kinds.append("ctrl")
+        qps.append(point.get("qps"))
+        ttft.append(point.get("ttft"))
+        tpot.append(point.get("tpot"))
+        concurrencies.append(point.get("concurrency"))
+        if point.get("qps") is not None and (decision == "ADOPT" or exp_id == champion):
+            best_so_far = point["qps"] if best_so_far is None else max(best_so_far, point["qps"])
+        envelope.append(best_so_far)
+    return {
+        "labels": labels,
+        "kinds": kinds,
+        "qps": qps,
+        "ttft": ttft,
+        "tpot": tpot,
+        "concurrencies": concurrencies,
+        "envelope": envelope,
+        "with_data": sum(1 for value in qps if value is not None),
+    }
+
+
+def metric_board(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """KPI 卡：当前最优 vs 基线，三个指标各一张（数字照抄账本，差值只是相减的百分比）。
+
+    账本里 `main_exp`（当前最优）有时还停在基线记录上（合并前不更新）。这种情况下再拿它跟基线比
+    就是"+0.0%"，等于没信息——所以再加一路**有标签的兜底**：`决定=ADOPT` 的实验里 QPS 最高的那台。
+    两路都写清来源，不假装 `main_exp` 已经更新。
+    """
+    champion = champion_id(state)
+    champion_record = state.get("main_exp") if isinstance(state.get("main_exp"), dict) else {}
+    baseline = state.get("baseline") if isinstance(state.get("baseline"), dict) else {}
+    experiments = _experiments(state)
+    if not champion_record and champion in experiments:
+        champion_record = {"exp_id": champion, "final_record": experiments[champion].get("final_record")}
+    champion_point = _best_point(champion_record.get("final_record"))
+    baseline_point = _best_point(baseline.get("final_record"))
+
+    adopted = [
+        (exp_id, _best_point(exp.get("final_record")))
+        for exp_id, exp in experiments.items()
+        if str(exp.get("decision") or "") == "ADOPT"
+    ]
+    adopted = [(exp_id, point) for exp_id, point in adopted if point.get("qps") is not None]
+    adopted.sort(key=lambda item: item[1]["qps"], reverse=True)
+    best_adopted_id, best_adopted_point = adopted[0] if adopted else ("", {})
+
+    baseline_id = str(baseline.get("exp_id") or "")
+    use_adopted = bool(best_adopted_point) and (
+        champion == baseline_id or champion_point.get("qps") is None
+    )
+    if use_adopted:
+        current_point = best_adopted_point
+        current_id = best_adopted_id
+        current_source = f"决定=ADOPT 里 QPS 最高（main_exp 仍是 {champion or '—'}）"
+    else:
+        current_point = champion_point
+        current_id = champion
+        current_source = "账本 main_exp"
+
+    cards: list[dict[str, Any]] = []
+    for key, label, unit, better_low in (
+        ("qps", "单卡 QPS", "qps/卡", False),
+        ("ttft", "TTFT P50", "ms", True),
+        ("tpot", "TPOT P50", "ms", True),
+    ):
+        current = current_point.get(key)
+        base = baseline_point.get(key)
+        delta = None
+        if isinstance(current, (int, float)) and isinstance(base, (int, float)) and base:
+            delta = (float(current) - float(base)) / float(base) * 100.0
+        good = None if delta is None else ((delta < 0) if better_low else (delta > 0))
+        cards.append(
+            {
+                "key": key,
+                "label": label,
+                "value": _fmt(current, 4 if key == "qps" else 3),
+                "unit": unit,
+                "baseline": _fmt(base, 4 if key == "qps" else 3),
+                "delta": None if delta is None else f"{delta:+.1f}%",
+                "delta_good": good,
+                "concurrency": current_point.get("concurrency"),
+                "baseline_concurrency": baseline_point.get("concurrency"),
+                "current_exp": current_id,
+                "baseline_exp": baseline_id or "—",
+                "source": current_source,
+            }
+        )
+    contract = state.get("contract") if isinstance(state.get("contract"), dict) else {}
+    target = None
+    if isinstance(contract.get("target"), dict):
+        target = contract["target"].get("qps_per_card")
+    cards.append(
+        {
+            "key": "target",
+            "label": "目标 qps/卡",
+            "value": _fmt(target, 4),
+            "unit": "qps/卡",
+            "baseline": "契约 target.qps_per_card",
+            "delta": None,
+            "delta_good": None,
+            "concurrency": None,
+            "baseline_concurrency": None,
+        }
+    )
+    return cards
+
+
+def _fmt(value: Any, digits: int) -> str:
+    if isinstance(value, (int, float)):
+        return f"{float(value):.{digits}f}"
+    return "—"
+
+
 __all__ = [
     "EXPERIENCE_STATUS_KIND",
     "EXPERIENCE_STATUS_LABEL",
@@ -1206,6 +1396,8 @@ __all__ = [
     "incident_groups",
     "incident_rows",
     "local_text",
+    "metric_board",
+    "metric_series",
     "parse_iso",
     "record_digest",
     "review_rows",

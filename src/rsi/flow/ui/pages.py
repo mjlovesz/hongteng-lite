@@ -14,22 +14,17 @@ import html
 import json
 from typing import Any, Iterable
 
+from . import charts
 from . import graph as graph_mod
 from . import view
 
 # 页面 id -> 左侧导航里的名字（顺序即导航顺序）。
-NAV_ITEMS = (
-    ("overview", "总览"),
-    ("chain", "交互链"),
-    ("state", "状态机"),
-    ("waits", "等待簿"),
-    ("experiments", "实验"),
-    ("experience", "经验"),
-    ("incidents", "事故"),
-    ("bus", "总线"),
-    ("steps", "定义"),
-    ("about", "说明"),
+NAV_GROUPS = (
+    ("观测", (("overview", "总览"), ("chain", "交互链"), ("state", "状态机"))),
+    ("调优", (("waits", "等待簿"), ("experiments", "实验"))),
+    ("沉淀", (("experience", "经验"), ("incidents", "事故"), ("bus", "总线"), ("steps", "定义"), ("about", "说明"))),
 )
+NAV_ITEMS = tuple((key, label) for _group, items in NAV_GROUPS for key, label in items)
 
 SEVERITY_LABEL = {"fatal": "致命", "retryable": "可重试", "bypass": "可绕开"}
 SEVERITY_CLASS = {"fatal": "bad", "retryable": "warn", "bypass": "dim"}
@@ -130,20 +125,34 @@ def _json_text(value: Any) -> str:
 
 
 def _nav(ctx: Any, active: str) -> str:
-    links = ['<div class="brand">红藤<small>HongTeng</small></div>']
-    if ctx.run_id:
-        links.append(f'<div class="sub">run {esc(ctx.run_id)}</div>')
-    for key, label in NAV_ITEMS:
-        href = ctx.url(key)
-        klass = ' class="here"' if key == active else ""
-        links.append(f'<a{klass} href="{esc(href)}">{esc(label)}</a>')
-    others = [run for run in getattr(ctx, "runs", []) if run != ctx.run_id]
-    if others:
-        links.append("<h2>其他 run</h2>")
-        for run in others:
-            links.append(f'<a href="/r/{esc(run)}/">{esc(run)}</a>')
+    """左侧驾驶舱导航：品牌 + 分组的页面入口 + 阶段点 + 现场卡（SERVICE）。
+
+    每个入口带一个小徽标（在途等待、未处理事故、经验条数），让人不用点进去就知道有没有事。
+    """
+    waiting = getattr(ctx, "waiting", {}) or {}
+    badges = {
+        "waits": str(waiting.get("pending") or "") or None,
+        "incidents": str(getattr(ctx, "unacked_incidents", 0) or "") or None,
+        "experience": str((getattr(ctx, "experience_summary", {}) or {}).get("total") or "") or None,
+        "experiments": str(len(getattr(ctx, "experiments", []) or [])) or None,
+    }
+    links = [
+        '<div class="brand"><div class="logo"><div class="mark">红</div>'
+        '<div><div class="name">红藤 RSI</div>'
+        f'<div class="sub">{esc(ctx.run_id or "只读观察台")}</div></div></div></div>',
+        '<div class="nav">',
+    ]
+    for group, items in NAV_GROUPS:
+        links.append(f'<div class="nav-label">{esc(group)}</div>')
+        for key, label in items:
+            klass = ' class="here"' if key == active else ""
+            badge_html = (
+                f'<span class="badge">{esc(badges[key])}</span>' if badges.get(key) and key == active else
+                (f'<span class="badge">{esc(badges[key])}</span>' if badges.get(key) else "")
+            )
+            links.append(f'<a{klass} href="{esc(ctx.url(key))}">{esc(label)}{badge_html}</a>')
     if ctx.track:
-        links.append("<h2>阶段</h2>")
+        links.append('<div class="nav-label">阶段</div>')
         for item in ctx.track:
             if item["terminal"] or item.get("skipped") or item.get("branch"):
                 continue
@@ -153,41 +162,69 @@ def _nav(ctx: Any, active: str) -> str:
                 f'<a{klass} href="{esc(ctx.url("state"))}#stage-{esc(item["name"])}">'
                 f'<span class="dot {dot}"></span>{esc(item["label"])}</a>'
             )
-    links.append(
-        '<div class="nav-note">本页只读：不写账本、不推进游标、不取锁。<br>'
-        f"工作目录：{esc(ctx.workspace.root)}</div>"
-    )
+    others = [run for run in getattr(ctx, "runs", []) if run != ctx.run_id]
+    if others:
+        links.append('<div class="nav-label">其他 run</div>')
+        for run in others:
+            links.append(f'<a href="/r/{esc(run)}/">{esc(run)}</a>')
+    links.append('<div class="nav-note">只读：不写账本、不推进游标、不取锁。<br>' f'{esc(ctx.workspace.root)}</div>')
+    links.append("</div>")
+    # 现场卡：一眼看到服务/流程现在什么状态
+    if ctx.head:
+        links.append(
+            '<div class="agent-card"><div class="at"><span class="pulse"></span> WORKFLOW</div>'
+            f'<div class="astate">{esc(ctx.head.get("stage_label") or "—")} · {esc(ctx.head.get("status") or "—")}</div>'
+            f'<div class="ameta">轮次 {esc(ctx.head.get("round"))}　|　在途等待 {esc(waiting.get("pending", 0))}<br>'
+            f'实验 {len(getattr(ctx, "experiments", []) or [])}　|　未处理事故 {esc(getattr(ctx, "unacked_incidents", 0))}<br>'
+            f'更新 {esc(ctx.head.get("age_text") or "—")} 前</div></div>'
+        )
     return "".join(links)
 
 
 def _head(ctx: Any, title: str, subtitle: str = "") -> str:
     bits = []
     if ctx.head:
-        bits.append(badge(f"阶段 {ctx.head['stage_label'] or '—'}", view.status_kind(ctx.head.get("status"))))
+        bits.append(badge(str(ctx.head.get("stage") or "—"), view.status_kind(ctx.head.get("status"))))
         bits.append(badge(str(ctx.head.get("status") or "—"), view.status_kind(ctx.head.get("status"))))
-        bits.append(badge(f"轮次 {ctx.head.get('round')}", "dim"))
         bits.append(badge(f"spec {ctx.head.get('spec_version') or '—'}", "dim"))
         if ctx.head.get("contract_version"):
             bits.append(badge(f"契约 v{ctx.head['contract_version']}", "dim"))
+        if ctx.head.get("workspace_mode"):
+            bits.append(badge(f"workspace {ctx.head['workspace_mode']}", "dim"))
     if ctx.unacked_incidents:
         bits.append(badge(f"事故 {ctx.unacked_incidents} 未处理", "bad"))
-    bits.append('<span class="badge b-dim" id="live">○ 未连接</span>')
-    sub = f'<div class="muted small">{subtitle}</div>' if subtitle else ""
+    sub = f'<div class="psub">{esc(subtitle)}</div>' if subtitle else ""
     return f"<h1>{esc(title)}</h1><div class=\"meta\">{''.join(bits)}</div>{sub}"
 
 
 def _page(ctx: Any, *, title: str, active: str, body: str, subtitle: str = "") -> str:
     run_attr = f' data-run="{esc(ctx.run_id)}"' if ctx.run_id else ""
+    crumb = (
+        f'<div class="crumb"><b>红藤</b><span class="sep">/</span>'
+        f'<b>{esc(ctx.run_id or "workspace")}</b><span class="sep">/</span>{esc(title)}</div>'
+        '<div class="spacer"></div>'
+    )
+    pills = ""
+    if ctx.head:
+        pills += f'<div class="tb-btn">{esc(ctx.head.get("stage") or "—")}</div>'
+        pills += f'<div class="tb-btn">轮次 {esc(ctx.head.get("round"))}</div>'
+    if getattr(ctx, "unacked_incidents", 0):
+        pills += f'<div class="tb-btn bad">事故 {esc(ctx.unacked_incidents)}</div>'
+    if (getattr(ctx, "waiting", {}) or {}).get("pending"):
+        pills += f'<div class="tb-btn warn">在途 {esc(ctx.waiting.get("pending"))}</div>'
+    pills += '<span class="badge b-dim" id="live">○ 未连接</span>'
     return (
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        f"<title>{esc(title)}</title>"
+        f"<title>{esc(title)} · 红藤观察台</title>"
         '<link rel="stylesheet" href="/static/style.css"></head>'
-        f'<body{run_attr}><div class="layout"><nav>{_nav(ctx, active)}</nav><main>'
+        f'<body{run_attr}><aside class="sidebar">{_nav(ctx, active)}</aside>'
+        f'<div class="main"><div class="topbar">{crumb}{pills}</div><div class="content">'
         f"{_head(ctx, title, subtitle)}{body}"
         f'<div class="foot">只读观察台 · 数据来自 <code>{esc(ctx.workspace.root)}\\.rsi</code>'
-        f' · 刷新方式：<code>python -m rsi.flow.ui --workdir …</code></div>'
-        "</main></div>"
+        " · 起服务：<code>python -m rsi.flow.ui --workdir … [--enable-control]</code>"
+        " · 图表为手写 SVG（不联外网）</div>"
+        "</div></div>"
         '<script src="/static/app.js"></script></body></html>'
     )
 
@@ -222,47 +259,192 @@ def _state_error_page(ctx: Any) -> str:
 def overview(ctx: Any) -> str:
     if ctx.state is None:
         return _state_error_page(ctx)
+    series = ctx.series
     subtitle = (
-        f"更新于 {ctx.head['updated_at']}（{ctx.head['age_text']} 前）"
-        f" · 工作目录 {ctx.workspace.root}"
-        f" · 账本 {ctx.state_size['bytes'] // 1024} KiB"
+        f"{esc(ctx.head.get('contract_id') or '')} · 目标界面是单卡 QPS，约束是 TTFT/TPOT 的分位数；"
+        "下面每个数字都来自账本里的最终测试记录（<code>final_record</code>），差值只是相减。"
+        f" 更新于 {esc(ctx.head['updated_at'])}（{esc(ctx.head['age_text'])} 前）"
     )
     body = [
         f'<div id="frag-summary" data-frag="summary">{frag_summary(ctx)}</div>',
-        "<h2>现在在做什么</h2>",
-        '<div class="two">',
-        f'<section class="panel"><div id="frag-waits" data-frag="waits">{frag_waits(ctx, compact=True)}</div></section>',
-        f'<section class="panel">{_recent_panel(ctx)}</section>',
+        '<div class="grid">',
+        '<div class="card col-12"><div class="card-head">'
+        '<div class="card-title"><span class="dot"></span>迭代寻优 · 每台实验最好的并发点</div>'
+        f'<div class="card-sub">柱=该实验单卡 QPS（按判定着色）　线=历史最优包络（只算采纳/当前最优）　'
+        f'有数据 {esc(series["with_data"])} / {esc(len(series["labels"]))} 台</div>'
+        f'</div><div class="card-body">{_iter_chart(ctx)}</div></div>',
         "</div>",
-        "<h2>事故</h2>",
-        f'<div id="frag-incidents" data-frag="incidents">{frag_incidents(ctx, compact=True)}</div>',
-        "<h2>实验</h2>",
-        f'<div id="frag-experiments" data-frag="experiments">{frag_experiments(ctx)}</div>',
-        "<h2>产物与账本</h2>",
-        panel(_artifacts_block(ctx), title="", anchor="artifacts"),
+        '<div class="grid">',
+        '<div class="card col-7"><div class="card-head">'
+        '<div class="card-title"><span class="dot" style="background:var(--harness)"></span>延迟趋势 · TTFT / TPOT</div>'
+        '<div class="card-sub">左轴毫秒（TTFT）　右轴毫秒（TPOT）　没测过的实验留断点</div>'
+        f'</div><div class="card-body">{_latency_chart(ctx)}</div></div>',
+        '<div class="card col-5"><div class="card-head">'
+        '<div class="card-title"><span class="dot" style="background:var(--good)"></span>走到哪一步</div>'
+        f'<div class="card-sub">{esc(ctx.head.get("stage_label"))} · 轮次 {esc(ctx.head.get("round"))}</div>'
+        f'</div><div class="card-body">{_phase_card(ctx)}</div></div>',
+        "</div>",
+        '<div class="grid">',
+        '<div class="card col-7"><div class="card-head">'
+        '<div class="card-title"><span class="dot" style="background:var(--loop)"></span>在等谁</div>'
+        '<div class="card-sub">workflow 每发一条请求就登记一条等待</div>'
+        f'</div><div class="card-body"><div id="frag-waits" data-frag="waits">{frag_waits(ctx, compact=True)}</div></div></div>',
+        '<div class="card col-5"><div class="card-head">'
+        '<div class="card-title"><span class="dot" style="background:var(--graph)"></span>最近发生了什么</div>'
+        '<div class="card-sub">邮箱里最后几条</div>'
+        f'</div><div class="card-body">{_recent_panel(ctx)}</div></div>',
+        "</div>",
+        '<div class="grid">',
+        '<div class="card col-12"><div class="card-head">'
+        '<div class="card-title"><span class="dot"></span>实验明细</div>'
+        f'<div class="card-sub">{esc(_experiment_summary_line(ctx))}</div>'
+        f'</div><div class="card-body" style="padding:0"><div id="frag-experiments" data-frag="experiments">'
+        f"{frag_experiments(ctx)}</div></div></div>",
+        "</div>",
+        '<div class="grid">',
+        '<div class="card col-7"><div class="card-head">'
+        '<div class="card-title"><span class="dot" style="background:var(--bad)"></span>事故</div>'
+        '<div class="card-sub">级别按「还能不能继续」分</div>'
+        f'</div><div class="card-body"><div id="frag-incidents" data-frag="incidents">'
+        f"{frag_incidents(ctx, compact=True)}</div></div></div>",
+        '<div class="card col-5"><div class="card-head">'
+        '<div class="card-title"><span class="dot" style="background:var(--txt-2)"></span>产物与账本</div>'
+        "</div><div class=\"card-body\">" + _artifacts_block(ctx) + "</div></div>",
+        "</div>",
     ]
-    return _page(ctx, title=f"{ctx.head.get('contract_id') or ctx.run_id} · 总览", active="overview", body="".join(body), subtitle=subtitle)
+    return _page(ctx, title="调优驾驶舱", active="overview", body="".join(body), subtitle=subtitle)
+
+
+def _experiment_summary_line(ctx: Any) -> str:
+    rows = ctx.experiments
+    if not rows:
+        return "还没有实验"
+    adopt = sum(1 for row in rows if row["decision"] == "ADOPT")
+    reject = sum(1 for row in rows if row["decision"] == "REJECT")
+    running = sum(1 for row in rows if row["status"] not in ("succeeded", "failed", "cancelled"))
+    return f"共 {len(rows)} 台 · 采纳 {adopt} · 否决 {reject} · 在跑 {running}"
+
+
+def _tag_for(item: dict[str, Any]) -> str:
+    if item.get("champion"):
+        return badge("当前最优", "acc")
+    decision = str(item.get("decision") or "")
+    if decision == "ADOPT":
+        return '<span class="tag best">采纳</span>'
+    if decision == "REJECT":
+        return '<span class="tag worse">否决</span>'
+    if item.get("status") == "failed":
+        return '<span class="tag fail">失败</span>'
+    if item.get("kind") == "baseline":
+        return '<span class="tag base">基线</span>'
+    if item.get("verdict"):
+        return '<span class="tag ctrl">无裁定</span>'
+    return '<span class="tag ctrl">进行中</span>'
+
+
+def _iter_chart(ctx: Any) -> str:
+    series = ctx.series
+    if not series["labels"]:
+        return '<p class="muted small">还没有实验的最终测试记录，等第一台实验跑完就有曲线了。</p>'
+    colors = {
+        "best": "#4ade80",
+        "worse": "#f87171",
+        "ctrl": "#9aa0ad",
+        "fail": "#33384a",
+        "same": "#38bdf8",
+    }
+    notes = []
+    for item in ctx.experiments:
+        notes.append(f'判定 {item["decision"] or item["verdict"] or "—"}')
+    return '<div class="chartbox">' + charts.bar_line(
+        series["qps"],
+        labels=series["labels"],
+        colors=[colors.get(kind, "#7c8da6") for kind in series["kinds"]],
+        line=series["envelope"],
+        unit="qps/卡",
+        notes=notes,
+        line_label="历史最优包络",
+    ) + "</div>"
+
+
+def _latency_chart(ctx: Any) -> str:
+    series = ctx.series
+    if not series["labels"]:
+        return '<p class="muted small">还没有指标数据。</p>'
+    return '<div class="chartbox">' + charts.dual_line(
+        [
+            {"name": "TTFT P50", "values": series["ttft"], "axis": "left", "color": "#38bdf8"},
+            {"name": "TPOT P50", "values": series["tpot"], "axis": "right", "color": "#f5b14c", "dashed": True},
+        ],
+        labels=series["labels"],
+        unit_left="ms",
+        unit_right="ms",
+    ) + "</div>"
+
+
+def _phase_card(ctx: Any) -> str:
+    items = [item for item in ctx.track if not item["terminal"] and not item.get("skipped") and not item.get("branch")]
+    phases_html = "".join(
+        f'<a class="phase {esc(item["klass"])}{" here" if item["current"] else ""}" '
+        f'href="{esc(ctx.url("state"))}#stage-{esc(item["name"])}" title="{esc(item["name"])}'
+        f'{" · 依据 " + esc(item["evidence"]) if item["evidence"] else " · 没走过"}">'
+        f'<span class="t">{esc(item["label"])}</span>'
+        f'<span class="s">{"当前" if item["current"] else ("走过" if item["visited"] else "未到")}</span></a>'
+        for item in items
+    )
+    waiting = ctx.waiting
+    return (
+        f'<div class="phases">{phases_html}</div>'
+        f'<p class="small muted">在途等待 {esc(waiting["pending"])} 条（阻塞收场 {esc(waiting["gating"])}，'
+        f'已过期 {esc(waiting["overdue"])}）· 实验 {len(ctx.experiments)} 台 · '
+        f'账本 {ctx.state_size["bytes"] // 1024} KiB</p>'
+    )
 
 
 def frag_summary(ctx: Any) -> str:
     if ctx.state is None:
         return ""
-    kpis = "".join(
-        f'<div class="kpi"><div class="k">{esc(item["key"])}</div>'
-        f'<div class="v">{esc(item["value"])}</div>'
-        f'<div class="s">{esc(item["sub"])}</div></div>'
-        for item in ctx.kpis
+    cards = []
+    for card in ctx.metric_cards:
+        if card["key"] == "target":
+            delta_html = '<span class="delta up">契约</span>' if card["value"] != "—" else ""
+            foot = f'<span>{esc(card["baseline"])}</span>{delta_html}'
+            source_html = ""
+        else:
+            delta = card["delta"]
+            if delta is None:
+                delta_html = '<span class="delta up">—</span>'
+            else:
+                delta_html = f'<span class="delta {"up" if card["delta_good"] else "dn"}">{esc(delta)}</span>'
+            foot = (
+                f'<span>基线 {esc(card["baseline"])}'
+                f'{"（c=" + esc(card["baseline_concurrency"]) + "）" if card["baseline_concurrency"] is not None else ""}'
+                f'</span>{delta_html}'
+            )
+            conc = f' · c={esc(card["concurrency"])}' if card["concurrency"] is not None else ""
+            source_html = (
+                f'<div class="note">当前 {esc(card["current_exp"] or "—")}{conc}'
+                f' · {esc(card["source"])}</div>'
+            )
+        cards.append(
+            f'<div class="kpi"><div class="k">{esc(card["label"])}</div>'
+            f'<div class="v">{esc(card["value"])}<span class="u">{esc(card["unit"])}</span></div>'
+            f'<div class="s">{foot}</div>{source_html}</div>'
+        )
+    waiting = ctx.waiting
+    cards.append(
+        f'<div class="kpi"><div class="k">实验 / 轮次</div><div class="v">{len(ctx.experiments)}'
+        f'<span class="u">台</span></div><div class="s"><span>轮次 {esc(ctx.head.get("round"))}</span>'
+        f'<span class="delta up">{esc(sum(1 for item in ctx.experiments if item["decision"] == "ADOPT"))} 采纳</span></div></div>'
     )
-    phases_html = "".join(
-        f'<a class="phase {esc(item["klass"])}{" here" if item["current"] else ""}" '
-        f'href="{esc(ctx.url("state"))}#stage-{esc(item["name"])}" title="{esc(item["name"])}'
-        f'{" · 依据 " + esc(item["evidence"]) if item["evidence"] else " · 没走过"}">'
-        f'<span class="n">{esc(item["name"])}</span><span class="t">{esc(item["label"])}</span>'
-        f'<span class="s">{"当前" if item["current"] else ("走过" if item["visited"] else "未到")}</span></a>'
-        for item in ctx.track
-        if not item["terminal"] and not item["skipped"] and not item.get("branch")
+    cards.append(
+        f'<div class="kpi"><div class="k">在途等待 / 事故</div>'
+        f'<div class="v">{esc(waiting["pending"])}<span class="u">条</span></div>'
+        f'<div class="s"><span>未处理事故 {esc(ctx.unacked_incidents)}</span>'
+        f'<span class="delta {"dn" if ctx.unacked_incidents else "up"}">'
+        f'{"要看" if ctx.unacked_incidents else "干净"}</span></div></div>'
     )
-    return f'<div class="kpis">{kpis}</div><div class="phases">{phases_html}</div>'
+    return f'<div class="kpis">{"".join(cards)}</div>'
 
 
 def _recent_panel(ctx: Any) -> str:
@@ -278,11 +460,8 @@ def _recent_panel(ctx: Any) -> str:
                 _result_cell(item),
             ]
         )
-    return (
-        '<h2 class="plain">最近发生了什么</h2>'
-        + (table(["时间", "载体", "从 → 到", "目的", "结果"], rows, cls="event") if rows else '<p class="muted">邮箱还是空的。</p>')
-        + f'<p class="small muted"><a href="{esc(ctx.url("chain"))}">看完整交互链</a>：每条传输的从谁到谁、传了什么、结果、落在哪。</p>'
-    )
+    body = table(["时间", "载体", "从 → 到", "目的", "结果"], rows, cls="event") if rows else '<p class="muted small">邮箱还是空的。</p>'
+    return body + f'<p class="small muted"><a href="{esc(ctx.url("chain"))}">看完整交互链</a>：每条传输的从谁到谁、传了什么、结果、落在哪。</p>'
 
 
 def _shown_waits(ctx: Any) -> list[dict[str, Any]]:
@@ -303,9 +482,8 @@ def frag_waits(ctx: Any, *, compact: bool = False) -> str:
         return ""
     waiting = ctx.waiting
     head = (
-        f'<h2 class="plain">在等谁</h2>'
-        f'<div class="muted small">在途 {waiting["pending"]} 条 · 阻塞收场 {waiting["gating"]} 条 · '
-        f'已过期 {waiting["overdue"]} 条 · 登记簿共 {waiting["total"]} 条</div>'
+        f'<div class="muted small" style="margin-bottom:8px">在途 {waiting["pending"]} 条 · '
+        f'阻塞收场 {waiting["gating"]} 条 · 已过期 {waiting["overdue"]} 条 · 登记簿共 {waiting["total"]} 条</div>'
     )
     if waiting["overdue"]:
         head += callout(
@@ -356,8 +534,8 @@ def frag_incidents(ctx: Any, *, compact: bool = False) -> str:
     groups = ctx.groups
     unacked_total = sum(group["unacked"] for group in groups)
     head = (
-        f'<h2 class="plain">事故</h2>'
-        f'<div class="muted small">未确认 {unacked_total} 条 · 全量 {sum(group["total"] for group in groups)} 条'
+        f'<div class="muted small" style="margin-bottom:8px">未确认 {unacked_total} 条 · '
+        f'全量 {sum(group["total"] for group in groups)} 条'
         "（磁盘上的 `incidents.jsonl` 是全量，账本只留最近 200 条）</div>"
     )
     if not compact:
@@ -413,30 +591,37 @@ def frag_experiments(ctx: Any) -> str:
         return '<p class="muted">还没有实验（基线实验在 BASELINE 阶段由 workflow 分配 exp0）。</p>'
     rendered = []
     for item in rows:
+        qps = item["best_qps"]
+        ttft = item["best_ttft"]
+        tpot = item["best_tpot"]
         rendered.append(
             [
                 f'<span class="mono">{esc(item["exp_id"])}</span>'
-                + (badge("当前最优", "acc") if item["champion"] else ""),
-                esc(item["round"]),
+                + (badge("最优", "acc") if item["champion"] else ""),
+                f'<span class="num">{esc(item["round"])}</span>',
                 badge(item["kind"] or "—", "dim"),
-                badge(item["status"] or "—", item["status_kind"]),
                 f'{esc(item["step_label"])}<div class="note">{esc(item["step"] or "")}</div>',
                 f'<span class="num">{esc(item["card_count"] if item["card_count"] is not None else "—")}</span>',
-                esc(_concurrencies_text(item["concurrencies"])),
-                esc(item["verdict"] or "—"),
-                esc(item["decision"] or "—"),
-                badge("达标", "ok") if item["target_reached"] else badge("未达标", "dim"),
+                f'<span class="num">{_fmt_num(qps, 4)}</span>',
+                f'<span class="num">{_fmt_num(ttft, 0)}</span>',
+                f'<span class="num">{_fmt_num(tpot, 1)}</span>',
+                f'<span class="num">{esc(item["best_concurrency"] if item["best_concurrency"] is not None else "—")}</span>',
+                _tag_for(item),
                 esc(item["baseline_exp_id"] or "—"),
             ]
         )
     body = table(
-        ["实验", "轮", "类型", "状态", "步骤", "卡", "并发点", "verdict", "decision", "目标", "对比基线"],
+        ["实验", "轮", "类型", "步骤", "卡", "QPS/卡", "TTFT ms", "TPOT ms", "c", "判定", "对比基线"],
         rendered,
         cls="experiments",
-        num_cols=(1, 5),
+        num_cols=(1, 4, 5, 6, 7, 8),
     )
     extra = "".join(_experiment_details(item) for item in rows)
     return body + extra
+
+
+def _fmt_num(value: Any, digits: int) -> str:
+    return f"{float(value):.{digits}f}" if isinstance(value, (int, float)) else "—"
 
 
 def _concurrencies_text(value: Any) -> str:

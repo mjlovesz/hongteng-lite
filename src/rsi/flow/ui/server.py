@@ -136,6 +136,16 @@ class Context:
         return self._get("kpis", lambda: view.run_kpis(self.state or {}, incidents=self.incidents))
 
     @property
+    def metric_cards(self) -> list[dict[str, Any]]:
+        """首页 KPI：当前最优 vs 基线（数字照抄账本，差值是相减）。"""
+        return self._get("metric_cards", lambda: view.metric_board(self.state or {}))
+
+    @property
+    def series(self) -> dict[str, Any]:
+        """首页两张图的序列（每个实验一个点）。"""
+        return self._get("series", lambda: view.metric_series(self.state or {}))
+
+    @property
     def track(self) -> list[dict[str, Any]]:
         if not self.run_id:
             return []
@@ -510,6 +520,8 @@ class Handler(BaseHTTPRequestHandler):
                     "data": {
                         "head": ctx.head,
                         "kpis": ctx.kpis,
+                        "metric_cards": ctx.metric_cards,
+                        "series": ctx.series,
                         "stages": ctx.track,
                         "waiting": ctx.waiting,
                         "experiments": ctx.experiments,

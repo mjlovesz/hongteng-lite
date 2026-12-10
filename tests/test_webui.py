@@ -26,7 +26,7 @@ from types import SimpleNamespace
 
 from rsi.flow import phases, steps
 from rsi.flow.engine import FlowEngine, workspace_roots
-from rsi.flow.ui import facts, graph, pages, server, view
+from rsi.flow.ui import charts, facts, graph, pages, server, view
 from rsi.mailbox import FileMailbox
 
 UI_DIR = Path(__file__).resolve().parents[1] / "src" / "rsi" / "flow" / "ui"
@@ -1004,6 +1004,111 @@ class ControlPlaneTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as bad:
             self.get(base, f"/r/{self.run_id}/experience/%2e%2e.txt")
         self.assertEqual(400, bad.exception.code)
+
+
+def _record(points: list[tuple[int, float, float, float]]) -> dict:
+    """造一份"最终测试记录"：每个并发点 (c, qps/卡, ttft p50, tpot p50)。"""
+    return {
+        "device_count": 2,
+        "complete": True,
+        "points": [
+            {
+                "concurrency": c,
+                "qps_per_card": {"median": q, "values": [q]},
+                "runs": [{"ok": True, "ttft_ms": {"p50": ttft}, "tpot_ms": {"p50": tpot}}],
+            }
+            for c, q, ttft, tpot in points
+        ],
+    }
+
+
+class DashboardTests(unittest.TestCase):
+    """首页两张图与 KPI 卡：数字照抄账本，缺口留空，不补默认值。"""
+
+    def _state(self) -> dict:
+        state = state_fixture()
+        state["experiments"] = {
+            "exp0": {"exp_id": "exp0", "round": 0, "kind": "baseline", "status": "succeeded", "step": "done",
+                     "final_record": _record([(1, 0.0286, 1162.0, 17.7)]), "decision": None, "verdict": None},
+            "exp2": {"exp_id": "exp2", "round": 1, "kind": "cards", "status": "succeeded", "step": "done",
+                     "final_record": _record([(1, 0.0407, 691.0, 15.3)]), "decision": "ADOPT", "verdict": "PASS"},
+            "exp5": {"exp_id": "exp5", "round": 1, "kind": "cards", "status": "failed", "step": "done",
+                     "final_record": None, "decision": None, "verdict": None},
+            "exp12": {"exp_id": "exp12", "round": 3, "kind": "cards", "status": "succeeded", "step": "done",
+                      "final_record": _record([(4, 0.0781, 996.0, 15.8)]), "decision": "ADOPT", "verdict": "PASS"},
+        }
+        state["main_exp"] = {"exp_id": "exp0", "final_record": _record([(1, 0.0286, 1162.0, 17.7)])}
+        state["baseline"] = {"exp_id": "exp0", "final_record": _record([(1, 0.0286, 1162.0, 17.7)])}
+        return state
+
+    def test_metric_series_keeps_gaps_and_builds_envelope(self) -> None:
+        series = view.metric_series(self._state())
+        self.assertEqual(["exp0", "exp2", "exp5", "exp12"], series["labels"])
+        self.assertEqual([0.0286, 0.0407, None, 0.0781], series["qps"])
+        self.assertEqual(3, series["with_data"])
+        self.assertEqual([0.0286, 0.0407, 0.0407, 0.0781], series["envelope"])  # 只算采纳/当前最优
+        self.assertEqual(["best", "best", "fail", "best"], series["kinds"])
+
+    def test_metric_board_falls_back_to_best_adopted_when_champion_is_baseline(self) -> None:
+        cards = {card["key"]: card for card in view.metric_board(self._state())}
+        self.assertEqual("0.0781", cards["qps"]["value"])
+        self.assertEqual("exp12", cards["qps"]["current_exp"])
+        self.assertEqual("+173.1%", cards["qps"]["delta"])
+        self.assertTrue(cards["qps"]["delta_good"])
+        self.assertIn("main_exp 仍是 exp0", cards["qps"]["source"])
+        self.assertTrue(cards["ttft"]["delta_good"])  # 越低越好
+        self.assertEqual(-14.3, round(float(cards["ttft"]["delta"].rstrip("%")), 1))
+
+    def test_metric_board_uses_champion_record_when_it_moved_on(self) -> None:
+        state = self._state()
+        state["main_exp"] = {"exp_id": "exp12", "final_record": _record([(4, 0.0781, 996.0, 15.8)])}
+        cards = {card["key"]: card for card in view.metric_board(state)}
+        self.assertEqual("exp12", cards["qps"]["current_exp"])
+        self.assertEqual("账本 main_exp", cards["qps"]["source"])
+
+    def test_charts_are_plain_svg(self) -> None:
+        markup = charts.bar_line(
+            [1.0, None, 3.0], labels=["a", "b", "c"], colors=["#4ade80", "#33384a", "#f87171"],
+            line=[1.0, 1.0, 3.0], unit="qps", line_label="历史最优包络",
+        )
+        self.assertIn("<svg", markup)
+        self.assertIn("未测", markup)  # 缺口就是缺口，图上写清楚
+        self.assertIn("历史最优包络", markup)
+        dual = charts.dual_line(
+            [{"name": "TTFT", "values": [1.0, 2.0, 3.0], "axis": "left"},
+             {"name": "TPOT", "values": [10.0, 11.0, 12.0], "axis": "right", "dashed": True}],
+            labels=["a", "b", "c"],
+        )
+        self.assertEqual(2, dual.count("<path"))
+        # 缺口段不画线（NaN 不能变成 0）
+        gap = charts.dual_line([{"name": "X", "values": [1.0, None, 3.0], "axis": "left"}], labels=["a", "b", "c"])
+        self.assertEqual(0, gap.count("<path"))
+
+    def test_overview_renders_two_charts(self) -> None:
+        ctx = SimpleNamespace(
+            state=self._state(),
+            run_id=RUN_ID,
+            head=view.run_head(self._state()),
+            metric_cards=view.metric_board(self._state()),
+            series=view.metric_series(self._state()),
+            waiting=view.waiting_summary(self._state()),
+            waits=view.wait_rows(self._state()),
+            track=view.stage_track(self._state(), [], view.wait_rows(self._state())),
+            experiments=view.experiment_rows(self._state()),
+            unacked_incidents=0,
+            state_size=view.state_size(self._state()),
+            groups=view.incident_groups(self._state(), []),
+            streaks={},
+            artifacts=[],
+            workspace=SimpleNamespace(root=Path("C:/demo")),
+            url=lambda key: f"/r/{RUN_ID}/{key}",
+            runs=[],
+            chain=lambda limit=300: [],
+        )
+        html = pages.overview(ctx)
+        self.assertEqual(2, html.count('<svg class="chart"'))
+        self.assertIn("迭代寻优", html)
+        self.assertIn("延迟趋势", html)
 
 
 class ReadOnlyTests(unittest.TestCase):
