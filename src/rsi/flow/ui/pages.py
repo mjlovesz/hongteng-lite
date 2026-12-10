@@ -707,7 +707,7 @@ def _experiment_card_block(ctx: Any, card: dict[str, Any]) -> str:
 
 
 def _experiment_docs_block(ctx: Any, row: dict[str, Any]) -> str:
-    """这台实验的产物目录（一层）+ 相关文档（RESULT.md 等，只要在文档白名单里）。"""
+    """这台实验的产物目录（一层）+ 相关文档（ANALYSIS.md / RCA.md / RESULT.md，只要在文档白名单里）。"""
     entries = ctx.exp_entries(row)
     names = "、".join(
         f'{esc(item["name"])}{"/" if item["dir"] else ""}' for item in entries
@@ -715,9 +715,9 @@ def _experiment_docs_block(ctx: Any, row: dict[str, Any]) -> str:
     links = []
     exp_dir_name = str(row.get("exp_dir") or "").replace("\\", "/").rstrip("/").split("/")[-1]
     for doc in ctx.reports:
-        if doc["kind"] == "result" and exp_dir_name and doc["rel"].startswith(f"{exp_dir_name}/"):
-            links.append(f'<a href="{esc(ctx.doc_link(doc))}">{esc(doc["title"])}</a>')
-    link_html = " · ".join(links) if links else '<span class="muted">没有 RESULT.md</span>'
+        if doc["kind"] in ("theory", "rca", "result") and exp_dir_name and doc["rel"].startswith(f"{exp_dir_name}/"):
+            links.append(f'<a href="{esc(ctx.doc_link(doc))}">{esc(doc["kind_label"])}</a>')
+    link_html = " · ".join(links) if links else '<span class="muted">还没有 ANALYSIS.md / RCA.md / RESULT.md</span>'
     return (
         '<h2 class="plain" style="margin-top:14px">产物与文档</h2>'
         f'<p class="small">目录：<code>{esc(row["exp_dir"] or "—")}</code></p>'
@@ -1283,7 +1283,7 @@ def _baseline_docs_note(ctx: Any, docs: list[dict[str, Any]]) -> str:
 
 def _doc_list(ctx: Any, docs: list[dict[str, Any]], selected: dict[str, Any] | None) -> str:
     blocks: list[str] = []
-    for kind in ("report", "prof", "card", "result"):
+    for kind in ("report", "prof", "card", "theory", "rca", "result"):
         items = [item for item in docs if item["kind"] == kind]
         if not items:
             continue

@@ -34,15 +34,25 @@ EXPERIENCE_KINDS = ("execution", "optimization", "process")
 # 经验模块自己留的事件流（检索命中、引用）与评审包。
 EXPERIENCE_EVENTS = ("citations", "retrievals")
 
-# 文档类产物：SE 的每轮分析/复盘报告、它出的实验卡、轮次里的 prof 摘要、实验收尾的 RESULT.md。
+# 文档类产物：SE 的每轮分析/复盘报告、它出的实验卡、轮次里的 prof 摘要、实验自己的
+# 理论分析（ANALYSIS.md）、根因分析（RCA.md）与收尾的 RESULT.md。
 # 只认这几种模式——观察台不接受任意路径，列表由服务端自己扫出来。
 REPORT_PATTERNS = (
     ("report", "cycles/round_*/analysis_report.md"),
     ("prof", "cycles/round_*/prof/*.md"),
     ("card", "cycles/round_*/cards/*.md"),
+    ("theory", "exp*/ANALYSIS.md"),
+    ("rca", "exp*/RCA.md"),
     ("result", "exp*/RESULT.md"),
 )
-REPORT_LABELS = {"report": "SE 分析报告", "prof": "prof 摘要", "card": "实验卡", "result": "实验 RESULT"}
+REPORT_LABELS = {
+    "report": "SE 分析报告",
+    "prof": "prof 摘要",
+    "card": "实验卡",
+    "theory": "实验理论分析",
+    "rca": "实验根因分析",
+    "result": "实验 RESULT",
+}
 
 # 每个角色目录下会被观察的文件（有限枚举，不递归全盘）。
 ROLE_FILES = ("inbox.jsonl", "read_cursor.json", "attempts.json", "dead_letter.jsonl", "handler.log")
@@ -329,7 +339,8 @@ class Workspace:
     # ---------------------------------------------------------------- 文档
 
     def report_files(self) -> list[dict[str, Any]]:
-        """`cycles/round_*/analysis_report.md`、`cycles/round_*/cards/*.md`、`exp*/RESULT.md`。
+        """`cycles/round_*/analysis_report.md`、`cycles/round_*/cards/*.md`、`exp*/ANALYSIS.md`、
+        `exp*/RCA.md`、`exp*/RESULT.md`。
 
         `id` 就是相对 workdir 的路径（`cycles/round_2/analysis_report.md`）——页面靠它选文档，
         而它只能来自这里扫出来的清单，不接受客户端传任意路径。

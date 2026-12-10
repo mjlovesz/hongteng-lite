@@ -63,9 +63,11 @@ description: Python 模块接口（知识）。resource / eval / compare / exper
 
 三类 `kind`（其他值直接拒）：`process`（流程改进，只能提 skills 修改提案）/ `execution`（执行避坑）/ `optimization`（调优）。
 
+**"调优类 + 执行类"是两次调用**（`kind = "optimization"`、`kind = "execution"`）：`kind` 不给会把三类全部返回，包括 `process`（改 skills 的提案，不是给人照做的经验）。
+
 | 消息 | payload | 回执 |
 |---|---|---|
-| `experience.list` | `workdir`、`kind?`、`cycle?`、`statuses?`、`include_hidden?` | `count`、`experiences[]`。**默认返回项目内可见的全部（含未评）**，已评在前，未评带 `unreviewed: true`；`rejected` / `retired` 不返回（`include_hidden: true` 才给）。每次调用记一条检索事件 |
+| `experience.list` | `workdir`（**必填**，空串直接 `PermanentMessageError`）、`call_id`（**自己编**，模块原样带回）、`kind?`、`cycle?`、`statuses?`、`include_hidden?` | `experience.listed`：`count`、`experiences[]`。**默认返回项目内可见的全部（含未评）**，已评在前，未评带 `unreviewed: true`；`rejected` / `retired` 不返回（`include_hidden: true` 才给）。每次调用记一条检索事件（进 `experiences/.events/retrievals.jsonl`），所以"检索过"会被记账——但**检索到 ≠ 引用过**，回执里仍要声明 `cited_experiences` |
 | `experience.submit` | `workdir`、`kind`、`title`、`content`、`exp_id`、`cycle`、`tags`、结构化字段 `conclusion` / `reason` / `evidence` / `applies_when` / `not_applies_when` / `source` / `owner` / `valid_until` | `experience_id`、`status`（`pending_review`）、`incomplete[]`（缺哪些结构化字段）、`file_path` |
 | `experience.cite` | `workdir`、`run_id`、`exp_id`、`role`、`experience_ids`（可空）、`decision?`、`failure_tags?` | `event_id`、`declared`、`duplicate` |
 | `experience.misuse` | `workdir`、`experience_id`、`reason` | `event_id` |
@@ -76,6 +78,7 @@ description: Python 模块接口（知识）。resource / eval / compare / exper
 
 约定：
 
+- **字段表以定义文件为准**：`schemas/messages/` 里有 `experience.list` / `experience.preprocess` / `experience.cite` / `experience.review` 的定义文件（如 [`experience.list.json`](../../../schemas/messages/experience.list.json)），与上面这张摘要表不一致时按定义文件；没有定义文件的消息（`experience.submit` / `misuse` / `review.timeout` / `metrics`）以 `src/rsi/flow/experience.py` 的 `handle()` 为准。
 - **检索到 ≠ 引用过**：回执里必须带 `cited_experiences`（这一轮实际用了哪几条 `experience_id`，一条没用就给空数组）。未声明的实验不计入任何指标。
 - 收尾时给本次踩到的坑打 `failure_tags`（复用经验条目的 tag），用来算执行类的「同类故障复发率」。
 - 未评条目（`unreviewed: true`）是 agent 自己写的、没人看过：**先验证再用，不当结论**。

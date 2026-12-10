@@ -1295,6 +1295,8 @@ def build_reports_tree(root: Path) -> None:
     )
     (root / "exp9_20261209_topology").mkdir(exist_ok=True)
     (root / "exp9_20261209_topology" / "RESULT.md").write_text("# exp9 RESULT\n\n结论：采纳。\n", encoding="utf-8")
+    (root / "exp9_20261209_topology" / "ANALYSIS.md").write_text("# exp9 理论分析\n\n机制：少一次全量拷贝。\n", encoding="utf-8")
+    (root / "exp9_20261209_topology" / "RCA.md").write_text("# exp9 根因分析\n\nRCA-1：并发点压在 host 侧。\n", encoding="utf-8")
 
 
 class MarkdownTests(unittest.TestCase):
@@ -1334,10 +1336,13 @@ class ReportTests(unittest.TestCase):
             workspace = facts.Workspace.open(root)
             rows = workspace.report_files()
             kinds = {row["kind"] for row in rows}
-            self.assertEqual({"report", "prof", "card", "result"}, kinds)
-            self.assertEqual(5, len(rows))
+            self.assertEqual({"report", "prof", "card", "theory", "rca", "result"}, kinds)
+            self.assertEqual(7, len(rows))
             text = workspace.read_report("cycles/round_2/analysis_report.md")
             self.assertIn("第 2 轮复盘报告", text)
+            # 实验自己的理论分析与根因分析也在白名单里（web 要能单独打开）
+            self.assertIn("少一次全量拷贝", workspace.read_report("exp9_20261209_topology/ANALYSIS.md"))
+            self.assertIn("RCA-1", workspace.read_report("exp9_20261209_topology/RCA.md"))
             # 只认扫出来的那几种模式：别的路径一律不读
             for bad in ("contract.yaml", "../outside.md", "cycles/round_2/analysis_report.txt"):
                 with self.assertRaises(facts.FactsError):

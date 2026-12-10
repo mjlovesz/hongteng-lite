@@ -94,3 +94,13 @@ description: RSI 公共文件邮箱 msg 核心交互规范（所有角色共享�
 - 各角色只读自己的邮箱，不直接篡改 workflow 状态或其他角色的游标。
 - 传输层只校验通用信封；具体 `message_type + payload_version` 的格式由消费者校验。
 - handler 重试次数有上限（`max_attempts`），超过后消息自动进入死信，不会无限阻塞队头。
+
+## 6. 有哪些 `message_type`：怎么查
+
+模块方法不是工具也不是文件，**是发给某个模块邮箱的一条 `COMMAND`**（`recipient` = 模块名）。要知道有哪些方法、各要什么参数，按这三处查，**不要凭记忆编**：
+
+1. **`handlers.json`**（仓库根）——模块名单与模式：`handlers.<模块名>.entrypoint`（如 `rsi.flow.experience:handle`）、`mode`（`sync` 会等它跑完，`detached` 立刻返回）、`timeout`、`max_attempts`。
+2. **该入口的 `handle()` docstring**——`message_type` 的权威清单。例：`src/rsi/flow/experience.py` 的 `handle()` 列了 `experience.submit` / `list` / `preprocess` / `cite` / `misuse` / `review` / `review.timeout` / `metrics`；分支处就是各自读哪些 payload 字段、回什么。
+3. **`schemas/messages/<message_type>.json`**——字段表（`inputs` / `outputs` / `reply_type`）。名字对不上就是没有定义文件，此时以第 2 条的实现为准，并在汇报里说明"用的是实现而不是定义"。
+
+发之前自检三件事：`recipient` 是模块名、`payload` 里有这个模块要求的必填项（如 `experience.*` / `eval.*` / `resource.*` 都要求非空 `workdir`）、`payload.call_id` 由**你自己**编一个唯一值（模块回执原样带回，msg 核心会重写消息 id，只能靠 `call_id` 认领）。

@@ -1,0 +1,21 @@
+{
+  "id": "experience.list",
+  "kind": "outer_call",
+  "message_type": "experience.list",
+  "reply_type": "experience.listed",
+  "objective": "检索经验：默认返回项目内可见的全部（含未评条目，已评在前），每次调用记一条检索事件",
+  "to": "experience_module",
+  "inputs": {
+    "workdir"       : {"type": "path", "required": true, "description": "工作目录，run 的全部状态在 <workdir>/.rsi/ 下"},
+    "call_id"       : {"type": "str", "required": false, "description": "调用方自己编的关联号，模块回执原样带回；msg 核心会重写消息 id，只能靠它认领"},
+    "kind"          : {"type": "enum", "required": false, "enum": ["process", "execution", "optimization"], "description": "不给就返回三类全部；调优类/执行类要分别调一次"},
+    "cycle"         : {"type": "int", "required": false, "description": "只看某一轮"},
+    "statuses"      : {"type": "list[str]", "required": false, "description": "不给就返回项目可见的 pending_review / project_accepted / accepted"},
+    "include_hidden": {"type": "bool", "required": false, "description": "true 才带 rejected / retired"}
+  },
+  "outputs": {
+    "count"       : {"type": "int", "required": true},
+    "experiences" : {"type": "list[dict]", "required": true, "description": "每条含 experience_id / kind / title / content / status / unreviewed / incomplete / file_path 等；unreviewed 为 true 的没被人评过，先验证再用"},
+    "warnings"    : {"type": "list[str]", "required": false}
+  }
+}

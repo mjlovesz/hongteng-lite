@@ -35,7 +35,7 @@ CARD = {
 
 class RegistryTests(unittest.TestCase):
     def test_every_step_of_the_flow_is_declared(self):
-        self.assertEqual(len(steps.REGISTRY), 28)
+        self.assertEqual(len(steps.REGISTRY), 29)
         kinds = {}
         for spec in steps.REGISTRY.values():
             kinds[spec.kind] = kinds.get(spec.kind, 0) + 1
@@ -44,7 +44,7 @@ class RegistryTests(unittest.TestCase):
             {
                 steps.AGENT_TASK: 9,
                 steps.MODULE_CALL: 7,
-                steps.OUTER_CALL: 4,
+                steps.OUTER_CALL: 5,
                 steps.COMMAND: 7,
                 steps.HUMAN_INPUT: 1,
             },
@@ -86,7 +86,7 @@ class RegistryTests(unittest.TestCase):
     def test_export_and_markdown_are_read_only_views(self):
         exported = steps.export()
         self.assertEqual(exported["spec_version"], steps.spec_version())
-        self.assertEqual(len(exported["steps"]), 28)
+        self.assertEqual(len(exported["steps"]), 29)
         one = steps.export("se.plan_round")
         self.assertEqual(one["step_id"], "se.plan_round")
         with self.assertRaises(KeyError):

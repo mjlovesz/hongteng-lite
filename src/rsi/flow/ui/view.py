@@ -1497,7 +1497,7 @@ def _fmt(value: Any, digits: int) -> str:
 # 文档（SE 复盘报告 / 实验卡 / RESULT.md）
 # ----------------------------------------------------------------------
 
-_KIND_ORDER = {"report": 0, "prof": 1, "card": 2, "result": 3}
+_KIND_ORDER = {"report": 0, "prof": 1, "card": 2, "theory": 3, "rca": 4, "result": 5}
 
 
 def _doc_title(row: dict[str, Any]) -> str:
@@ -1510,6 +1510,11 @@ def _doc_title(row: dict[str, Any]) -> str:
     if row.get("kind") == "result":
         exp_id = str(row.get("rel") or "").split("/", 1)[0]
         return f"{exp_id} · RESULT"
+    if row.get("kind") in ("theory", "rca"):
+        # 实验自己的两份留痕：文件名固定（ANALYSIS.md / RCA.md），没有一级标题时也得看得懂
+        exp_id = str(row.get("rel") or "").split("/", 1)[0]
+        label = "理论分析" if row.get("kind") == "theory" else "根因分析"
+        return f"{exp_id} · {label}"
     if row.get("kind") == "report":
         return f"第 {row.get('round')} 轮 · SE 分析报告" if row.get("round") is not None else stem
     cleaned = re.sub(r"^(next_r\d+_|\d+_)", "", stem).replace("_", " ").replace("-", "·")
