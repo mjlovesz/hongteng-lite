@@ -1,6 +1,6 @@
 # RSI AI 服务化推理调优系统设计方案
 
-> **阅读提示（2026-12-08）**：第 1–16 章为早期总体草案，第 17 章为已落地的 `msg` 核心通信与 `handlers.json` v2 规范；**最新已对齐的简化路线设计、模块高内聚/低耦合边界与起步/基线流程共识见第 19 章**，与前文冲突之处以第 17 章和第 19 章为准。
+> **阅读提示（2026-12-08）**：第 1–16 章为早期总体草案，第 17 章为已落地的 `msg` 核心通信与 `handlers.json` v2 规范；**最新已对齐的简化路线设计、模块高内聚/低耦合边界与起步/基线流程共识见第 19 章**，与前文冲突之处以第 17 章和第 19 章为准。第 24 章起为现行状态机与运行时机制，**流程卡住之后的修复流程与修复账本见第 28 章**（配套技能 `skills/transaction/repair-flow`）。
 
 ## 1. 设计目标
 
@@ -2300,3 +2300,84 @@ worker 进去——进程是一次性的，串行来自这把锁。
 - `tests/test_flow_machine.py`：并行邮箱的两个调用各拿一份完整期限；driver 对并行邮箱按认领判断死没死。
 - `tests/test_flow_recovery.py`：演练用的 handlers.json 与仓库一致（eval 并行），6 个场景全部走并行路径。
 - 全量单测 195 项通过。
+
+---
+
+## 28. 流程卡住之后怎么修（2026-12-10 已实现）
+
+**问题**：前面 27 章让"卡死"从"静默挂着"变成"有事故、有回执、有分级"。但事故到人手里之后没有正规修法：
+修了什么、为什么这么修、在哪条分支上、验没验过，全散在会话记录里；救完一个 run，下一个 run 遇到同一类问题还要从头查。
+状态更是没人敢碰——`state.json` 是流程唯一真相，手改一次就再也说不清"卡住"和"改错"哪个先发生。
+
+**做法**：把"修"变成三件可回看的事——**判责**、**一次 run 一条分支**、**一本只追加的修复账本**，
+外加一个**受控的状态修改接口**。动作与判断写在技能里（`skills/transaction/repair-flow`），机制全在 Python：
+
+| 东西 | 落在哪 | 谁拥有 |
+|---|---|---|
+| 修复动作与判责规则 | `skills/transaction/repair-flow/SKILL.md` + `references/framework-map.md` | 技能（人评可改） |
+| 修复账本 | `<workdir>/.rsi/flow_runs/<run_id>/repairs.jsonl`（只追加） | `flow/repair.py` |
+| 修复分支 | `repair/<run_id>`，一次 run 一条，多次修复累积提交 | `flow/repair.py`（git 操作） |
+| 状态修改接口 | `python -m rsi.flow repair state get\|set` | `flow/repair.py` |
+| 页面呈现 | 事故页「本 run 的修复记录」 | `flow/ui/`（只读投影） |
+
+### 28.1 判责与门禁
+
+- **先判"环境问题还是 hongteng 的问题"**：只有 hongteng 的代码问题才改代码；环境问题（卡被占、驱动/镜像/权重、网络、被 OOM 杀、
+  工具没装）**记一笔 `--blame env --status skipped` 就结束**，页面显示"判为环境问题不修"。这条是技能的硬规矩，不是建议：
+  环境问题去改代码只会把真问题盖住。
+- **只在重试耗尽之后才动手**：同一条消息的 `attempt` 用满 `max_attempts`、或同一来源连续 `retryable` 到阈值（默认 3）、
+  或 driver 报 `worker_stalled`。§22 的自动重试是设计的一部分，抢在它前面改代码等于把重试废掉。
+
+### 28.2 修复账本（`repairs.jsonl`）
+
+一处修复一条记录，一次 run 可以有 N 条，都在同一条分支上。字段：
+`repair_id / run_id / at / blame / level / status / symptom / where / cause / action / verification / resumed / files / branch / commit / operator / state_changes / warnings`。
+
+- `blame`：`hongteng` / `env`；`level`：`L1` 运维（重启/重发/重拉）/ `L2` 代码（分支上改）/ `L3` 状态（走接口）；
+- `status`：`open → fixed → verified`，另有 `skipped`（判过、不修）与 `escalated`（需人决定）；
+- `verification` / `resumed` 是"真的修好了"的证据：验了什么、流程怎么续上的；
+- 追加写、取锁、`repair_id` 按已有记录里的最大值 +1（删不掉也不会重号）；坏行跳过，不让一行坏了整份读不出。
+
+### 28.3 状态接口的三条边界
+
+`repair state set --set path=value` 是唯一被支持的改法，它做三件事：
+
+1. **拒写**：此刻 `workflow` 邮箱的锁被占着（有 worker 正在处理消息）就拒绝——否则下一次落盘会把改动盖掉；确认要抢改才 `--force`；
+2. **核对确实变了**：改前等于改后直接报错，不做"看起来成功了"的空写；
+3. **记账**：改前/改后写进 `state_changes`，并自动追加一条 `L3` 记录（不用手记）。
+
+两个刻意不做的动作：
+
+- **默认不动 `state_version`**：它是消息关联用的，在途 agent 任务的 `COMPLETION` 带着它；自增会让这些回执被判
+  `stale completion state_version`，等于把在途任务全废掉。只有"故意放弃在途任务"时才 `--bump-state-version`。
+- **不创建中间层**：末段可以是新键（补一个字段），中间段必须已存在——不做"顺手创建整棵子树"，那通常意味着改错了地方。
+
+改完若还有在途等待，回执里带 `warnings` 提醒去看等待簿（被留在旧状态上的等待可能再没人接）。
+
+### 28.4 页面
+
+事故页底部「本 run 的修复记录」，数据只来自 `repairs.jsonl`：
+
+- 摘要一行：共 N 条、代码修复 x 条、状态接口 y 条、判为环境问题不修 z 条、未收口 w 条、分支徽标；
+- 表格：编号 / 时间 / 归责 / 手段 / 状态 / 现象 / 关联（阶段·实验·步骤·消息类型）/ **分支 · 提交**；
+- 每条展开：根因、处置、验证、流程怎么续上的、改动文件、状态改动（改前 → 改后）、`warnings`。
+
+观察台仍然是只读的：它只多读一份 `repairs.jsonl`（和 `state.json` / `incidents.jsonl` 同属 run 账本目录），
+不 import 任何写路径，不取锁。SSE 的盯盘文件与静态快照的 `snapshot_key` 都把它算进去了，所以"记一条就能在页面上看到"。
+
+### 28.5 边界（明确不做）
+
+- **不改判定器**：`compare` / `judge` 的门槛与算法、契约 `evaluation` 段、任何 gate——修流程 bug 不得顺手改"算不算数"的定义；
+- **不改契约语义、不改历史证据**：`incidents.jsonl` / `compare_results/` / `RESULT.md` / `repairs.jsonl` 只追加；
+- **不用接口美化结论**：把 FAIL 改成 PASS 比卡住严重得多，救不活就 `escalated` 或重开 run；
+- **不自动修**：技能规定 L3 必须人批；判责不清时问人，不猜。
+
+### 28.6 测试
+
+- `tests/test_repair.py`（30 项）：账本追加与编号、坏行容错、Markdown 渲染含分支/提交；`repair/<run_id>` 分支只建一次
+  且可复用、非 git 目录明确报错；状态接口改嵌套路径并记 delta、默认不动 `state_version`、空写与未知路径被拒、坏 `blame` 被拒、
+  worker 处理中拒写且 `--force` 可闯、在途等待给 warning、新字段可补而中间层缺失报错；CLI 的 `add/list/state get/state set/begin`
+  端到端（含 env 归责默认 `L1`+`skipped`、带 BOM 的 `state.json` 照读）；事实层 `read_repairs` 与 `Context.repairs`；
+  `repair_rows` / `repair_summary` 与事故页渲染（有记录时显示现象/分支/提交，无记录与环境问题时给出对应说法）。
+- 全量 316 项通过；`tests/test_mailbox.py` 的 2 项失败为改动前既有（`readmsg.py` 子进程 stdout 为空），与本轮无关。
+

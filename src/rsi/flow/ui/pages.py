@@ -29,6 +29,11 @@ NAV_ITEMS = tuple((key, label) for _group, items in NAV_GROUPS for key, label in
 
 SEVERITY_LABEL = {"fatal": "致命", "retryable": "可重试", "bypass": "可绕开"}
 SEVERITY_CLASS = {"fatal": "bad", "retryable": "warn", "bypass": "dim"}
+# 修复账本的三组词（照抄 `flow/repair.py` 的取值，观察台只负责翻译成中文，不改写）。
+REPAIR_BLAME_LABEL = {"hongteng": "hongteng 代码", "env": "环境"}
+REPAIR_LEVEL_LABEL = {"L1": "运维", "L2": "代码", "L3": "状态"}
+REPAIR_STATUS_LABEL = {"open": "进行中", "fixed": "已修", "verified": "已验证", "skipped": "不修", "escalated": "需人决定"}
+REPAIR_STATUS_CLASS = {"open": "warn", "fixed": "info", "verified": "ok", "skipped": "dim", "escalated": "bad"}
 KIND_LABEL = {
     "ACTION": "任务",
     "COMPLETION": "完成",
@@ -566,10 +571,13 @@ def frag_incidents(ctx: Any, *, compact: bool = False) -> str:
         return ""
     groups = ctx.groups
     unacked_total = sum(group["unacked"] for group in groups)
+    repairs = view.repair_rows(getattr(ctx, "repairs", []) or [])
     head = (
         f'<div class="muted small" style="margin-bottom:8px">未确认 {unacked_total} 条 · '
         f'全量 {sum(group["total"] for group in groups)} 条'
-        "（磁盘上的 `incidents.jsonl` 是全量，账本只留最近 200 条）</div>"
+        "（磁盘上的 `incidents.jsonl` 是全量，账本只留最近 200 条）"
+        + (f' · 已记 {len(repairs)} 条修复（见下方「本 run 的修复记录」）' if repairs else "")
+        + "</div>"
     )
     if not compact:
         head += _streaks_block(ctx)
@@ -1661,8 +1669,94 @@ def incidents(ctx: Any) -> str:
             "<p class=\"small muted\">确认（ack）要由人发 <code>COMMAND incident.ack</code>——一期观察台不发命令。</p>",
             "why",
         ),
+        _repairs_block(ctx),
     ]
-    return _page(ctx, title="事故", active="incidents", body="".join(body), subtitle="出了什么事、影响什么、下一步谁做什么")
+    return _page(ctx, title="事故", active="incidents", body="".join(body), subtitle="出了什么事、影响什么、下一步谁做什么、修过什么")
+
+
+def _repairs_block(ctx: Any) -> str:
+    """本 run 的修复记录：修了什么、归谁的责、在哪个分支、怎么验的（数据来自 `repairs.jsonl`）。"""
+    rows = view.repair_rows(getattr(ctx, "repairs", []) or [])
+    summary = view.repair_summary(rows)
+    head = '<h2 class="plain">本 run 的修复记录</h2>'
+    if not rows:
+        return head + callout(
+            "还没有修复记录",
+            '<p class="small">流程卡住、重试也耗完之后，修复动作要记一笔：'
+            "<code>python -m rsi.flow repair add --workdir … --run-id … --symptom 现象 --blame hongteng|env …</code>；"
+            "代码类修复先 <code>python -m rsi.flow repair begin</code> 拿这个 run 的修复分支。"
+            "记完之后这一页就会出现记录、分支和提交。</p>",
+            "why",
+        )
+    branches = "".join(badge(branch, "info") for branch in summary["branches"]) or badge("未记录分支", "dim")
+    head += (
+        f'<p class="small">共 {summary["total"]} 条：代码修复 {summary["by_code"]} 条 · '
+        f'状态接口改 {summary["by_state"]} 条 · 判为环境问题不修 {summary["by_env"]} 条 · '
+        f'未收口 {summary["unfinished"]} 条。分支：{branches}</p>'
+    )
+    rendered = []
+    for row in rows:
+        rendered.append(
+            [
+                mono(row["repair_id"]),
+                f'<span class="small muted">{esc(row["at_text"])}</span>',
+                badge(
+                    REPAIR_BLAME_LABEL.get(row["blame"], row["blame"] or "—"),
+                    "bad" if row["blame"] == "hongteng" else "dim",
+                ),
+                badge(REPAIR_LEVEL_LABEL.get(row["level"], row["level"] or "—"), "dim"),
+                badge(
+                    REPAIR_STATUS_LABEL.get(row["status"], row["status"] or "—"),
+                    REPAIR_STATUS_CLASS.get(row["status"], "dim"),
+                ),
+                esc(row["symptom"]),
+                f'<span class="small muted">{esc(row["where_text"])}</span>',
+                mono(row["branch_text"]),
+            ]
+        )
+    blocks = [
+        table(["编号", "时间", "归责", "手段", "状态", "现象", "关联", "分支 / 提交"], rendered, cls="repairs"),
+        '<p class="small muted">归责只区分「hongteng 代码」与「环境」：只有前者才改代码；后者记一笔、不修。'
+        "手段 L1=重启/重发这类运维动作，L2=分支上改代码，L3=通过 <code>repair state set</code> 改状态。</p>",
+    ]
+    for row in rows:
+        inner = [
+            kv(
+                [
+                    ("现象", esc(row["symptom"] or "—")),
+                    ("根因", esc(row["cause"] or "—")),
+                    ("处置", esc(row["action"] or "—")),
+                    ("验证", esc(row["verification"] or "—")),
+                    ("流程怎么续上的", esc(row["resumed"] or "—")),
+                    ("分支 / 提交", mono(row["branch_text"])),
+                    ("关联", esc(row["where_text"])),
+                    ("相关事故", esc("、".join(row["incident_ids"]) or "—")),
+                    ("改动文件", mono("、".join(row["files"]) or "—")),
+                    ("谁做的", esc(row["operator"] or "—")),
+                ]
+            )
+        ]
+        if row["state_changes"]:
+            inner.append(
+                details(
+                    "状态改动（改前 → 改后）",
+                    pre(json.dumps(row["state_changes"], ensure_ascii=False, indent=2)),
+                    key=f"state:{row['repair_id']}",
+                )
+            )
+        if row["warnings"]:
+            inner.append(
+                "".join(f'<p class="small">{badge("注意", "warn")} {esc(item)}</p>' for item in row["warnings"])
+            )
+        blocks.append(
+            details(
+                f'{row["repair_id"]} · {REPAIR_STATUS_LABEL.get(row["status"], row["status"] or "")} · {row["symptom"][:48]}',
+                "".join(inner),
+                key=f"repair:{row['repair_id']}",
+            )
+        )
+    return head + "".join(blocks)
+
 
 
 # ----------------------------------------------------------------------

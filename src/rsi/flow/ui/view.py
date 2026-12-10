@@ -540,6 +540,64 @@ def incident_groups(state: dict[str, Any], incidents: Iterable[dict[str, Any]]) 
     return groups
 
 
+def repair_rows(repairs: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """修复账本逐条转述（新的在前）：修了什么、归谁的责、在哪个分支、怎么验的。
+
+    照抄字段，不补默认值、不判"修得好不好"——`blame` / `level` / `status` 都是账本里写的原话。
+    """
+    rows: list[dict[str, Any]] = []
+    for item in repairs:
+        if not isinstance(item, dict):
+            continue
+        where = item.get("where") if isinstance(item.get("where"), dict) else {}
+        branch = str(item.get("branch") or "")
+        commit = str(item.get("commit") or "")
+        rows.append(
+            {
+                "repair_id": str(item.get("repair_id") or "—"),
+                "at": parse_iso(item.get("at")),
+                "at_text": local_text(parse_iso(item.get("at")), with_date=True),
+                "blame": str(item.get("blame") or ""),
+                "level": str(item.get("level") or ""),
+                "status": str(item.get("status") or ""),
+                "symptom": str(item.get("symptom") or ""),
+                "cause": str(item.get("cause") or ""),
+                "action": str(item.get("action") or ""),
+                "verification": str(item.get("verification") or ""),
+                "resumed": str(item.get("resumed") or ""),
+                "files": [str(one) for one in (item.get("files") or [])],
+                "branch": branch,
+                "commit": commit,
+                "branch_text": f"{branch} @ {commit}" if branch and commit else (branch or commit or "—"),
+                "where_text": " / ".join(
+                    str(value)
+                    for value in (where.get("stage"), where.get("exp_id"), where.get("step"), where.get("message_type"))
+                    if value
+                )
+                or "—",
+                "incident_ids": [str(one) for one in (where.get("incident_ids") or [])],
+                "state_changes": item.get("state_changes") if isinstance(item.get("state_changes"), list) else [],
+                "operator": str(item.get("operator") or ""),
+                "warnings": [str(one) for one in (item.get("warnings") or [])],
+            }
+        )
+    rows.reverse()
+    return rows
+
+
+def repair_summary(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """一眼能看的那几个数：几条、几条是代码修复、几条不是我们的问题、在哪些分支上。"""
+    items = list(rows)
+    return {
+        "total": len(items),
+        "by_code": len([item for item in items if item["level"] == "L2"]),
+        "by_env": len([item for item in items if item["blame"] == "env"]),
+        "by_state": len([item for item in items if item["level"] == "L3"]),
+        "unfinished": len([item for item in items if item["status"] in {"open", "escalated"}]),
+        "branches": sorted({item["branch"] for item in items if item["branch"]}),
+    }
+
+
 # ----------------------------------------------------------------------
 # 总线
 # ----------------------------------------------------------------------
@@ -1495,6 +1553,8 @@ __all__ = [
     "metric_series",
     "parse_iso",
     "record_digest",
+    "repair_rows",
+    "repair_summary",
     "report_rows",
     "review_rows",
     "run_head",

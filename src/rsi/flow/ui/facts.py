@@ -186,6 +186,13 @@ class Workspace:
         """完整的事故时间线（`state.incidents` 只留最近 200 条，磁盘上的是全量）。"""
         return _read_jsonl(self.run_dir(run_id) / "incidents.jsonl")
 
+    def read_repairs(self, run_id: str) -> list[dict[str, Any]]:
+        """本 run 的修复账本（`repairs.jsonl`，由 `python -m rsi.flow repair add` 追加）。
+
+        它和 `state.json` / `incidents.jsonl` 一样是 run 账本的一部分：观察台只读，不改、不判。
+        """
+        return _read_jsonl(self.run_dir(run_id) / "repairs.jsonl")
+
     def contracts(self, run_id: str) -> dict[str, Any]:
         """run 账本里记的 `contract`（已冻结的那份）；不另外去读 `contract.yaml`。"""
         state, _error = self.read_state(run_id)
@@ -389,6 +396,7 @@ class Workspace:
         if run_id:
             paths.append(self.run_dir(run_id) / "state.json")
             paths.append(self.run_dir(run_id) / "incidents.jsonl")
+            paths.append(self.run_dir(run_id) / "repairs.jsonl")
         paths.extend(self.mailbox_root / name for name in MAILBOX_FILES)
         for role in self.roles():
             paths.extend(self.role_dir(role) / name for name in ROLE_FILES)

@@ -127,6 +127,11 @@ class Context:
         return self._get("incidents", lambda: self.workspace.read_incidents(self.run_id) if self.run_id else [])
 
     @property
+    def repairs(self) -> list[dict[str, Any]]:
+        """本 run 的修复账本（修复了什么、在哪个分支）。"""
+        return self._get("repairs", lambda: self.workspace.read_repairs(self.run_id) if self.run_id else [])
+
+    @property
     def messages(self) -> list[dict[str, Any]]:
         return self._get("messages", lambda: facts.iter_envelopes(self.workspace))
 

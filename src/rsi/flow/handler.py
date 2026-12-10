@@ -243,8 +243,17 @@ def main(argv: list[str] | None = None) -> int:
     steps_cmd.add_argument("--step", help="only this step_id (e.g. se.plan_round)")
     steps_cmd.add_argument("--format", choices=["md", "json"], default="md")
 
+    # repair 自带完整的参数表（--workdir / --run-id 挂在它自己的子命令上），这里只把剩下的原样交过去。
+    repair_cmd = sub.add_parser("repair", help="repair journal, repair branch and the state.json interface")
+    repair_cmd.add_argument("rest", nargs=argparse.REMAINDER, help="begin | add | list | state get | state set ...")
+
     args = parser.parse_args(argv)
     handlers = Path(args.handlers).resolve()
+
+    if args.command == "repair":
+        from .repair import main as repair_main
+
+        return repair_main(list(args.rest))
 
     if args.command == "steps":
         # Definitions are code-level and need no workspace; this path is read-only by design.

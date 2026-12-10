@@ -155,6 +155,9 @@ def write_snapshot(
     state_text = (workspace.run_dir(run_id) / "state.json")
     if state_text.exists():
         shutil.copy(state_text, raw / "state.json")
+    repairs_text = workspace.run_dir(run_id) / "repairs.jsonl"
+    if repairs_text.exists():
+        shutil.copy(repairs_text, raw / "repairs.jsonl")
 
     files = sum(1 for item in out.rglob("*") if item.is_file())
     return {
@@ -183,6 +186,7 @@ def snapshot_key(workspace: facts.Workspace, run_id: str) -> tuple[Any, ...]:
         len(workspace.report_files()),
         len(workspace.experience_files()),
         len(state.get("incidents") or []),
+        len(workspace.read_repairs(run_id)),
     )
 
 

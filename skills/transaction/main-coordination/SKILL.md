@@ -131,6 +131,13 @@ workflow 按 `io_spec` 校验了某个任务的回执，发现缺字段或类型
 | 评审经验 | 发 `COMMAND experience.review.request`（看全部未评）或 `COMMAND experience.review`（裁决，见事件 5b） |
 | 已知悉某条异常 | 发 `COMMAND incident.ack`，payload `{"incident_ids": [...]}` 或 `{"all": true}`（见事件 5c） |
 | 暂停/恢复、改目标 | workflow 暂不支持：如实告知用户，不自行改流程或契约 |
+| 把这个 run 救回来 / 流程卡住了 | **加载 `skills/transaction/repair-flow`**，按它走（判环境还是 hongteng、重试耗尽才动手、一个 run 一条修复分支、每条修复记进修复账本）。你只做协调：拉一个修复 subAgent 去干，技术判断和改代码不在你身上；L3 改状态要你先问人。 |
+
+### 6.5 什么时候该转去修复
+
+同时满足才进 `repair-flow`（否则等它自己重试）：**同一条消息的尝试次数已用满**（`attempt == max_attempts`，或失败回执写着 `exceeded max_attempts=N`）、或**同一来源连续可重试失败到阈值**（`failure_streaks` ≥ 3）、或 driver 报了 `worker_stalled`。表现是：run 的 `stage` 长时间不动、等待簿里有已过期的等待、消息进了死信。
+
+进去之后，每处修复都要在 `repairs.jsonl` 里留一条（`python -m rsi.flow repair add`），用户在**事故页**上会看到"修了什么、在哪个分支"。
 
 ### 7. 重复、过期、坏消息
 重复 `message_id`：不重复派发直接 `ack`；`run_id` 已结束：提示后 `ack`；坏消息/缺必填字段：`--reject` 进死信并报给用户。
