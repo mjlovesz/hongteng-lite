@@ -1,6 +1,6 @@
 ---
 name: rsi-se-knowledge
-description: SE 知识库（知识）。分析与调优的入口：基础调优 skills 怎么找、历史调优/执行经验怎么加载、测试记录与 prof 怎么读、判定规则与门槛字段、增量分析原则、第一步诊断方法、从诊断升成 Plan 的技能库。被立项对齐、分析与出卡、开发实验、复盘等事务技能加载。
+description: SE 知识库（知识）。分析与调优的入口：基础调优 skills 怎么找、历史调优/执行经验怎么加载、测试记录与 prof 怎么读、判定规则与门槛字段、增量分析原则、第一步诊断方法、从诊断升成 Plan 的技能库、诊断案例目录（参考材料）。被立项对齐、分析与出卡、开发实验、复盘等事务技能加载。
 ---
 
 # SE 知识库（知识）
@@ -64,11 +64,13 @@ description: SE 知识库（知识）。分析与调优的入口：基础调优 
 
 ## 7. 第一步：诊断方法
 
-**正文**：`skills/knowledge/se-knowledge/diagnosis-method.md`（`doc_id: hongteng-diagnosis-method`，v0.2）—— 从 profiling 到 `Signature` / `Diagnosis`：场景确认 → 计数对账（先做）→ 全局利用与重叠 → 算子 roofline → 八类发现模式 → 生成 `Signature` → 生成 `Diagnosis`。它只回答"哪里慢、为什么慢、有多确定"，不回答"改什么"；第 6 节技能库的输入就是这里的 `Signature` / `Diagnosis`。
+**正文**：`skills/knowledge/se-knowledge/diagnosis-method.md`（`doc_id: hongteng-diagnosis-method`，v0.3）—— 从 profiling 到 `Signature` / `Diagnosis`：场景确认 → 计数对账（先做）→ 窗口单位归一（`/units`，不拿原始 `Count` 跨窗口比）→ 全局利用与重叠（`span=Stage`，`Overlapped` 不重复加）→ 算子 roofline（按 `Total Time(us)/units`，MoE/GroupedMatmul 的 `MBU` 不作结论）→ 八类发现模式 → 生成 `Signature` → 生成 `Diagnosis`。它只回答"哪里慢、为什么慢、有多确定"，不回答"改什么"；第 6 节技能库的输入就是这里的 `Signature` / `Diagnosis`。
 
 读正文时按本项目的口径：
 - P/D 口径（P 的 forward 窗口、D 的 step marker 等）只在 PD 分离时需要；没有 PD 分离就不分析这部分，正文里"缺 P/D 口径降置信度"的规则也不适用。
 - CANN 版本默认取镜像里的，除非特别指定。
+
+**案例对照（参考材料，不是判定依据）**：`skills/knowledge/se-knowledge/diagnosis-cases/SKILL.md` —— 案例目录在该目录的 `cases/` 下，现有 `diag-case-qwen38-910c`（Qwen3.8-Flash-Next / 910C，P/D signature 快照）。用法是先按 `diagnosis-method.md` 算本次 `Signature`，再拿案例对照形态；像就作先验、不像就记 `signature_gap`，引用写进 `Diagnosis.knowledge_refs`（可选字段）。案例不进 `evidence`、不决定 plan。
 
 ## 8. 判定与计量纪律（跨来源汇入，2026-12-10 自 RSI skills package 归纳）
 

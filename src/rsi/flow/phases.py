@@ -288,12 +288,13 @@ class SePlan(Phase):
         return None
 
     def on_reply(self, ctx: Any, message: Any) -> str | None:
-        """记下分析报告与代码仓，然后按回来的卡登记一批实验。做法：有 code_repo 就更新，记下 analysis_report，交给 schedule_batch 登记。"""
+        """记下分析报告、诊断与代码仓，然后按回来的卡登记一批实验。做法：有 code_repo 就更新，记下 analysis_report 与诊断，交给 schedule_batch 登记。"""
         output = message.payload
         state = ctx.state
         if isinstance(output.get("code_repo"), dict) and output["code_repo"]:
             state["code_repo"] = output["code_repo"]
         state["analysis_report"] = str(output["analysis_report"])
+        record_diagnosis(state, output)
         outer_loop.se_cited(ctx, output)
         return schedule_batch(ctx, output["experiment_cards"], kind="cards")
 
@@ -354,6 +355,7 @@ class SeReview(Phase):
             "round": int(state["round"]),
             "merged_exp_ids": list(output.get("merged_exp_ids") or []),
         }
+        record_diagnosis(state, output)
         outer_loop.se_cited(ctx, output)
 
         # SE 已经把该合的合进 main：达标就在这里收工。
@@ -743,10 +745,28 @@ def normalize_card(state: dict[str, Any], card: Any, known: list[str]) -> dict[s
     return normalized
 
 
+def record_diagnosis(state: dict[str, Any], output: dict[str, Any]) -> None:
+    """把一步回报里的诊断记进 state，供后续卡片的 diagnosis_id 引用。
+
+    做法：取 diagnosis.diagnosis_id，没有就什么都不做；有就按 id 记下轮次、signature、diagnosis 与
+    profile_refs（引擎要靠这份记录判断卡片引用的诊断是否存在）。"""
+    diagnosis = output.get("diagnosis")
+    if not isinstance(diagnosis, dict):
+        return
+    diagnosis_id = str(diagnosis.get("diagnosis_id") or "").strip()
+    if not diagnosis_id:
+        return
+    state.setdefault("diagnoses", {})[diagnosis_id] = {
+        "round": int(state.get("round") or 0),
+        "signature": output.get("signature"),
+        "diagnosis": diagnosis,
+        "profile_refs": [str(item) for item in (output.get("profile_refs") or [])],
+    }
+
+
 # ----------------------------------------------------------------------
 # 查询
 # ----------------------------------------------------------------------
-
 
 def batch_experiments(state: dict[str, Any]) -> list[dict[str, Any]]:
     """返回当前这一批的实验记录。"""

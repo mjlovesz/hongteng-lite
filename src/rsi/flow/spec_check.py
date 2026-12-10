@@ -37,7 +37,10 @@ def snapshot(wait: dict[str, Any]) -> steps.StepSpec:
 
 
 def _context(ctx: Any, wait: dict[str, Any], reported: Any) -> dict[str, Any]:
-    """给条件规则准备它需要知道的 run 上下文。做法：先取实验编号，规划/复盘轮次的规则再补上每轮实验数、以及复盘时是否必须给出下一批卡（未达标、没合入实验、轮次未到上限三个条件同时成立）。"""
+    """给条件规则准备它需要知道的 run 上下文。
+    做法：先取实验编号，规划/复盘轮次的规则再补上每轮实验数、工作目录（校验回报路径真实存在）、
+    已知诊断 id（卡的 diagnosis_id 要能对上）与契约允许的改动面；复盘时还要判断是否必须给出下一批卡
+    （未达标、没合入实验、轮次未到上限三个条件同时成立）。"""
     state = ctx.state
     owner = wait["owner"]
     exp = state["experiments"].get(owner) if owner != waits.RUN else None
@@ -45,6 +48,10 @@ def _context(ctx: Any, wait: dict[str, Any], reported: Any) -> dict[str, Any]:
     context: dict[str, Any] = {"exp_id": exp["exp_id"] if exp else None}
     if spec.operation in {"plan_round", "review_round"}:
         context["experiments_per_round"] = int(state["contract"]["execution"]["experiments_per_round"])
+        context["workdir"] = state.get("workdir")
+        context["known_diagnosis_ids"] = list((state.get("diagnoses") or {}).keys())
+        contract = state.get("contract") or {}
+        context["allowed_surfaces"] = (contract.get("optimization") or {}).get("allowed_surfaces")
     if spec.operation == "review_round":
         from .phases import target_reached_by  # local import: phases does not depend on this module
 

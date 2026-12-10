@@ -227,6 +227,23 @@ def _run_slo(run: dict[str, Any], policy: dict[str, Any]) -> tuple[float, bool] 
     return qps, ttft <= policy["ttft_ms"] and tpot <= policy["tpot_ms"]
 
 
+def _min_usable_runs(policy: dict[str, Any], run_count: int) -> int:
+    """判一份记录至少要有几个可用 run 才算完整。
+
+    How many usable runs a view needs before it can be judged.
+
+    默认 `run_count - 1`（3 轮里允许坏 1 轮），下限 2：aiperf 偶尔会有一整轮不出产物，
+    单轮抖动不该让整张卡变成 BLOCKED；但只剩 1 轮时样本太少，仍按记录不完整处理。
+    `policy["min_usable_runs"]` 可显式覆盖（例如 final_measured_runs=1 的实验就该设 1）。
+    """
+    explicit = policy.get("min_usable_runs")
+    if isinstance(explicit, int) and explicit > 0:
+        return explicit
+    if run_count <= 1:
+        return 1
+    return max(2, run_count - 1)
+
+
 def record_side(
     view: dict[str, Any],
     policy: dict[str, Any],
@@ -249,6 +266,7 @@ def record_side(
     Returns None when any run of the view is missing or was not measured.
     """
     per_run: dict[int, list[float]] = {}
+    seen: set[int] = set()
     for point in view.get("points") or []:
         concurrency = point.get("concurrency")
         if concurrencies is not None and concurrency is not None and int(concurrency) not in concurrencies:
@@ -256,14 +274,22 @@ def record_side(
         for index, run in enumerate(point.get("runs") or []):
             parsed = _run_slo(run, policy)
             if parsed is None:
-                return None
+                # 单轮坏掉（aiperf 偶发整轮无产物）不该把整份记录判死：跳过这一轮，用剩下的轮次判，
+                # 只在可用轮数低于 min_usable_runs 时才认定记录不完整。
+                continue
+            seen.add(index)
             if parsed[1] or not require_slo:
                 per_run.setdefault(index, []).append(parsed[0])
     run_count = int(view.get("measured_runs") or 0)
     if run_count < 1:
         return None
+    if len(seen) < _min_usable_runs(policy, run_count):
+        return None
     values = [max(per_run.get(index, []), default=0.0) for index in range(run_count)]
-    return spread(values)
+    side = spread(values)
+    side["runs_used"] = len(seen)
+    side["runs_missing"] = run_count - len(seen)
+    return side
 
 
 def measured_concurrencies(view: dict[str, Any]) -> set[int]:
@@ -304,26 +330,33 @@ def latency_side(
     if osl < 1:
         return None
     per_run: dict[int, list[float]] = {}
+    seen: set[int] = set()
     for point in view.get("points") or []:
         concurrency = point.get("concurrency")
         if concurrencies is not None and concurrency is not None and int(concurrency) not in concurrencies:
             continue
         for index, run in enumerate(point.get("runs") or []):
             if not run.get("ok") or run.get("returncode") not in (None, 0):
-                return None
+                continue
             try:
                 ttft = metric_value(run["ttft_ms"], policy["percentile"])
                 tpot = metric_value(run["tpot_ms"], policy["percentile"])
             except (KeyError, TypeError, ValueError):
-                return None
+                continue
+            seen.add(index)
             per_run.setdefault(index, []).append(ttft + (osl - 1) * tpot)
     run_count = int(view.get("measured_runs") or 0)
     if run_count < 1:
         return None
-    values = [min(per_run.get(index, []), default=0.0) for index in range(run_count)]
-    if any(value <= 0 for value in values):
+    if len(seen) < _min_usable_runs(policy, run_count):
         return None
-    return spread(values)
+    usable = [min(per_run[index]) for index in range(run_count) if index in per_run and min(per_run[index]) > 0]
+    if not usable:
+        return None
+    side = spread(usable)
+    side["runs_used"] = len(usable)
+    side["runs_missing"] = run_count - len(usable)
+    return side
 
 
 def point_stats(view: dict[str, Any], policy: dict[str, Any]) -> list[dict[str, Any]]:
@@ -445,6 +478,18 @@ def compare_records(candidate: dict[str, Any], baseline: dict[str, Any], policy:
     if _host(candidate) != _host(baseline):
         result["notes"].append("DIFFERENT_HOST")
 
+    # 记录里坏掉过轮次时如实标注：判定仍按可用轮次做，但读者要知道样本比计划少。
+    partial: list[str] = []
+    for label, side in (("candidate", cand), ("baseline", base)):
+        missing = int(side.get("runs_missing") or 0)
+        if missing > 0:
+            partial.append(
+                "%s %d/%d runs usable" % (label, int(side.get("runs_used") or 0), int(side.get("runs_used") or 0) + missing)
+            )
+    if partial:
+        result["notes"].append("PARTIAL_RECORD: " + "; ".join(partial))
+    result["partial_record"] = partial
+
     cand_score = (candidate.get("accuracy") or {}).get("score") if isinstance(candidate.get("accuracy"), dict) else None
     base_score = (baseline.get("accuracy") or {}).get("score") if isinstance(baseline.get("accuracy"), dict) else None
     result["accuracy"] = {
@@ -500,6 +545,8 @@ def compare_records(candidate: dict[str, Any], baseline: dict[str, Any], policy:
             else:
                 verdict, reasons = "FAIL", ["LATENCY_IMPROVEMENT_TOO_SMALL"]
             reasons = list(reasons) + ["BASELINE_NO_SLO_POINT_COMPARE_LATENCY"]
+            if partial:
+                reasons.append("PARTIAL_RUNS_USED")
             result["verdict"] = verdict
             result["decision"] = {"PASS": "ADOPT", "FAIL": "REJECT"}.get(verdict)
             result["reasons"] = reasons
@@ -531,6 +578,8 @@ def compare_records(candidate: dict[str, Any], baseline: dict[str, Any], policy:
     result["decision"] = {"PASS": "ADOPT", "FAIL": "REJECT"}.get(verdict)
     if fallback_raw:
         reasons = list(reasons) + ["BASELINE_NO_SLO_POINT_COMPARE_RAW"]
+    if partial:
+        reasons = list(reasons) + ["PARTIAL_RUNS_USED"]
     result["reasons"] = reasons
     result["target_reached"] = verdict == "PASS" and lower >= policy["target_qps_per_card"]
     return result

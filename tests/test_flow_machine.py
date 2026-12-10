@@ -30,6 +30,7 @@ from rsi.flow.phases import RunMachine
 from rsi.mailbox import FileMailbox, direct_message
 from rsi.messages import MessageEnvelope, MessageKind, MessageStatus, ProtocolError
 from rsi.post_send import MessageBus
+from plan_fixtures import card, merge_card, plan_reply, review_reply
 
 RUN = "run"
 ENDPOINT = "http://node-1:8000"
@@ -71,17 +72,6 @@ def prof(concurrency: int) -> dict:
 
 def allocation(alloc_id: str) -> dict:
     return {"alloc_id": alloc_id, "card_count": 1, "state": "active"}
-
-
-def card(title: str) -> dict:
-    return {
-        "title": title,
-        "cards": 1,
-        "rationale": "why",
-        "expected_gain": "how much",
-        "may_affect_accuracy": False,
-        "baseline_exp_id": "exp0",
-    }
 
 
 def compare_reply(decision: str, worst: float = 60.0) -> dict:
@@ -261,7 +251,7 @@ class Run:
         """SE planned two cards: exp1 waits in `develop`; exp2 has its cards, or polls the queue."""
         self.to_planning()
         self.answer(
-            {"analysis_report": "/tmp/analysis.md", "experiment_cards": [card("first"), card("second")]},
+            plan_reply(self.workdir, [card("first"), card("second")]),
             message="se.plan_round",
         )
         self.assert_waiting("resource.apply", owner="exp1")
@@ -388,7 +378,7 @@ class FlowTests(FlowTestCase):
         run.assert_waiting("se.review_round")
         review = run.sent("se.review_round")[0]
         self.assertEqual([item["decision"] for item in review.payload["inputs"]["results"]], ["ADOPT", "REJECT"])
-        run.answer({"merged_exp_ids": ["exp1"], "analysis_report": "/tmp/review.md"}, message="se.review_round")
+        run.answer(review_reply(run.workdir, merged=["exp1"]), message="se.review_round")
 
         state = run.state
         self.assertEqual((state["status"], state["stop_reason"]), ("STOPPED", "target_reached"))
@@ -507,7 +497,7 @@ class FlowTests(FlowTestCase):
         run.to_planning()
         task = run.assert_waiting("se.plan_round")
         version = run.state["state_version"]
-        bad = {"analysis_report": "/tmp/analysis.md", "experiment_cards": [card("only one")]}
+        bad = plan_reply(run.workdir, [card("only one")])
 
         run.answer(bad, message="se.plan_round")
         sent_back = run.sent("event.subagent.task.failed")

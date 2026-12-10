@@ -489,6 +489,8 @@ class FlowEngine:
             "main_exp": None,
             "code_repo": None,
             "analysis_report": None,
+            # 每轮诊断（diagnosis_id → signature / diagnosis / profile_refs）：实验卡的 diagnosis_id 要能对上。
+            "diagnoses": {},
             "current_batch": None,
             "experiments": {},
             # 在途等待登记簿：谁在等哪条消息的回执、等到什么时候（见 waits.py）。

@@ -4,7 +4,7 @@
   "message_type": "subagent.task",
   "operation": "plan_round",
   "role": "optimizer",
-  "objective": "分析模型 / prof / host→device，产出分析报告与一轮实验卡",
+  "objective": "分析模型 / prof / host→device，先出结构化诊断（signature + diagnosis），再产出分析报告与一轮实验卡",
   "to": "coordinator",
   "output_type": "se.plan",
   "interruptible": true,
@@ -26,14 +26,31 @@
     "keep_agent_alive"        : {"type": "bool", "required": false, "description": "完成后是否保留实例"}
   },
   "outputs": {
-    "analysis_report"  : {"type": "path", "required": true, "allow_empty": false, "description": "分析报告路径"},
-    "experiment_cards" : {"type": "list[experiment_card]", "required": true, "allow_empty": false, "description": "实验卡，数量必须正好等于 experiments_per_round"},
+    "analysis_report"  : {"type": "path", "required": true, "allow_empty": false, "description": "分析报告路径（必须真实存在；相对路径按工作目录解析）"},
+    "signature"        : {"type": "signature", "required": true, "description": "现象的量化快照：阶段、并发点、瓶颈类别、主指标实测值与口径缺口"},
+    "diagnosis"        : {"type": "diagnosis", "required": true, "description": "结构化诊断：结论、置信度、证据、至少两个备选解释与逐个排除理由"},
+    "profile_refs"     : {"type": "list[str]", "required": true, "allow_empty": false, "description": "诊断依据的 prof 文件（相对工作目录或绝对路径，必须真实存在）"},
+    "experiment_cards" : {"type": "list[experiment_card]", "required": true, "allow_empty": false, "description": "实验卡，数量必须正好等于 experiments_per_round；每张卡引用本次 diagnosis_id"},
     "code_repo"        : {"type": "dict", "required": false, "description": "本轮更正后的代码仓信息"},
     "cited_experiences": {"type": "list[str]", "required": false, "description": "本步实际依据的经验 id；一条没用就给 []（缺失不阻塞流程）"},
     "failure_tags"     : {"type": "list[str]", "required": false, "description": "本步踩到的坑，复用经验条目的 tag"}
   },
   "deadline_seconds": 3600.0,
   "max_attempts": 3,
-  "writes": {"analysis_report": "state.analysis_report", "code_repo": "state.code_repo?"},
-  "rules": {"output": ["analysis_report_non_empty", "experiment_card_count_matches_round"]}
+  "writes": {
+    "analysis_report": "state.analysis_report",
+    "signature": "state.diagnoses[diagnosis.diagnosis_id].signature",
+    "diagnosis": "state.diagnoses[diagnosis.diagnosis_id].diagnosis",
+    "profile_refs": "state.diagnoses[diagnosis.diagnosis_id].profile_refs",
+    "code_repo": "state.code_repo?"
+  },
+  "rules": {
+    "output": [
+      "analysis_report_non_empty",
+      "experiment_card_count_matches_round",
+      "reported_paths_exist",
+      "diagnosis_is_complete",
+      "cards_match_diagnosis_and_contract"
+    ]
+  }
 }

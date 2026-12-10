@@ -1,8 +1,8 @@
 ---
 doc_id: hongteng-diagnosis-method
 doc_type: method
-version: 0.2
-updated: 2026-12-09
+version: 0.3
+updated: 2026-12-10
 scope:
   applicability: generic
   backend: [ascend]
@@ -75,44 +75,75 @@ observed_decode  = 每层固定调用的 decode 单步 kernel 按时间间隔聚
 3. 计数没解释清楚前，不要进入算子 roofline；错误窗口会把 warmup/chunk 混进均值，后续结论全部失真。
 4. 典型例子：配置 2 次 warmup + 4 个请求，预期 6 次 forward，实际 8 次；单请求输入长度小于 `max_batched_tokens`，仍多出 2 次 → 先定位 chunk/调度，不要先怀疑算子。
 
+### 2.2 窗口单位与 raw 字段
+
+`op_statistic.csv` 没有现成的 `ms/fw`，只有窗口累计值。先算 `units`（窗口内 forward 或 step 数），再归一化：
+
+```text
+units          = 窗口内 forward 数（P）或 decode step 数（D）
+ms_per_unit    = Total Time(us) / units / 1000
+calls_per_unit = Count / units
+us_per_call    = Avg Time(us)          # 已经是单次
+```
+
+`units` 的来源优先用采集摘要的 `units` 字段，没有摘要就用“每层固定调用”的算子次数反推。**不要拿原始 `Count` 跨窗口比较**；同一个算子在 4 个 forward 和 47 个 step 里的 `Count` 不可直接比。
+
+`step_trace_time.csv` 的列、`Stage`/`Overlapped` 关系见 §3；注意 `Overlapped` 已含在 `Computing` 里，不能重复加。
+
 ## 3. 全局：NPU 利用与重叠
 
-看 `step_trace_time.csv`：
+看 `step_trace_time.csv` 的实际列：
 
 ```text
 Computing
 Communication(Not Overlapped)
-Communication(Overlapped)
+Overlapped
+Communication
 Free
+Stage
+Bubble
+Preparing
 ```
 
 派生：
 
 ```text
-span          = Computing + CommNotOverlapped + CommOverlapped + Free
-busy_ratio    = (Computing + CommNotOverlapped + CommOverlapped) / span
-free_ratio    = Free / span
-comm_exposure = CommNotOverlapped / (CommNotOverlapped + CommOverlapped)
-overlap_ratio = kernel_cumulative / wall
+span           = Stage
+               = Computing + CommNotOverlapped + Free
+Communication  = CommNotOverlapped + CommOverlapped
+busy_ratio     = (Computing + CommNotOverlapped) / span
+free_ratio     = Free / span
+comm_exposure  = CommNotOverlapped / Communication
+comm_overlap   = CommOverlapped / Communication
+overlap_ratio  = kernel_cumulative / wall
+               # kernel_details 累计时长 / 同一窗口 wall（P 用 Stage，D 用 step 墙钟）
+               # 只是"流上总活跃"的量级参考，>1 属正常（多流重叠），不能当延迟或利用率
 ```
 
 判读规则：
 
-1. **Free 先看分布，不看总量**。若 Free 集中在少数几个大段，且落在 forward/step 之间，那是请求节奏，不是内部气泡；此时不要提“填 Free”。
-2. **P 与 D 口径不能混**。P 按 `/fw`，D 按 `/step`；D 的 `kernel_cumulative` 可能大于 step wall（多流重叠），不能用累计值当延迟。
-3. **`PYTORCH_API` 不是 host 开销**，它是含设备等待的壁钟；不能用它得出“host-bound”。
-4. **通信融合不等于重叠**。GEMM 与 RS 融合只省中间 HBM 往返；跨层数据依赖链仍会暴露通信，需看 `comm_exposure` 与依赖顺序。
+1. **`Overlapped` 不是额外时间**：它已经在 `Computing` 里；把它再加进 span 会重复计数。
+2. **`Free` 先看分布，不看总量**。若 Free 集中在少数几个大段，且落在 forward/step 之间，那是请求节奏，不是内部气泡；此时不要提“填 Free”。
+3. **P 与 D 口径不能混**。P 按 `/fw`，D 按 `/step`；D 的 `kernel_cumulative` 可能大于 step wall（多流重叠），不能用累计值当延迟，也不能拿 `overlap_ratio > 1` 当"利用率超 100%"的证据。
+4. **`PYTORCH_API` 不是 host 开销**，它是含设备等待的壁钟；不能用它得出“host-bound”。
+5. **通信融合不等于重叠**。GEMM 与 RS 融合只省中间 HBM 往返；跨层数据依赖链仍会暴露通信，需看 `comm_exposure` 与依赖顺序。
+6. **`comm_exposure` 是窗口聚合值**，不能直接推某个 collective 是否暴露；要按算子/阶段拆开看。
 
 ## 4. 算子：roofline 与达成率
 
-对 P 侧按 `op_statistic.csv` 的 `ms/fw` 排序取 Top-N；对每个算子用 `kernel_details.csv` 的 shape+dtype 反推 bytes/FLOPs：
+对 P 侧按 `op_statistic.csv` 的 `Total Time(us)/units` 排序取 Top-N；对每个算子用 `kernel_details.csv` 的 shape+dtype 反推 bytes/FLOPs：
 
 ```text
 limit        = max(bytes / peak_bw, FLOPs / peak_flops)
 achievement  = actual_time / limit
 MBU          = achieved_bytes / (time * peak_bw)
-pipe         = mte2 / mac / vec 比例（按 duration 加权）
+pipe         = aic_mac / aic_mte2 / aic_scalar / aiv_vec / aiv_mte2 比例
 ```
+
+字段：
+
+- `op_statistic.csv`：`OP Type / Count / Total Time(us) / Avg Time(us) / Ratio(%)`；`Ratio` 是窗口占比，不是单 step 占比；
+- `kernel_details.csv`：`Duration(us) / Input Shapes / Input Data Types / Accelerator Core / aic_mac_ratio / aic_mte2_ratio / aic_scalar_ratio / aiv_vec_ratio / aiv_mte2_ratio / cube_utilization(%)`。
 
 判读规则：
 
@@ -127,8 +158,9 @@ pipe         = mte2 / mac / vec 比例（按 duration 加权）
 补充：
 
 - 先看 `calls × µs/call`：低达成率 + 高 call 数，通常是 launch/调度/小 M，不是带宽；
-- 算子的“理论极限”只说明下限，不说明可达；稀疏 gather、page table、随机写会让 roofline 失效；
-- 同一个算子在 P/D 的瓶颈类型可能不同，不要跨阶段套结论。
+- **GroupedMatmul / MoE / 多专家算子**的 `MBU` 常 >100%，因为 `Input Shapes` 按全专家/视图算 bytes；这类只认 token 实际字节或直接标不可用；
+- `Accelerator Core=AI_VECTOR_CORE` 且各 pipe 都接近 0 的，是延迟/launch 型，不要按 roofline 算；
+- 同一个算子在 P/D 的瓶颈类型可能不同，不要跨阶段套结论；P 的 Top-N 不能直接当 D 的候选。
 
 ## 5. 发现模式：优化点从哪来
 
@@ -208,4 +240,9 @@ analysis_summary    # 看到了什么、为什么排除、为什么选这个
 6. 看到“融合”就认为通信被重叠；
 7. 用单次采集的差异当归因；
 8. 在噪声带内（例如 <1%）宣布收益；
-9. 把带日期/版本的案例数字写进方法文档，让后续 campaign 误当当前事实。
+9. 把带日期/版本的案例数字写进方法文档，让后续 campaign 误当当前事实；
+10. 用原始 `Count` 跨窗口比较，不先除以 `units`；
+11. 把 `Overlapped` 再加进 `Stage`/span，重复计数；
+12. 把 `op_statistic.Ratio(%)` 当单 step 占比；
+13. 把 GroupedMatmul/MoE 的 `MBU > 100%` 当带宽结论；
+14. 把 P 的 Top-N 直接套到 D。

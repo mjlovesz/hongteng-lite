@@ -218,6 +218,14 @@ def _type_ok(value: Any, type_name: str) -> bool:
     return True
 
 
+def _record_of(type_name: str) -> tuple[Field, ...] | None:
+    """字段类型对应的记录定义（`list[记录名]` 先剥掉外壳），不是记录类型就返回 None。"""
+    name = type_name.strip()
+    if name.startswith("list[") and name.endswith("]"):
+        name = name[5:-1].strip()
+    return RECORDS.get(name)
+
+
 def _known_type(name: str) -> bool:
     """判断类型名是否是已声明的类型（标量、list[...] 或 RECORDS 里的记录名）。
     标量直接查表，list[...] 剥掉外壳递归判断内层，其余按记录名查 RECORDS。"""
@@ -262,11 +270,14 @@ def check_fields(
             violations.append(Violation(name, "enum", f"{name} 必须是 {' / '.join(spec.enum)} 之一"))
         if not spec.allow_empty and _is_empty(value):
             violations.append(Violation(name, "non_empty", f"{name} 不能为空"))
-        if spec.type.startswith("list[") and spec.type.endswith("]"):
-            record = RECORDS.get(spec.type[5:-1])
-            if record is not None:
+        record = _record_of(spec.type)
+        if record is not None:
+            if spec.type.strip().startswith("list["):
                 for index, entry in enumerate(value):
                     violations += check_fields(record, entry, prefix=f"{name}[{index}].")
+            else:
+                # 单个记录类型的字段也要往里查：只判 "是不是对象" 等于没校验。
+                violations += check_fields(record, value, prefix=f"{name}.")
     return violations
 
 
@@ -475,6 +486,145 @@ def mode_in_existing_new(output: Mapping[str, Any], context: Mapping[str, Any]) 
     return []
 
 
+def _resolve(workdir: str, reported: str) -> Path:
+    """把 agent 报的路径解析成真实路径：绝对路径原样，相对路径按工作目录解析。"""
+    path = Path(reported)
+    return path if path.is_absolute() else Path(workdir) / path
+
+
+@_rule
+def reported_paths_exist(output: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """要求回报里指到的文件真的在工作目录里存在。
+
+    做法：取 context 的 workdir（没有就不查），逐个核对 analysis_report 与 profile_refs，
+    相对路径按 workdir 解析，找不到就报 not_found。
+
+    路径是唯一能核的硬证据：只校验"非空字符串"的话，agent 随便写个路径就能过。"""
+    workdir = str(context.get("workdir") or "").strip()
+    if not workdir:
+        return []
+    violations: list[Violation] = []
+    report = output.get("analysis_report")
+    if isinstance(report, str) and report.strip() and not _resolve(workdir, report.strip()).exists():
+        violations.append(
+            Violation("analysis_report", "not_found", f"分析报告不存在：{report}（相对路径按工作目录解析）")
+        )
+    refs = output.get("profile_refs")
+    if isinstance(refs, list):
+        for index, ref in enumerate(refs):
+            if isinstance(ref, str) and ref.strip() and not _resolve(workdir, ref.strip()).exists():
+                violations.append(Violation(f"profile_refs[{index}]", "not_found", f"引用的 prof 文件不存在：{ref}"))
+    return violations
+
+
+@_rule
+def diagnosis_is_complete(output: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """诊断要么不给（可选步骤不给就是没诊断），要么给足：至少两个备选解释，且每个被排除的都写了理由。
+
+    做法：没 diagnosis 就直接放行；给了就查 alternatives 至少两项、ruled_out 的条数与
+    status=ruled_out 的备选一一对应。"""
+    diagnosis = output.get("diagnosis")
+    if not isinstance(diagnosis, dict) or not diagnosis:
+        return []
+    alternatives = diagnosis.get("alternatives")
+    if not isinstance(alternatives, list):
+        return []  # 缺字段由字段表报 required / type
+    violations: list[Violation] = []
+    if len(alternatives) < 2:
+        violations.append(
+            Violation("diagnosis.alternatives", "min_items", f"诊断至少要给两个备选解释，实际 {len(alternatives)} 个")
+        )
+    ruled = [
+        item for item in alternatives if isinstance(item, dict) and str(item.get("status") or "") == "ruled_out"
+    ]
+    reasons = diagnosis.get("ruled_out")
+    if isinstance(reasons, list) and len(reasons) != len(ruled):
+        violations.append(
+            Violation(
+                "diagnosis.ruled_out",
+                "count_mismatch",
+                f"ruled_out 要给 {len(ruled)} 条理由（与 status=ruled_out 的备选一一对应），实际 {len(reasons)} 条",
+            )
+        )
+    return violations
+
+
+@_rule
+def next_cards_need_diagnosis(output: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """复盘给出下一轮卡时，必须一并交本轮的增量诊断（signature / diagnosis / profile_refs）。
+
+    做法：没有 next_cards 就放行；有就要求这三样都在。"""
+    cards = output.get("next_cards")
+    if not isinstance(cards, list) or not cards:
+        return []
+    violations: list[Violation] = []
+    for name in ("signature", "diagnosis"):
+        if not isinstance(output.get(name), dict) or not output.get(name):
+            violations.append(Violation(name, "required", f"给下一轮卡时必须一并给 {name}（卡要引用诊断）"))
+    refs = output.get("profile_refs")
+    if not isinstance(refs, list) or not refs:
+        violations.append(Violation("profile_refs", "required", "给下一轮卡时必须给 profile_refs（诊断依据的 prof 文件）"))
+    return violations
+
+
+@_rule
+def cards_match_diagnosis_and_contract(output: Mapping[str, Any], context: Mapping[str, Any]) -> list[Violation]:
+    """每张卡都要对得上诊断和契约：diagnosis_id 必须是已知诊断、改动面在 allowlist 内、预测区间不倒挂。
+
+    做法：已知诊断 = context 里的历史诊断 + 本次回报里的 diagnosis；改动面取 context 的
+    allowed_surfaces（没有就不查）；再查 prediction.low 不大于 prediction.high。"""
+    known = {str(item) for item in (context.get("known_diagnosis_ids") or [])}
+    diagnosis = output.get("diagnosis")
+    if isinstance(diagnosis, dict):
+        current = str(diagnosis.get("diagnosis_id") or "").strip()
+        if current:
+            known.add(current)
+    surfaces = context.get("allowed_surfaces")
+    violations: list[Violation] = []
+    for key in ("experiment_cards", "next_cards"):
+        cards = output.get(key)
+        if not isinstance(cards, list):
+            continue
+        for index, card in enumerate(cards):
+            if not isinstance(card, dict):
+                continue
+            where = f"{key}[{index}]"
+            diagnosis_id = str(card.get("diagnosis_id") or "").strip()
+            if known and diagnosis_id and diagnosis_id not in known:
+                violations.append(
+                    Violation(
+                        f"{where}.diagnosis_id",
+                        "unknown_ref",
+                        f"diagnosis_id {diagnosis_id!r} 不是本次或本轮之前的诊断（已知：{sorted(known)}）",
+                    )
+                )
+            change = card.get("change")
+            surface = str((change or {}).get("surface") or "") if isinstance(change, dict) else ""
+            if isinstance(surfaces, list) and surfaces and surface and surface not in surfaces:
+                violations.append(
+                    Violation(
+                        f"{where}.change.surface",
+                        "not_allowed",
+                        f"改动面 {surface!r} 不在契约 optimization.allowed_surfaces {list(surfaces)} 内",
+                    )
+                )
+            prediction = card.get("prediction")
+            if isinstance(prediction, dict):
+                low, high = prediction.get("low"), prediction.get("high")
+                numeric = (int, float)
+                if (
+                    isinstance(low, numeric)
+                    and isinstance(high, numeric)
+                    and not isinstance(low, bool)
+                    and not isinstance(high, bool)
+                    and float(low) > float(high)
+                ):
+                    violations.append(
+                        Violation(f"{where}.prediction", "range_order", "prediction.low 不能大于 prediction.high")
+                    )
+    return violations
+
+
 NORMALIZERS: dict[str, Callable[[Mapping[str, Any]], dict[str, Any]]] = {}
 
 
@@ -581,8 +731,13 @@ def _load_fields(table: Any, where: str) -> tuple[Field, ...]:
 
 
 def _load_types() -> None:
-    """加载 `_types.json`，把里面的每个记录类型登记进 RECORDS。"""
+    """加载 `_types.json`，把里面的每个记录类型登记进 RECORDS。
+    先给每个记录名占位再逐个解析字段，这样记录之间的互相引用不依赖书写顺序（`experiment_card` 可以引用写在它后面的 `change`）。"""
     types = _read_json(DEFINITIONS_DIR / "_types.json")
+    if not isinstance(types, dict):
+        _bad("_types.json", "顶层必须是对象")
+    for name in types:
+        RECORDS[str(name)] = ()
     for name, table in types.items():
         RECORDS[str(name)] = _load_fields(table, f"_types.json/{name}")
 
@@ -866,21 +1021,47 @@ def spec_from_dict(data: Mapping[str, Any], *, hooks: StepSpec | None = None) ->
 
 def _skeleton_value(spec: Field) -> Any:
     """为一个字段生成随任务下发的骨架值。
-    枚举取第一个取值，list[...] 给空列表，数值给 0、bool 给 False、对象与记录给空 dict、字符串给空串，其余给 None。"""
+    枚举取第一个取值，list[...] 给空列表，记录类型展开成它自己的必填字段骨架，数值给 0、bool 给 False、
+    对象给空 dict、字符串给空串，其余给 None。"""
     if spec.enum:
         return spec.enum[0]
     name = spec.type
     if name.startswith("list["):
         return []
+    if name in RECORDS:
+        # 记录类型要展开：只给 {} 的话，agent 照抄空对象就能过校验，等于没声明。
+        return {item.name: _skeleton_value(item) for item in RECORDS[name] if item.required}
     if name in ("int", "number"):
         return 0
     if name == "bool":
         return False
-    if name == "dict" or name in RECORDS:
+    if name == "dict":
         return {}
     if name in ("str", "path"):
         return ""
     return None
+
+
+def referenced_records(fields: Sequence[Field]) -> dict[str, tuple[Field, ...]]:
+    """列出这些字段（含嵌套）用到的记录类型定义，键按第一次出现的顺序。
+    记录里又引用记录时一并挖出来（防自引用造成的死循环）。"""
+    found: dict[str, tuple[Field, ...]] = {}
+
+    def walk(items: Sequence[Field]) -> None:
+        for item in items:
+            record = _record_of(item.type)
+            if record is None:
+                continue
+            name = item.type.strip()
+            if name.startswith("list[") and name.endswith("]"):
+                name = name[5:-1].strip()
+            if name in found:
+                continue
+            found[name] = record
+            walk(record)
+
+    walk(fields)
+    return found
 
 
 def io_spec(spec: StepSpec) -> dict[str, Any]:
@@ -894,6 +1075,11 @@ def io_spec(spec: StepSpec) -> dict[str, Any]:
         "objective": spec.objective,
         "inputs": [item.to_dict() for item in spec.inputs],
         "outputs": [item.to_dict() for item in spec.outputs],
+        # 嵌套记录的字段表也要给：只给记录名的话，agent 知道有个 diagnosis 字段、却不知道里面要写什么。
+        "records": {
+            name: [item.to_dict() for item in fields]
+            for name, fields in referenced_records(tuple(spec.outputs) + tuple(spec.inputs)).items()
+        },
         "writes": dict(spec.writes),
         "skeleton": {item.name: _skeleton_value(item) for item in spec.outputs if item.required},
         "max_attempts": spec.max_attempts,
@@ -940,6 +1126,22 @@ def export(step_id: str | None = None) -> dict[str, Any]:
     return {"spec_version": spec_version(), "steps": [REGISTRY[key].to_dict() for key in all_step_ids()]}
 
 
+def _field_table(fields: Sequence[Field]) -> list[str]:
+    """把一份字段表渲染成 markdown 表格的行（含取值、不能为空、可为 null 的注记）。"""
+    lines = ["| 字段 | 类型 | 必填 | 说明 |", "|---|---|---|---|"]
+    for item in fields:
+        notes = item.description
+        if item.enum:
+            notes = f"{notes}（取值：{' / '.join(item.enum)}）".strip()
+        if not item.allow_empty:
+            notes = f"{notes}（不能为空）".strip()
+        if item.nullable:
+            notes = f"{notes}（可为 null）".strip()
+        lines.append(f"| `{item.name}` | `{item.type}` | {'是' if item.required else '否'} | {notes} |")
+    lines.append("")
+    return lines
+
+
 def render_markdown(step_id: str | None = None) -> str:
     """把定义渲染成只读 markdown。
     给 step_id 时只渲染那一步，否则带标题和导出说明列出全部步骤的输入输出表与落键。
@@ -974,18 +1176,15 @@ def render_markdown(step_id: str | None = None) -> str:
                 lines.append("（无）")
                 lines.append("")
                 continue
-            lines.append("| 字段 | 类型 | 必填 | 说明 |")
-            lines.append("|---|---|---|---|")
-            for item in fields:
-                notes = item.description
-                if item.enum:
-                    notes = f"{notes}（取值：{' / '.join(item.enum)}）".strip()
-                if not item.allow_empty:
-                    notes = f"{notes}（不能为空）".strip()
-                if item.nullable:
-                    notes = f"{notes}（可为 null）".strip()
-                lines.append(f"| `{item.name}` | `{item.type}` | {'是' if item.required else '否'} | {notes} |")
+            lines += _field_table(fields)
+        records = referenced_records(tuple(spec.outputs) + tuple(spec.inputs))
+        if records:
+            lines.append("### 嵌套记录")
             lines.append("")
+            for name, fields in records.items():
+                lines.append(f"#### `{name}`")
+                lines.append("")
+                lines += _field_table(fields)
         if spec.writes:
             lines.append("### 落键")
             lines.append("")

@@ -38,6 +38,7 @@ from rsi.mailbox import FileMailbox  # noqa: E402
 from rsi.messages import MessageEnvelope, MessageStatus  # noqa: E402
 from rsi.post_send import MessageBus  # noqa: E402
 from test_flow_machine import CONTRACT, ENDPOINT, card  # noqa: E402
+from plan_fixtures import plan_reply, review_reply  # noqa: E402
 
 # The limits of the repository's handlers.json: eval gets one attempt, the others five.
 MODULES = {
@@ -281,7 +282,7 @@ class MailedRun:
         self.answer("code.pull_code", {"code_repo": {"path": str(self.workdir / "code" / "vllm")}})
 
     def plan_two(self) -> None:
-        self.answer("se.plan_round", {"analysis_report": "/tmp/analysis.md", "experiment_cards": [card("first"), card("second")]})
+        self.answer("se.plan_round", plan_reply(self.workdir, [card("first"), card("second")]))
         for exp_id in ("exp1", "exp2"):
             (self.workdir / exp_id).mkdir()
             self.answer("exp.prepare_experiment", {"exp_id": exp_id, "exp_dir": str(self.workdir / exp_id)}, owner=exp_id)
@@ -294,7 +295,7 @@ class MailedRun:
         )
 
     def finish_run(self) -> None:
-        self.answer("se.review_round", {"merged_exp_ids": [], "analysis_report": "/tmp/review.md"})
+        self.answer("se.review_round", review_reply(self.workdir))
 
 
 class RecoveryTests(unittest.TestCase):

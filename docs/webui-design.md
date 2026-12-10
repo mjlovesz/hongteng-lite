@@ -267,7 +267,7 @@
 
 ### 6.9 定义 `/steps`（不属于某个 run）
 
-`schemas/messages/` 现有 39 个定义文件（`agent_task 9 / module_call 7 / outer_call 4 / command 7 / human_input 1 / event 6 / control 2 / receipt 3`）+ `_types.json`（记录类型 `experiment_card / final_record / allocation`）；其中进 `steps.REGISTRY` 的是 **28 步**。页面按 kind 分组列出这 28 步，其余定义文件归到"非步骤消息"一栏（回执、控制、事件也要能查，否则"回执类型从哪来"这一条（§24.1 第 5 条）就看不到）。点开某步：inputs/outputs 字段表（type/required/enum/description）、`rules`、`deadline_seconds`、`max_attempts`、`writes`、以及"哪个 run 的哪一步用了它的哪个版本"（从 `state.waits[*].spec` 快照的指纹比出来）。
+`schemas/messages/` 现有 39 个定义文件（`agent_task 9 / module_call 7 / outer_call 4 / command 7 / human_input 1 / event 6 / control 2 / receipt 3`）+ `_types.json`（记录类型 `experiment_card / change / prediction / equivalence / ref / signature / diagnosis / alternative / merge_card / final_record / allocation`）；其中进 `steps.REGISTRY` 的是 **28 步**。页面按 kind 分组列出这 28 步，其余定义文件归到"非步骤消息"一栏（回执、控制、事件也要能查，否则"回执类型从哪来"这一条（§24.1 第 5 条）就看不到）。点开某步：inputs/outputs 字段表（type/required/enum/description）、`rules`、`deadline_seconds`、`max_attempts`、`writes`、以及"哪个 run 的哪一步用了它的哪个版本"（从 `state.waits[*].spec` 快照的指纹比出来）。
 
 ### 6.10 说明 `/about`
 

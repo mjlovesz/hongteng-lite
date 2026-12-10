@@ -1045,6 +1045,7 @@ def run_final(
     accuracy_datasets: list[str] | None = None,
     measured_runs: int | None = None,
     warmup_runs: int | None = None,
+    retry_failed_runs: int | None = None,
     dry_run: bool = False,
     runner: CommandRunner = _default_runner,
 ) -> dict[str, Any]:
@@ -1061,6 +1062,13 @@ def run_final(
     defaults = eval_env.get("defaults") or {}
     runs_total = int(measured_runs or defaults.get("final_measured_runs") or 3)
     warmups = int(defaults.get("final_warmup_runs", 1) if warmup_runs is None else warmup_runs)
+    # 单轮跑空（aiperf 偶发整轮无产物 / in-flight 不返回）在本机是常见故障，默认原地重跑一次，
+    # 让记录自愈；重跑用新 run_tag，避免 eval_bridge 命中上一轮的远端目录。
+    retry_failed_runs = int(
+        defaults.get("final_retry_failed_runs", 1) if retry_failed_runs is None else retry_failed_runs
+    )
+    if retry_failed_runs < 0:
+        retry_failed_runs = 0
     if runs_total < 1:
         raise EvalError("measured_runs must be >= 1")
     if warmups < 1:
@@ -1073,6 +1081,7 @@ def run_final(
     points: list[dict[str, Any]] = []
     problems: list[str] = []
     warmup_gaps: list[str] = []
+    retried = 0
     for raw_concurrency in concurrencies:
         concurrency = int(raw_concurrency)
         common = {
@@ -1092,15 +1101,24 @@ def run_final(
         runs: list[dict[str, Any]] = []
         for index in range(1, runs_total + 1):
             tag = f"final_c{concurrency}_run{index}"
-            result = run_perf(**common, run_tag=tag)
-            measured = result.get("measured")
-            ok = bool(measured) and measured.get("extracted") is True and result.get("returncode", 0) == 0
+            attempt = 0
+            while True:
+                # 重跑用新 tag：eval_bridge 的远端目录按 output-dir 绝对路径哈希，新 tag 才会真跑。
+                run_tag = tag if attempt == 0 else f"{tag}_retry{attempt}"
+                result = run_perf(**common, run_tag=run_tag)
+                measured = result.get("measured")
+                ok = bool(measured) and measured.get("extracted") is True and result.get("returncode", 0) == 0
+                if ok or attempt >= retry_failed_runs:
+                    break
+                attempt += 1
+                retried += 1
             if not ok:
                 detail = result.get("error") or (measured or {}).get("extract_error") or "metrics not extracted"
-                problems.append(f"c{concurrency}/{tag}: {detail}")
+                problems.append(f"c{concurrency}/{run_tag}: {detail}")
             runs.append(
                 {
-                    "run_tag": tag,
+                    "run_tag": run_tag,
+                    "attempts": attempt + 1,
                     "returncode": result.get("returncode"),
                     "ok": ok,
                     "measured_file": result.get("measured_file"),
@@ -1137,6 +1155,7 @@ def run_final(
         "concurrencies": [int(item) for item in concurrencies],
         "measured_runs": runs_total,
         "warmup_runs": warmups,
+        "retried_runs": retried,
         "warmup_failures": warmup_gaps,
         "exp_dir": str(exp_root),
         "points": points,

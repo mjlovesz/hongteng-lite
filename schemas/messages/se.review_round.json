@@ -4,7 +4,7 @@
   "message_type": "subagent.task",
   "operation": "review_round",
   "role": "optimizer",
-  "objective": "复盘本轮全部结果，合入 main，按需安排特性合并实验，并给出下一轮实验卡",
+  "objective": "复盘本轮全部结果，合入 main，按需安排特性合并实验，并给出下一轮实验卡（附本轮增量诊断）",
   "to": "coordinator",
   "output_type": "se.review",
   "interruptible": true,
@@ -28,15 +28,34 @@
   },
   "outputs": {
     "merged_exp_ids"   : {"type": "list[str]", "required": false, "description": "已合入 main 的实验"},
-    "analysis_report"  : {"type": "str", "required": false, "description": "本轮复盘报告路径"},
+    "analysis_report"  : {"type": "str", "required": false, "description": "本轮复盘报告路径（给了就必须真实存在）"},
+    "signature"        : {"type": "signature", "required": false, "description": "本轮增量诊断的现象快照；给 next_cards 时必须给"},
+    "diagnosis"        : {"type": "diagnosis", "required": false, "description": "本轮增量诊断；给 next_cards 时必须给，卡的 diagnosis_id 引用它"},
+    "profile_refs"     : {"type": "list[str]", "required": false, "description": "本轮诊断依据的 prof 文件（必须真实存在）；给 next_cards 时必须给"},
     "code_repo"        : {"type": "dict", "required": false, "description": "合入后的代码仓信息"},
-    "merge_experiment" : {"type": "experiment_card", "required": false, "description": "需要单独验证的特性合并实验"},
+    "merge_experiment" : {"type": "merge_card", "required": false, "description": "需要单独验证的特性合并实验"},
     "next_cards"       : {"type": "list[experiment_card]", "required": false, "description": "下一轮实验卡（数量须等于 experiments_per_round）"},
     "cited_experiences": {"type": "list[str]", "required": false, "description": "本步实际依据的经验 id；一条没用就给 []（缺失不阻塞流程）"},
     "failure_tags"     : {"type": "list[str]", "required": false, "description": "本步踩到的坑，复用经验条目的 tag"}
   },
   "deadline_seconds": 3600.0,
   "max_attempts": 3,
-  "writes": {"merged_exp_ids": "state.last_review.merged_exp_ids", "analysis_report": "state.analysis_report?", "code_repo": "state.code_repo?"},
-  "rules": {"output": ["next_card_count_matches_round", "merge_experiment_is_card"]}
+  "writes": {
+    "merged_exp_ids": "state.last_review.merged_exp_ids",
+    "analysis_report": "state.analysis_report?",
+    "signature": "state.diagnoses[diagnosis.diagnosis_id].signature?",
+    "diagnosis": "state.diagnoses[diagnosis.diagnosis_id].diagnosis?",
+    "profile_refs": "state.diagnoses[diagnosis.diagnosis_id].profile_refs?",
+    "code_repo": "state.code_repo?"
+  },
+  "rules": {
+    "output": [
+      "next_card_count_matches_round",
+      "merge_experiment_is_card",
+      "reported_paths_exist",
+      "diagnosis_is_complete",
+      "next_cards_need_diagnosis",
+      "cards_match_diagnosis_and_contract"
+    ]
+  }
 }

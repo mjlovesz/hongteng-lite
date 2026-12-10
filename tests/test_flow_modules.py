@@ -26,6 +26,7 @@ from rsi.mailbox import FileMailbox  # noqa: E402
 from rsi.messages import MessageEnvelope, MessageKind  # noqa: E402
 from rsi.post_send import MessageBus  # noqa: E402
 from test_flow_machine import CONTRACT, ENDPOINT, Run, card  # noqa: E402
+from plan_fixtures import plan_reply, review_reply  # noqa: E402
 
 MODULES = {
     "eval": eval_module,
@@ -108,7 +109,7 @@ class WiredRun(Run):
         self.assert_waiting("se.plan_round")
 
     def plan(self, *cards: dict) -> None:
-        self.answer({"analysis_report": "/tmp/analysis.md", "experiment_cards": list(cards)}, message="se.plan_round")
+        self.answer(plan_reply(self.workdir, list(cards)), message="se.plan_round")
 
     def prepare(self, exp_id: str) -> None:
         (self.workdir / exp_id).mkdir()
@@ -158,7 +159,7 @@ class RealModulesTests(unittest.TestCase):
             run.develop(exp_id)
             run.wrap_up(exp_id)
         run.assert_waiting("se.review_round")
-        run.answer({"merged_exp_ids": [], "analysis_report": "/tmp/review.md"}, message="se.review_round")
+        run.answer(review_reply(run.workdir), message="se.review_round")
 
         state = run.state
         self.assertEqual((state["status"], state["stop_reason"]), ("STOPPED", "max_cycles_reached"))
@@ -186,7 +187,7 @@ class RealModulesTests(unittest.TestCase):
         self.assertEqual(run.exp("exp2")["allocation"]["cards"], {"node-1": ["card-0"]})  # it asked for one card
         run.develop("exp2")
         run.wrap_up("exp2")
-        run.answer({"merged_exp_ids": [], "analysis_report": "/tmp/review.md"}, message="se.review_round")
+        run.answer(review_reply(run.workdir), message="se.review_round")
 
         self.assertEqual(run.state["status"], "STOPPED")
         self.assert_module_calls_closed(run)
@@ -203,7 +204,7 @@ class RealModulesTests(unittest.TestCase):
 
         run.develop("exp1")
         run.wrap_up("exp1")
-        run.answer({"merged_exp_ids": [], "analysis_report": "/tmp/review.md"}, message="se.review_round")
+        run.answer(review_reply(run.workdir), message="se.review_round")
         self.assertEqual((run.state["status"], run.exp("exp1")["status"]), ("STOPPED", "succeeded"))
         self.assert_module_calls_closed(run)
         self.assert_no_card_left_behind(run)
@@ -237,7 +238,7 @@ class RealModulesTests(unittest.TestCase):
 
         run.answer({"exp_id": "exp1", "endpoint": ENDPOINT}, message="exp.develop_experiment", owner="exp1")
         run.wrap_up("exp1")
-        run.answer({"merged_exp_ids": [], "analysis_report": "/tmp/review.md"}, message="se.review_round")
+        run.answer(review_reply(run.workdir), message="se.review_round")
         self.assertEqual(run.state["status"], "STOPPED")
         self.assert_module_calls_closed(run)
         self.assert_no_card_left_behind(run)

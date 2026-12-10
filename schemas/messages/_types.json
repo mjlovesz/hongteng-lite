@@ -3,11 +3,71 @@
     "title"               : {"type": "str", "required": true, "allow_empty": false, "description": "实验标题"},
     "cards"               : {"type": "int", "required": true, "description": "申请卡数（正整数，可多卡/跨机）"},
     "rationale"           : {"type": "str", "required": true, "allow_empty": false, "description": "前因后果：针对哪个瓶颈、证据、改动范围"},
-    "expected_gain"       : {"type": "str", "required": true, "allow_empty": false, "description": "预期单卡 QPS 收益与风险"},
+    "expected_gain"       : {"type": "str", "required": true, "allow_empty": false, "description": "预期单卡 QPS 收益与风险（人读的摘要，量化预测写在 prediction 里）"},
     "may_affect_accuracy" : {"type": "bool", "required": true, "description": "为 true 时最终测试必须带精度"},
+    "diagnosis_id"        : {"type": "str", "required": true, "allow_empty": false, "description": "本卡依据的诊断 id：本次回报的 diagnosis.diagnosis_id"},
+    "mechanism"           : {"type": "str", "required": true, "allow_empty": false, "description": "机制：这条改动为什么能让这个瓶颈变快（落到算子/流水/调度层的一句话，不是\"试试看\"）"},
+    "change"              : {"type": "change", "required": true, "description": "改动面与范围：surface 必须落在契约 optimization.allowed_surfaces 内"},
+    "prediction"          : {"type": "prediction", "required": true, "description": "可校准的预测：指标、方向、区间（相对基线的百分比）"},
+    "equivalence"         : {"type": "equivalence", "required": true, "description": "等价性：改不改数值语义，拿什么证据证明"},
+    "fallback"            : {"type": "str", "required": true, "allow_empty": false, "description": "不成立或改坏了怎么退回去（具体回滚动作，不是笼统的恢复环境）"},
+    "probe_first"         : {"type": "bool", "required": true, "description": "是否先做判别性小实验再上完整改动（diagnosis.confidence=low 或有未判别的 alternatives 时必须 true）"},
+    "confounds"           : {"type": "list[str]", "required": false, "description": "可能混进来的混淆因素（多变量、缓存、噪声、并发漂移），归因时要排除"},
+    "refs"                : {"type": "list[ref]", "required": false, "description": "这张卡依据的技能卡 / 经验条目"},
     "baseline_exp_id"     : {"type": "str", "required": false, "description": "缺省为当前 main 对应的实验"},
     "branch_from"         : {"type": "str", "required": false, "description": "分支起点：main（默认）或被舍弃特性的标签/分支"},
-    "card_file"           : {"type": "path", "required": false, "description": "卡片正文：改动范围、验证口径、回滚方案"}
+    "card_file"           : {"type": "path", "required": false, "description": "卡片正文：改动范围、验证口径、判读标准、回滚方案"}
+  },
+  "change": {
+    "surface"             : {"type": "enum", "enum": ["launch", "engine", "operator", "topology"], "required": true, "description": "改动落在哪一面，必须在契约 optimization.allowed_surfaces 内"},
+    "scope"               : {"type": "str", "required": true, "allow_empty": false, "description": "改动范围：涉及哪些文件/配置/参数，允许碰什么、不许碰什么"}
+  },
+  "prediction": {
+    "metric"              : {"type": "enum", "enum": ["qps_per_card", "tpot_ms", "ttft_ms"], "required": true, "description": "预测的指标"},
+    "direction"           : {"type": "enum", "enum": ["up", "down"], "required": true, "description": "期望变化方向（qps 升是 up，时延降是 down）"},
+    "low"                 : {"type": "number", "required": true, "description": "变化区间下界（相对基线的百分比，例如 5 表示 +5%）"},
+    "high"                : {"type": "number", "required": true, "description": "变化区间上界（相对基线的百分比），必须不小于 low"}
+  },
+  "equivalence": {
+    "level"               : {"type": "enum", "enum": ["bit_exact", "math_equiv", "controlled_loss", "distribution_change"], "required": true, "description": "等价性等级：逐比特一致 / 数值等价 / 受控损失 / 分布改变"},
+    "evidence"            : {"type": "str", "required": true, "allow_empty": false, "description": "怎么证明这个等级：输出比对方式、反例窗口、边界用例，或为什么需要人审"}
+  },
+  "ref": {
+    "kind"                : {"type": "enum", "enum": ["skill", "experience"], "required": true, "description": "引用的是技能卡（plan-skill-library 的 OPT-xx）还是经验条目"},
+    "id"                  : {"type": "str", "required": true, "allow_empty": false, "description": "技能卡号或 experience_id"}
+  },
+  "signature": {
+    "stage"               : {"type": "enum", "enum": ["prefill", "decode", "both"], "required": true, "description": "瓶颈所在的阶段"},
+    "concurrency"         : {"type": "int", "required": true, "description": "这份 signature 取自哪个并发点"},
+    "bottleneck_class"    : {"type": "enum", "enum": ["compute_bound", "memory_bound", "comm_exposed", "launch_bound", "host_bound", "tail_bound", "topology_bound", "unknown"], "required": true, "description": "瓶颈类别：算力 / 访存 / 通信暴露 / launch / host / 尾部 / 拓扑"},
+    "primary_metric"      : {"type": "str", "required": true, "allow_empty": false, "description": "主指标（带口径，例如 decode.tpot_ms / prefill.compute_ms / comm_exposure）"},
+    "primary_value"       : {"type": "number", "required": true, "description": "主指标的实测值（单位随 primary_metric）"},
+    "signature_gap"       : {"type": "str", "required": false, "description": "还没能定死的部分：缺哪个口径、缺哪份原始文件、哪一段窗口不可信"}
+  },
+  "diagnosis": {
+    "diagnosis_id"        : {"type": "str", "required": true, "allow_empty": false, "description": "本次诊断的 id，实验卡的 diagnosis_id 引用它（建议 diag-r<轮次>-<序号>）"},
+    "bottleneck"          : {"type": "str", "required": true, "allow_empty": false, "description": "一句话结论：哪里慢、为什么慢"},
+    "confidence"          : {"type": "enum", "enum": ["high", "medium", "low"], "required": true, "description": "置信度：high 三件套齐全 / medium 缺请求分布或单次采集 / low 口径缺失"},
+    "evidence"            : {"type": "list[str]", "required": true, "allow_empty": false, "description": "依据：原始 prof 文件、窗口、指标与阈值"},
+    "analysis_summary"    : {"type": "str", "required": true, "allow_empty": false, "description": "看到了什么、为什么排除别的解释、为什么选这个"},
+    "alternatives"        : {"type": "list[alternative]", "required": true, "allow_empty": false, "description": "至少两个互相竞争的备选解释"},
+    "ruled_out"           : {"type": "list[str]", "required": true, "allow_empty": false, "description": "每个被排除的备选为什么排除（与 status=ruled_out 的备选一一对应，条数必须相同）"},
+    "knowledge_refs"      : {"type": "list[str]", "required": false, "description": "本次诊断对照过的案例卡 id（如 diag-case-qwen38-910c，见 skills/knowledge/se-knowledge/diagnosis-cases/）；只写已登记的 doc_id，原始 prof 证据仍放 evidence"}
+  },
+  "alternative": {
+    "hypothesis"          : {"type": "str", "required": true, "allow_empty": false, "description": "一条备选解释"},
+    "status"              : {"type": "enum", "enum": ["confirmed", "ruled_out", "open"], "required": true, "description": "证实 / 排除 / 还没有证据分开"},
+    "evidence"            : {"type": "str", "required": true, "allow_empty": false, "description": "支持或排除它的证据（status=open 时写清还缺什么证据才能分开）"}
+  },
+  "merge_card": {
+    "title"               : {"type": "str", "required": true, "allow_empty": false, "description": "特性合并实验的标题"},
+    "cards"               : {"type": "int", "required": true, "description": "申请卡数"},
+    "merged_exp_ids"      : {"type": "list[str]", "required": true, "allow_empty": false, "description": "要合并到同一个分支上一起验证的实验"},
+    "branch_from"         : {"type": "str", "required": false, "description": "合并的起点分支（缺省 main）"},
+    "rationale"           : {"type": "str", "required": false, "description": "为什么这几条会互相影响、要一起验证"},
+    "expected_gain"       : {"type": "str", "required": false, "description": "预期联合收益与风险"},
+    "may_affect_accuracy" : {"type": "bool", "required": false, "description": "为 true 时最终测试必须带精度"},
+    "card_file"           : {"type": "path", "required": false, "description": "卡正文：合并方式、验证口径、回滚方案"}
   },
   "final_record": {
     "exp_id"      : {"type": "str", "required": false},
