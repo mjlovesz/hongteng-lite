@@ -42,6 +42,7 @@ CANNBot 里 HCCL 算法开发、SHMEM 算子、端侧、文档质检、GitCode �
 |---|---|---|---|
 | `skills/knowledge/ascend-deploy-knowledge/` | `local/vllm-ascend-deploy` | 提炼 `SKILL.md` + `references/{deployment-guide,parameter-tuning,version-matrix,model-weights,troubleshooting}.md` + `scripts/{env_probe.sh,gen_launch.py,verify_deploy.sh}` | **有用**：环境探测/参数清单/排障正是本项目手工在做的事 |
 | `skills/knowledge/code-change-knowledge/` | `remote-agents/.agents/skills/vllm-ascend-model-adapter` | 提炼 `SKILL.md` + `references/{workflow-checklist,troubleshooting,multimodal-ep-aclgraph-lessons,fp8-on-npu-lessons,deliverables}.md` | **有用**：代码面 dummy→real 两段验证与 false-ready 判定 |
+| `skills/knowledge/qwen-arch-tuning-knowledge/` | **另一个包**：`qwen3.8-skill-1202`（10 个 Qwen 架构专用技能，115 文件 / ~250KB，原路径 `C:\7daytmp\qwen3.8-skill-1202\qwen3.8-skill-1202`，2026-12-10 导入；**包内无 LICENSE / 作者 / commit 元数据**，许可未声明 ⇒ 仅内部参考、不外发） | 9 个 segment 的 `_source-workflow.md` + `_refs/*`：communication / gdn / hc / moe / qsa_decode / qsa_prefill / operator / ple / mtp；**multimodal 未 vendor**（本 run 只跑纯文本） | **最有用**：与本 run 同谱系（GDN/QSA/LI/MoE/PLE/HC 全在），每段带"工作流 + 优先级表 + 反模式 + 方法卡"；**其 worklog 数字一律是"他人实测（910C + Qwen3.8-Flash-Next，口径不同）"，不得当本 run 证据**；冲突以本 run 为准（该知识库 `SKILL.md §4` 有 6 条改写清单） |
 | `skills/knowledge/se-knowledge/SKILL.md` §8 | `aisbench-devflow` / `ascend-llm-{router,plan,deployment,eval,release}` / `pr-checklist` / `ci-failure-triage` / `check-api-compat` | 归纳"判定语义 + 计量口径对照 + 幂等/归属纪律"（只取约束语言，不 vendor 技能本体） | **部分有用**：技能本体是给 AISBench 仓库提 PR 用的，与本 run 无关 |
 
 **明确不 vendor 的（与本 run 无关，需要时按技能名回源）**
