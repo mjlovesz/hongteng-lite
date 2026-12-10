@@ -183,6 +183,9 @@ thead th {
 }
 tbody td { padding: 7px 10px; border-bottom: 1px solid var(--line-2); color: var(--txt-2); vertical-align: top; }
 tbody tr:hover td { background: #fdf4f3; color: var(--txt); }
+tbody tr[data-href] { cursor: pointer; }
+tbody tr.selected td { background: #fdeceb; }
+tbody tr.selected td:first-child { box-shadow: inset 3px 0 0 var(--acc); }
 tbody tr:last-child td { border-bottom: none; }
 td.num, th.num { text-align: right; }
 table.chain td, table.event td, table.incident td, table.bus td, table.steps td,

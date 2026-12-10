@@ -18,7 +18,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
-
 from ...messages import ProtocolError, validate_role_name
 from .. import steps as steps_mod
 from . import control, facts, graph as graph_mod, mdlite, pages, view
@@ -43,6 +42,7 @@ FRAGMENTS = {
     "incidents": pages.frag_incidents,
     "chain": pages.frag_chain,
     "experiments": pages.frag_experiments,
+    "experiment-detail": pages.frag_experiment_detail,
     "experience": pages.frag_experience,
 }
 
@@ -399,6 +399,66 @@ class Context:
                 return item["step"]
         return None
 
+    @property
+    def exp_selected(self) -> dict[str, Any] | None:
+        """详情要显示的那台实验：`?exp=` 指定；没指定就选"采纳最优"，再退账本 main_exp，再退第一台。"""
+        wanted = self._query_first("exp")
+        rows = self.experiments
+        if not rows:
+            return None
+        if wanted:
+            match = next((row for row in rows if row["exp_id"] == wanted), None)
+            if match is not None:
+                return match
+        for row in rows:
+            if row["best_adopted"]:
+                return row
+        for row in rows:
+            if row["champion"]:
+                return row
+        return rows[0]
+
+    def exp_card(self, row: dict[str, Any]) -> dict[str, Any]:
+        """这台实验的卡：结构化字段来自账本，原文（`card_file`）若在文档白名单里就一并渲染。"""
+        card = row.get("card_data") if isinstance(row.get("card_data"), dict) else {}
+        path = str(card.get("card_file") or "")
+        original = None
+        if path:
+            try:
+                rel = Path(path).resolve().relative_to(self.workspace.root).as_posix()
+            except (OSError, ValueError):
+                rel = ""
+            if rel and rel in {doc["id"] for doc in self.reports}:
+                try:
+                    text = self.workspace.read_report(rel)
+                except facts.FactsError:
+                    text = ""
+                if text:
+                    original = {"rel": rel, "html": mdlite.render(text), "url": f"/api/run/{self.run_id}/report?doc={rel}"}
+        return {
+            "title": str(card.get("title") or ""),
+            "rationale": str(card.get("rationale") or ""),
+            "expected_gain": str(card.get("expected_gain") or ""),
+            "may_affect_accuracy": card.get("may_affect_accuracy"),
+            "cards": card.get("cards"),
+            "baseline_exp_id": card.get("baseline_exp_id"),
+            "branch_from": card.get("branch_from"),
+            "card_file": path,
+            "original": original,
+        }
+
+    def exp_entries(self, row: dict[str, Any]) -> list[dict[str, Any]]:
+        """这台实验目录里有什么（只列一层，路径由 state 推出，不接受客户端传路径）。"""
+        exp_dir = str(row.get("exp_dir") or "")
+        if not exp_dir:
+            return []
+        path = Path(exp_dir)
+        try:
+            path.resolve().relative_to(self.workspace.root)
+        except (OSError, ValueError):
+            return []
+        return facts.list_dir(path, limit=40)
+
     # ------------------------------------------------------------------ URL
 
     def url(self, key: str) -> str:
@@ -453,23 +513,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def _command(self) -> None:
         """控制面：网页发出的命令一律走 `MessageBus` 投到 workflow 邮箱（和 CLI 同一条路径）。"""
-        if not getattr(self.server, "enable_control", False):
-            self._json(
-                403,
-                {
-                    "ok": False,
-                    "error": {
-                        "code": "forbidden",
-                        "message": "控制面没开：起服务时加 --enable-control 才能发命令。",
-                    },
-                },
-            )
-            return
         try:
+            # 先把请求体读完（哪怕要拒收）：HTTP/1.1 keep-alive 下留着没读的 body，
+            # 下一次复用这条连接就会被对端 RST，表现成偶发的 ConnectionAborted。
             length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0 or length > 1_000_000:
-                raise HttpError(400, "请求体缺失或过大")
-            body = json.loads(self.rfile.read(length).decode("utf-8-sig"))
+            if length < 0 or length > 1_000_000:
+                self.close_connection = True
+                raise HttpError(400, "请求体过大")
+            raw = self.rfile.read(length) if length else b""
+            if not getattr(self.server, "enable_control", False):
+                self._json(
+                    403,
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "forbidden",
+                            "message": "控制面没开：起服务时加 --enable-control 才能发命令。",
+                        },
+                    },
+                )
+                return
+            if not raw:
+                raise HttpError(400, "请求体缺失")
+            body = json.loads(raw.decode("utf-8-sig"))
             if not isinstance(body, dict):
                 raise HttpError(400, "请求体必须是 JSON 对象")
             if body.get("confirm") is not True:

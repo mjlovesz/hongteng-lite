@@ -465,6 +465,8 @@ def experiment_rows(state: dict[str, Any]) -> list[dict[str, Any]]:
                 "failure_tags": list(exp.get("failure_tags") or []),
                 "compare_reasons": compare.get("reasons") or [],
                 "threshold_qps_per_card": compare.get("threshold_qps_per_card"),
+                # 实验卡（账本里存着 SE 出的那张卡；`card_file` 指向 cycles/round_N/cards/*.md 原文）
+                "card_data": exp.get("card") if isinstance(exp.get("card"), dict) else {},
             }
         )
     rows.sort(key=lambda item: (item["round"] or 0, item["exp_id"]))

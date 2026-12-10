@@ -748,16 +748,14 @@ class LiveRefreshTests(unittest.TestCase):
             waits=view.wait_rows(state),
             waiting=view.waiting_summary(state),
             experiments=view.experiment_rows(state),
-            groups=view.incident_groups(state, INCIDENTS),
-            streaks={"eval": 2},
+            exp_selected=None,
             url=lambda key: f"/r/{RUN_ID}/{key}",
         )
         experiments_html = pages.frag_experiments(ctx)
-        self.assertIn('data-key="exp:exp0"', experiments_html)
-        incidents_html = pages.frag_incidents(ctx)
-        self.assertIn('data-key="streaks"', incidents_html)
-        waits_html = pages.frag_waits(ctx)
-        self.assertIn("waits", waits_html)  # 等待表本身不带折叠块，刷新它不会收起别的详情
+        # 表格行可点：整行 data-href + 行内链接（无 JS 也能跳）
+        self.assertIn(f'data-href="/r/{RUN_ID}/experiments?exp=exp0"', experiments_html)
+        self.assertIn("点任意一行", experiments_html)
+        self.assertNotIn("data-key=\"exp:", experiments_html)  # 旧的一排折叠卡已经去掉
 
     def test_static_js_preserves_open_state(self) -> None:
         source = (UI_DIR / "static" / "app.js").read_text(encoding="utf-8")
@@ -869,6 +867,35 @@ class ControlPlaneTests(unittest.TestCase):
                 "exp_ids": ["expdoc-exec-1", "expdoc-opt-1"],
             }
         }
+        # 一台实验（带实验卡）：实验页的详情与卡片靠它
+        stored["experiments"] = {
+            "exp0": {
+                "exp_id": "exp0",
+                "round": 0,
+                "kind": "cards",
+                "title": "静态内核",
+                "status": "succeeded",
+                "step": "done",
+                "cards": 2,
+                "allocation": {"alloc_id": "alloc-1", "card_count": 2},
+                "endpoint": "http://127.0.0.1:31000",
+                "decision": "ADOPT",
+                "verdict": "PASS",
+                "final_record": _record([(1, 0.05, 900.0, 15.0)]),
+                "card": {
+                    "title": "静态内核 / 超级内核",
+                    "rationale": "设备侧内核融合层从未动过",
+                    "expected_gain": "TPOT −3~8%",
+                    "may_affect_accuracy": False,
+                    "cards": 2,
+                    "baseline_exp_id": "exp0",
+                    "branch_from": "main",
+                },
+                "exp_dir": str(cls.workdir / "exp0_20261210_kernel"),
+                "profiles": {"single": {}},
+            }
+        }
+        (cls.workdir / "exp0_20261210_kernel").mkdir(exist_ok=True)
         state_path.write_text(json.dumps(stored, ensure_ascii=False), encoding="utf-8")
         # 空注册表：命令只落盘、不触发任何 worker（测试不启动子进程）
         cls.handlers = cls.workdir / "handlers-empty.json"
@@ -1024,6 +1051,17 @@ class ControlPlaneTests(unittest.TestCase):
             self.get(base, f"/api/run/{self.run_id}/report?doc=contract.yaml")
         self.assertEqual(404, missing.exception.code)
 
+    def test_experiment_detail_opens_below_the_table(self) -> None:
+        base = self.read_only.server_address[1]
+        page = self.get(base, f"/r/{self.run_id}/experiments")
+        self.assertIn('id="frag-experiment-detail"', page)
+        self.assertIn("详情 · exp0", page)
+        self.assertIn("静态内核", page)          # 标题进表
+        self.assertIn("实验卡", page)            # 详情里有卡
+        self.assertIn('class="selected"', page)  # 当前选中的行
+        detail = self.get(base, f"/r/{self.run_id}/frag/experiment-detail?exp=exp0")
+        self.assertIn("设备侧内核融合层从未动过", detail)
+
 
 def _record(points: list[tuple[int, float, float, float]]) -> dict:
     """造一份"最终测试记录"：每个并发点 (c, qps/卡, ttft p50, tpot p50)。"""
@@ -1124,6 +1162,7 @@ class DashboardTests(unittest.TestCase):
             waits=view.wait_rows(self._state()),
             track=view.stage_track(self._state(), [], view.wait_rows(self._state())),
             experiments=view.experiment_rows(self._state()),
+            exp_selected=view.experiment_rows(self._state())[0],
             unacked_incidents=0,
             state_size=view.state_size(self._state()),
             groups=view.incident_groups(self._state(), []),

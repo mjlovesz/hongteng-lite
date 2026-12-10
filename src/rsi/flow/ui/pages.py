@@ -608,39 +608,53 @@ def _streaks_block(ctx: Any) -> str:
 
 
 def frag_experiments(ctx: Any) -> str:
+    """一行一台实验的表格。**点一行，详情在下方的单块详情里展开**（`?exp=<id>`），
+    不再给每台实验各挂一个折叠卡——那样一页 16 个折叠块，找东西比看表还慢。"""
     if ctx.state is None:
         return ""
     rows = ctx.experiments
     if not rows:
         return '<p class="muted">还没有实验（基线实验在 BASELINE 阶段由 workflow 分配 exp0）。</p>'
+    selected = ctx.exp_selected
+    selected_id = selected["exp_id"] if selected else ""
     rendered = []
     for item in rows:
-        qps = item["best_qps"]
-        ttft = item["best_ttft"]
-        tpot = item["best_tpot"]
+        href = esc(f'{ctx.url("experiments")}?exp={item["exp_id"]}')
+        title = esc(item["title"] or "—")
         rendered.append(
             [
-                f'<span class="mono">{esc(item["exp_id"])}</span>{_exp_flags(item)}',
+                f'<a href="{href}" class="purpose">{esc(item["exp_id"])}</a>{_exp_flags(item)}',
                 f'<span class="num">{esc(item["round"])}</span>',
                 badge(item["kind"] or "—", "dim"),
-                f'{esc(item["step_label"])}<div class="note">{esc(item["step"] or "")}</div>',
+                f'<a href="{href}">{title}</a>',
                 f'<span class="num">{esc(item["card_count"] if item["card_count"] is not None else "—")}</span>',
-                f'<span class="num">{_fmt_num(qps, 4)}</span>',
-                f'<span class="num">{_fmt_num(ttft, 0)}</span>',
-                f'<span class="num">{_fmt_num(tpot, 1)}</span>',
+                f'<span class="num">{_fmt_num(item["best_qps"], 4)}</span>',
+                f'<span class="num">{_fmt_num(item["best_ttft"], 0)}</span>',
+                f'<span class="num">{_fmt_num(item["best_tpot"], 1)}</span>',
                 f'<span class="num">{esc(item["best_concurrency"] if item["best_concurrency"] is not None else "—")}</span>',
                 _tag_for(item),
                 esc(item["baseline_exp_id"] or "—"),
             ]
         )
-    body = table(
-        ["实验", "轮", "类型", "步骤", "卡", "QPS/卡", "TTFT ms", "TPOT ms", "c", "判定", "对比基线"],
-        rendered,
-        cls="experiments",
-        num_cols=(1, 4, 5, 6, 7, 8),
+    head = "".join(f"<th>{esc(item)}</th>" for item in ("实验", "轮", "类型", "标题", "卡", "QPS/卡"))
+    mark = {"qps": 5, "ttft": 6, "tpot": 7, "c": 8}
+
+    numeric = set(mark.values())
+    headers = ["实验", "轮", "类型", "标题", "卡", "QPS/卡", "TTFT ms", "TPOT ms", "c", "判定", "对比基线"]
+    th = "".join(
+        f'<th class="num">{esc(item)}</th>' if index in numeric else f"<th>{esc(item)}</th>"
+        for index, item in enumerate(headers)
     )
-    extra = "".join(_experiment_details(item) for item in rows)
-    return body + extra
+    body_html = []
+    for item, cells in zip(rows, rendered):
+        klass = ' class="selected"' if item["exp_id"] == selected_id else ""
+        data = f' data-href="{esc(ctx.url("experiments"))}?exp={esc(item["exp_id"])}"'
+        body_html.append(f"<tr{klass}{data}>" + "".join(f"<td>{cell}</td>" for cell in cells) + "</tr>")
+    return (
+        f'<div class="tbl"><table class="experiments"><thead><tr>{th}</tr></thead>'
+        f'<tbody>{"".join(body_html)}</tbody></table></div>'
+        '<p class="small muted">点任意一行，详情在下面展开（也可以直接点实验号或标题）。</p>'
+    )
 
 
 def _fmt_num(value: Any, digits: int) -> str:
@@ -653,28 +667,108 @@ def _concurrencies_text(value: Any) -> str:
     return str(value) if value not in (None, "") else "—"
 
 
-def _experiment_details(item: dict[str, Any]) -> str:
-    body = [
-        kv(
-            [
-                ("标题", esc(item["title"] or "—")),
-                ("实验目录", path_cell(item["exp_dir"])),
-                ("endpoint", mono(item["endpoint"])),
-                ("分卡", f'{esc(item["alloc_id"] or "—")} · {esc(item["card_count"] if item["card_count"] is not None else "—")} 张'),
-                ("prof", esc(" / ".join(item["profiles"]) or "—")),
-                ("阈值 qps/卡", esc(item["threshold_qps_per_card"] if item["threshold_qps_per_card"] is not None else "—")),
-                ("compare 理由", esc("；".join(str(reason) for reason in item["compare_reasons"]) or "—")),
-                ("引用经验", esc(" / ".join(item["cited"]) or "—")),
-                ("踩坑 tag", esc(" / ".join(item["failure_tags"]) or "—")),
-                ("error", esc(item["error"] or "—")),
-                ("abort_reason", esc(item["abort_reason"] or "—")),
-                ("final_status", esc(item["final_status"] or "—")),
-            ]
-        )
+def _experiment_detail(ctx: Any) -> str:
+    """选中实验的详情（一页只有这一块）：账本字段 + 实验卡 + 目录清单 + 相关文档链接。"""
+    row = ctx.exp_selected
+    if row is None:
+        return ""
+    card = ctx.exp_card(row)
+    flags = _exp_flags(row)
+    left = kv(
+        [
+            ("标题", esc(row["title"] or "—")),
+            ("状态", f'{esc(row["step_label"])} · {esc(row["status"] or "—")}'),
+            ("轮次 / 类型", f'{esc(row["round"])} · {esc(row["kind"] or "—")}'),
+            ("实验目录", path_cell(row["exp_dir"])),
+            ("endpoint", mono(row["endpoint"])),
+            ("分卡", f'{esc(row["alloc_id"] or "—")} · {esc(row["card_count"] if row["card_count"] is not None else "—")} 张'),
+            ("并发点", esc(_concurrencies_text(row["concurrencies"]))),
+            ("prof", esc(" / ".join(row["profiles"]) or "—")),
+            ("对比基线", esc(row["baseline_exp_id"] or "—")),
+            ("阈值 qps/卡", esc(row["threshold_qps_per_card"] if row["threshold_qps_per_card"] is not None else "—")),
+            ("compare 理由", esc("；".join(str(reason) for reason in row["compare_reasons"]) or "—")),
+            ("引用经验", esc(" / ".join(row["cited"]) or "—")),
+            ("踩坑 tag", esc(" / ".join(row["failure_tags"]) or "—")),
+            ("final_status", esc(row["final_status"] or "—")),
+            ("error", esc(row["error"] or "—")),
+            ("abort_reason", esc(row["abort_reason"] or "—")),
+        ]
+    )
+    metric = (
+        '<div class="kpis" style="margin:0 0 12px">'
+        f'<div class="kpi"><div class="k">QPS/卡（最好并发点）</div><div class="v">{_fmt_num(row["best_qps"], 4)}'
+        f'<span class="u">c={esc(row["best_concurrency"] if row["best_concurrency"] is not None else "—")}</span></div></div>'
+        f'<div class="kpi"><div class="k">TTFT P50</div><div class="v">{_fmt_num(row["best_ttft"], 1)}<span class="u">ms</span></div></div>'
+        f'<div class="kpi"><div class="k">TPOT P50</div><div class="v">{_fmt_num(row["best_tpot"], 2)}<span class="u">ms</span></div></div>'
+        f'<div class="kpi"><div class="k">判定</div><div class="v" style="font-size:15px">'
+        f'{_tag_for(row)}</div><div class="s"><span>verdict {esc(row["verdict"] or "—")} · decision {esc(row["decision"] or "—")}</span></div></div>'
+        "</div>"
+    )
+    return (
+        '<div class="card" id="exp-detail"><div class="card-head">'
+        f'<div class="card-title"><span class="dot"></span>详情 · {esc(row["exp_id"])} {flags}</div>'
+        '<div class="card-sub">账本字段原样转述；指标归 eval / compare</div></div>'
+        f'<div class="card-body">{metric}<div class="two"><div>{left}</div><div>{_experiment_card_block(ctx, card)}</div></div>'
+        f"{_experiment_docs_block(ctx, row)}</div></div>"
+    )
+
+
+def _experiment_card_block(ctx: Any, card: dict[str, Any]) -> str:
+    """实验卡：结构化字段（账本里 SE 出的卡）+ 卡原文（md 渲染，可折叠）。"""
+    if not card.get("title") and not card.get("original"):
+        return '<p class="muted small">这台实验没有实验卡（基线或 SE 未给卡）。</p>'
+    accuracy = card.get("may_affect_accuracy")
+    pairs = [
+        ("卡标题", esc(card.get("title") or "—")),
+        ("预期收益", esc(card.get("expected_gain") or "—")),
+        ("影响精度", "是" if accuracy else ("否" if accuracy is not None else "—")),
+        ("卡数", esc(card.get("cards") if card.get("cards") is not None else "—")),
+        ("基线 / 分支", esc(f'{card.get("baseline_exp_id") or "—"} · 从 {card.get("branch_from") or "—"} 拉分支')),
     ]
-    if item.get("concurrencies") or item.get("error"):
-        body.append('<p class="small muted">指标数字归 <code>eval</code> / <code>compare</code>，观察台只转述账本里的字段。</p>')
-    return details(f'{item["exp_id"]} · {item["title"] or ""}', "".join(body), key=f"exp:{item['exp_id']}")
+    body = [kv(pairs)]
+    if card.get("rationale"):
+        body.append(f'<p class="small muted">依据（原样）：</p><blockquote><p class="small">{esc(card["rationale"])}</p></blockquote>')
+    original = card.get("original")
+    if original:
+        body.append(
+            details(
+                "实验卡原文（markdown 渲染）",
+                f'<p class="small muted">{esc(original["rel"])} · <a href="{esc(original["url"])}" target="_blank" rel="noopener">原文</a></p>'
+                f'<div class="doc">{original["html"]}</div>',
+                key=f"card:{original['rel']}",
+                open_=True,
+            )
+        )
+    elif card.get("card_file"):
+        body.append(f'<p class="small muted">卡原文：<code>{esc(card["card_file"])}</code>（不在文档白名单里，只给路径）</p>')
+    return f'<h2 class="plain">实验卡</h2>{"".join(body)}'
+
+
+def _experiment_docs_block(ctx: Any, row: dict[str, Any]) -> str:
+    """这台实验的产物目录（一层）+ 相关文档（RESULT.md 等，只要在文档白名单里）。"""
+    entries = ctx.exp_entries(row)
+    names = "、".join(
+        f'{esc(item["name"])}{"/" if item["dir"] else ""}' for item in entries
+    ) or "（目录不存在或为空）"
+    links = []
+    exp_dir_name = str(row.get("exp_dir") or "").replace("\\", "/").rstrip("/").split("/")[-1]
+    for doc in ctx.reports:
+        if doc["kind"] == "result" and exp_dir_name and doc["rel"].startswith(f"{exp_dir_name}/"):
+            links.append(
+                f'<a href="{esc(ctx.url("reports"))}?doc={esc(doc["id"])}">{esc(doc["title"])}</a>'
+            )
+    link_html = " · ".join(links) if links else '<span class="muted">没有 RESULT.md</span>'
+    return (
+        '<h2 class="plain" style="margin-top:14px">产物与文档</h2>'
+        f'<p class="small">目录：<code>{esc(row["exp_dir"] or "—")}</code></p>'
+        f'<p class="small muted">里面有什么：{names}</p>'
+        f'<p class="small">文档：{link_html}</p>'
+    )
+
+
+def frag_experiment_detail(ctx: Any) -> str:
+    """实验页下方的详情块（SSE 里跟着 `experiments` 一起刷）。"""
+    return _experiment_detail(ctx)
 
 
 def _artifacts_block(ctx: Any) -> str:
@@ -699,6 +793,7 @@ def experiments_page(ctx: Any) -> str:
         return _state_error_page(ctx)
     body = [
         f'<div id="frag-experiments" data-frag="experiments">{frag_experiments(ctx)}</div>',
+        f'<div id="frag-experiment-detail" data-frag="experiment-detail">{_experiment_detail(ctx)}</div>',
         callout(
             "这些数字从哪来",
             "<p class=\"small\">`verdict` / `decision` 是 <code>compare</code> 模块给的，"

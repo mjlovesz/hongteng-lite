@@ -63,6 +63,8 @@
 
   function schedule(topic) {
     pending[topic] = true;
+    // 实验详情跟着实验表一起刷（它不在同一个片段里）
+    if (topic === "experiments") pending["experiment-detail"] = true;
     if (timer) return;
     timer = setTimeout(function () {
       timer = null;
@@ -121,6 +123,14 @@
     copyText(text)
       .then(function () { toast("已拷贝 " + text.length + " 字", true); })
       .catch(function (error) { toast("拷贝失败：" + error + "（可以用旁边的「纯文本」链接）", false); });
+  });
+
+  // 表格行可点：`tr[data-href]` 整行跳转（键盘/无 JS 时用行内的链接）
+  document.addEventListener("click", function (event) {
+    var row = event.target.closest("tr[data-href]");
+    if (!row) return;
+    if (event.target.closest("a,button,select,input")) return;
+    window.location.href = row.getAttribute("data-href");
   });
 
   // 用户自己展开/收起也要记住（toggle 不冒泡，用捕获）
