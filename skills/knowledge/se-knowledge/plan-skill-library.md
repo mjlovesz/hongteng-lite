@@ -408,6 +408,7 @@ status             # verified/hypothesis/refuted
 **expect**：带宽/显存下降，算子时间下降；精度必须过门禁。
 
 **boundary**：量化改变数值分布，属 `controlled_loss`/`distribution_change`；NZ 布局对小 shape 可能无收益；量化收益不能抵消精度回退。
+**换权重是合法的**：量化必然要改权重，契约 `allow_lossy = true` 就等于允许服务量化后的 checkpoint；`environment.weights` 只是基线的权重入口，不是锁。卡片正文写清产物 `path` 与 `sha256`，并按「这张卡要不要验精度」把 `may_affect_accuracy` 写成 true。代价在于可比性：量化产物属于 comparability fingerprint 的一部分，**不能拿它和原始权重基线直接比**，要么另开 baseline lineage，要么在同 lineage 内比。
 
 **equivalence**：`controlled_loss` 或 `distribution_change`，必须人审。
 

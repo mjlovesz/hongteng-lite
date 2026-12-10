@@ -18,6 +18,7 @@ loads: rsi-experiment-layout, rsi-module-interfaces, rsi-messaging
 ## 步骤
 
 1. **写 `RESULT.md`**（`<exp_dir>/RESULT.md`）：口径（卡、端口、与基线拓扑差异、场景、约束）、分支与提交、启动脚本说明、调试过程关键数据、最终测试各并发点统计（抄 `final_record`）、判定（抄 `compare` 的 `verdict` / `decision` / `reasons`，基线没有就比较段留空）、prof 路径（抄 `profiles`）、结论、作废修正项、遗留项。
+   - 卡片要求换用了别的权重（量化产物）时，**把产物的 `path` 与 `sha256` 写进 RESULT.md**（有量化方案/粒度也写），并注明这一实验属于哪条 baseline lineage——量化产物不可与原始权重基线直接比。
    - `aborted = true`：写明中止原因（`abort_reason`）、停在哪一步、已经拿到的数据和代码在哪。
 2. **提交经验**（`experience.submit`）：
    - 实验：`kind = "optimization"`（这个优化点有没有效、为什么、适用条件）+ 有收获时 `kind = "execution"`（环境/命令/排障）；都带 `exp_id` 与 `cycle = round`；

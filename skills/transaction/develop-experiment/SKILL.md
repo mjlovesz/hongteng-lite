@@ -19,6 +19,7 @@ loads: rsi-se-knowledge, rsi-experiment-layout, rsi-module-interfaces, rsi-messa
 
 1. **加载经验**：`experience.list`（调优类 + 执行类），看这张卡的优化点历史上有没有踩过坑。默认含未评条目：带 `unreviewed: true` 的**先验证再用，不当结论**。
 2. **读卡片**：`card.card_file` 里的改动范围、验证口径、回滚方案；确认契约 `optimization` 的边界（允许的优化面、是否允许有损/投机解码、禁项）。
+   - 卡片要求换用别的权重（量化产物，正文里给了 `path`）时，**这是被允许的改动**（契约 `allow_lossy = true` 管的就是它，`environment.weights` 不是锁）：照卡片给的路径起服务，不要改成契约里那条路径，也不要覆盖/改写原始权重目录。
 3. **开发**：在 `worktree` 的 `branch` 上改代码 / 配置 / 启动脚本；改动范围超出卡片时按卡片写的回滚方案处理，不要顺手改无关的东西。
 4. **起服务调试**：用 `allocation.cards` / `allocation.ports` 改 `<exp_dir>/cmd/` 启动脚本并启动，日志落 `<exp_dir>/log/`；反复发 `eval.perf`（显式传 `endpoint`、`concurrency`、`isl/osl/apc`、`dataset`、`exp_dir`、`device_count`）看效果、改代码、重启。
 5. **提交**：分支上提交全部改动，并在评估前把服务重启到干净状态（最终测试会在你回报后马上开始）。
