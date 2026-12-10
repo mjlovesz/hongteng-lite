@@ -196,6 +196,7 @@ analysis_summary    # 看到了什么、为什么排除、为什么选这个
 - 至少写两个 `alternatives`，例如“host-bound”“带宽不足”“重叠不足”；
 - 每个 `ruled_out` 必须给证据，不能只写“感觉不是”；
 - `confidence=low` 时，plan 前必须走 probe（microbench/ablation），不能直接改引擎。
+- probe 要做成**判别性小实验**：一次只动一个变量、代价最小、判读标准动手前就写死（“落在哪一侧 = 哪条 `alternatives` 成立”）；“有哪些判别性小实验”要随诊断结论交到 `plan-round`，由它写进实验卡的「实验内容」，`develop-experiment` 先做判别再上完整改动。
 
 ## 8. 诊断反模式
 

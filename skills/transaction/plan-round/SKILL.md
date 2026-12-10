@@ -1,6 +1,6 @@
 ---
 name: rsi-plan-round
-description: 事务技能——分析与出卡（operation = plan_round）。加载 SE 知识库与两份必读正文（诊断方法、Plan 技能库），按 6 步分析模型/prof/host→device，产出分析报告与一轮实验卡（默认 5 张，卡数之和须超过资源池总卡数），完成后实例不关闭。
+description: 事务技能——分析与出卡（operation = plan_round）。加载 SE 知识库与两份必读正文（诊断方法、Plan 技能库），按 6 步分析模型/prof/host→device，产出分析报告与一轮实验卡（默认 5 张，卡数之和须超过资源池总卡数），完成后实例不关闭；诊断里有判别性小实验的，必须在卡片的「实验内容」里写清楚。
 loads: rsi-se-knowledge, rsi-module-interfaces, rsi-messaging, rsi-overview
 ---
 
@@ -22,7 +22,7 @@ loads: rsi-se-knowledge, rsi-module-interfaces, rsi-messaging, rsi-overview
 2. **模型 prof 分析**（诊断，按 `diagnosis-method.md`：先场景确认与计数对账）：`current_main.exp_dir` 的 `RESULT.md`、各并发指标、`single` 与 `multi` 的 `prof/`、`hostprof/`、`parse/`，定位主要耗时占比与并发变化规律。第 2 轮起只做增量。
 3. **host → device 全链路算子分析**：调度层（排队、batching、KV Cache、Prefix Cache、Prefill/Decode 干扰）→ host 侧（框架开销、CPU 调度、launch 气泡、同步）→ 通信与并行层（TP/DP/EP/PD、集合通信重叠）→ device 算子层（GEMM / Attention / MoE / Norm / Sampling 是算力还是访存瓶颈、离上限多远）。按 `diagnosis-method.md` 收尾，生成 `Signature` 和 `Diagnosis`（至少两个备选解释、逐个给排除证据、置信度）；诊断只回答"哪里慢、为什么慢、有多确定"，到这一步不提优化点。
 4. **提优化点**：拿上一步的 `Signature` / `Diagnosis` 对照 `plan-skill-library.md` 各卡的 `when`，命中的是候选；再严格在契约 `optimization`（`allowed_surfaces`、`allow_lossy`、`allow_spec_decode`、`forbidden`）与精度红线内，结合知识库与历史经验，提出有数据证据、具体可落地的优化点。**`allow_lossy = true` 就包含"可以换用量化后的权重资产"**——量化卡（OPT-15 等）此时是合法候选，不要在"权重不能变"上自我设限；`allow_lossy = false` 时换权重的卡不许出。
-5. **排序**：代价小、收益大优先；结合 `history` 排除已证伪的方向。
+5. **排序**：代价小、收益大优先；结合 `history` 排除已证伪的方向。**判别性小实验（probe / ablation）排在前面**——它代价最小，而且能把 `Diagnosis.alternatives` 分开；`confidence = low` 或某条候选还压在未判别的假设上时，先排判别，再排那种"压在假设上"的大改动。
 6. **产出报告与实验卡**：
    - 分析报告 `<output_dir>/analysis_report.md`：基准快照与差距、结构分析（增量点）、prof 分析、`Signature` 与 `Diagnosis`（含备选解释与排除证据）、瓶颈拆解、候选清单与代价-收益排序；
    - 实验卡：**数量必须正好等于 `experiments_per_round`**，按优先级排序，**所有卡 `cards` 之和必须大于资源池总卡数**（`pool.capacity`；不确定时发 `resource.status` 查）；每张卡正文写到 `<output_dir>/cards/`，JSON 用 `card_file` 指向。
@@ -36,7 +36,23 @@ loads: rsi-se-knowledge, rsi-module-interfaces, rsi-messaging, rsi-overview
 | `may_affect_accuracy` | 是 | **精度要不要验证由这张卡规定**：为 `true` 时最终测试必须带精度。量化、换用量化后权重（`allow_lossy = true`）的卡应当写 `true` |
 | `baseline_exp_id` | 否 | 缺省为当前 main 对应的实验 |
 | `branch_from` | 否 | 分支起点：`main`（默认）或被舍弃特性的标签/分支 |
-| `card_file` | 建议 | 卡片正文：改动范围、验证口径、回滚方案；换用量化权重的卡在正文里写清产物 `path` 与 `sha256` |
+| `card_file` | 建议 | 卡片正文：**实验内容（含判别性小实验）**、改动范围、验证口径、回滚方案；换用量化权重的卡在正文里写清产物 `path` 与 `sha256` |
+
+**卡片正文（`card_file` 指向的 markdown）建议按这个顺序写**：
+
+1. **实验内容**——这张卡到底做什么，一句话说清；改动点、涉及文件/配置、要不要重启服务。
+2. **判别性小实验**（有就必写，没有就写"无"）——诊断里存在互相竞争、还没能靠证据分开的解释，或一张卡要叠几处改动时，**必须在这里写清**，让开发实验的人先判别再投入：
+   - 判别哪两条 `alternatives`（写清"证实 A 则走…，证实 B 则走…"）；
+   - 最小操作：动哪个开关/哪一次配置改动/哪一处临时注入，**单变量**；
+   - 测哪 1–2 个并发点、看哪几个指标；
+   - **判读标准**：数值落在哪一侧对应哪条结论（事先写清阈值，别事后解释）；
+   - 预计代价：多久、要不要额外卡；
+   - 判别完之后这张卡还做什么（证实→继续做正式改动；证伪→按回滚方案放弃或转哪条路）。
+3. **改动范围**——允许改什么、不许碰什么（对齐契约 `optimization` 的边界）。
+4. **验证口径**——怎么算这张卡成功（并发点、约束、精度要求、跟谁比）。
+5. **回滚方案**——改坏了/没效果怎么退回去。
+
+判别性小实验一般写在对应卡的正文里先做，**不单独占掉 `experiments_per_round` 的卡额**；只有当判别本身有独立价值（要换分支、要占一台机、结论会影响后面好几张卡）时才单独成卡，并在 `rationale` 里说明为什么单独占一张。
 
 ## 回报（不关闭实例）
 

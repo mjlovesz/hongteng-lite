@@ -24,7 +24,7 @@ loads: rsi-se-knowledge, rsi-module-interfaces, rsi-messaging, rsi-overview
    - 能解决 → 把它们合到一个分支，安排**一次**特性合并实验（`merge_experiment`）实测整体收益，再决定怎么合入；
    - 不能解决 → 取舍：只合入一部分，其余保留分支。
    - 被舍弃的特性只要有后续思路，仍可用下一轮卡片的 `branch_from` 指向它继续做，效果好再回来走冲突处理。
-4. **下一轮卡片**：`next_cards` **正好 `experiments_per_round` 张**，规则同“分析与出卡”（先用 `diagnosis-method.md` 对本轮产出的 prof 做增量诊断，再用 `plan-skill-library.md` 选候选；排序、卡数之和大于总卡数、正文落盘、`baseline_exp_id` 缺省为当前 main）。确实没有可做的实验就返回空列表 `[]`（流程会结束），不要用无意义卡片凑数。
+4. **下一轮卡片**：`next_cards` **正好 `experiments_per_round` 张**，规则同“分析与出卡”（先用 `diagnosis-method.md` 对本轮产出的 prof 做增量诊断，再用 `plan-skill-library.md` 选候选；排序、卡数之和大于总卡数、正文落盘、`baseline_exp_id` 缺省为当前 main）。**卡片正文按同样的结构写**：实验内容 → 判别性小实验（有就必写，没有写“无”）→ 改动范围 → 验证口径 → 回滚方案；`confidence = low` 或候选还压在未判别的 `alternatives` 上时，判别性小实验要排在前面并写清判读标准。确实没有可做的实验就返回空列表 `[]`（流程会结束），不要用无意义卡片凑数。
 5. **更新分析报告**（可选）：本轮哪些成立、哪些被证伪、main 现状，增量写进 `analysis_report.md`。
 
 ## 回报（不关闭实例）
