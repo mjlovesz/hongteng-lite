@@ -26,7 +26,7 @@ from types import SimpleNamespace
 
 from rsi.flow import phases, steps
 from rsi.flow.engine import FlowEngine, workspace_roots
-from rsi.flow.ui import charts, facts, graph, mdlite, pages, server, view
+from rsi.flow.ui import charts, facts, graph, mdlite, pages, server, snapshot, view
 from rsi.mailbox import FileMailbox
 
 UI_DIR = Path(__file__).resolve().parents[1] / "src" / "rsi" / "flow" / "ui"
@@ -750,6 +750,8 @@ class LiveRefreshTests(unittest.TestCase):
             experiments=view.experiment_rows(state),
             exp_selected=None,
             url=lambda key: f"/r/{RUN_ID}/{key}",
+            exp_link=lambda exp_id: f"/r/{RUN_ID}/experiments?exp={exp_id}",
+            doc_link=lambda doc: f"/r/{RUN_ID}/reports?doc={doc['id']}",
         )
         experiments_html = pages.frag_experiments(ctx)
         # 表格行可点：整行 data-href + 行内链接（无 JS 也能跳）
@@ -1228,6 +1230,8 @@ class DashboardTests(unittest.TestCase):
             artifacts=[],
             workspace=SimpleNamespace(root=Path("C:/demo")),
             url=lambda key: f"/r/{RUN_ID}/{key}",
+            exp_link=lambda exp_id: f"/r/{RUN_ID}/experiments?exp={exp_id}",
+            doc_link=lambda doc: f"/r/{RUN_ID}/reports?doc={doc['id']}",
             runs=[],
             chain=lambda limit=300: [],
         )
@@ -1347,6 +1351,88 @@ class ReportTests(unittest.TestCase):
             self.assertIn("graph kernel", card["title"])
 
 
+class SnapshotTests(unittest.TestCase):
+    """静态快照：一个 web 目录 + index.html，链接全是相对文件（可以 file:// 直接打开）。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.workdir = Path(cls._tmp.name)
+        runs_root, mailbox_root = workspace_roots(cls.workdir)
+        runs_root.mkdir(parents=True, exist_ok=True)
+        mailbox_root.mkdir(parents=True, exist_ok=True)
+        engine = FlowEngine(runs_root=runs_root)
+        state, outbound = engine.create_and_start(workdir=str(cls.workdir), run_id=RUN_ID + "-snap")
+        cls.run_id = state["run_id"]
+        FileMailbox(mailbox_root).send(outbound[0])
+        build_experience_tree(cls.workdir)
+        build_reports_tree(cls.workdir)
+        state_path = runs_root / cls.run_id / "state.json"
+        stored = json.loads(state_path.read_text(encoding="utf-8"))
+        stored["experiments"] = {
+            "exp0": {
+                "exp_id": "exp0", "round": 0, "kind": "cards", "title": "静态内核",
+                "status": "succeeded", "step": "done", "decision": "ADOPT", "verdict": "PASS",
+                "final_record": _record([(1, 0.05, 900.0, 15.0)]),
+                "card": {"title": "静态内核 / 超级内核", "rationale": "设备侧内核融合层从未动过"},
+                "exp_dir": str(cls.workdir / "exp0_dir"),
+            }
+        }
+        (cls.workdir / "exp0_dir").mkdir(exist_ok=True)
+        state_path.write_text(json.dumps(stored, ensure_ascii=False), encoding="utf-8")
+        cls.workspace = facts.Workspace.open(cls.workdir)
+        cls.out = cls.workdir / "web"
+        cls.result = snapshot.write_snapshot(cls.workspace, cls.run_id, cls.out)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def test_index_and_css_exist(self) -> None:
+        index = self.out / "index.html"
+        self.assertTrue(index.exists())
+        self.assertTrue((self.out / "style.css").exists())
+        html = index.read_text(encoding="utf-8")
+        self.assertIn('href="style.css"', html)
+        self.assertIn("调优驾驶舱", html)
+
+    def test_links_are_relative_only(self) -> None:
+        """快照里不许留任何要靠端口的链接（`/r/...`、`/api/...`、`/static/...`）。"""
+        bad: list[str] = []
+        for path in self.out.glob("*.html"):
+            text = path.read_text(encoding="utf-8")
+            for token in ('href="/r/', 'src="/static/', "/api/run/"):
+                if token in text:
+                    bad.append(f"{path.name}: {token}")
+        self.assertEqual([], bad)
+        html = (self.out / "index.html").read_text(encoding="utf-8")
+        for token in ('href="contract.html"', 'href="experiments.html"', 'href="reports.html"'):
+            self.assertIn(token, html)
+
+    def test_no_sse_script_and_marked_as_snapshot(self) -> None:
+        html = (self.out / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("<script src=", html)
+        self.assertNotIn('id="live"', html)
+        self.assertIn("快照", html)
+
+    def test_per_exp_and_per_doc_pages(self) -> None:
+        self.assertTrue(list(self.out.glob("experiments--*.html")))
+        docs = list(self.out.glob("reports--*.html"))
+        self.assertTrue(docs)
+        exp_page = (self.out / "experiments--exp0.html").read_text(encoding="utf-8")
+        self.assertIn("详情 · exp0", exp_page)
+        doc_page = next(path for path in docs if "analysis_report" in path.name)
+        self.assertIn("复盘报告", doc_page.read_text(encoding="utf-8"))
+
+    def test_raw_files_written(self) -> None:
+        raw = self.out / "raw"
+        self.assertTrue((raw / "state.json").exists())
+        self.assertTrue(list(raw.glob("report--*.txt")))
+        self.assertTrue(list(raw.glob("experience--*.md")))
+        self.assertIn("结论：", next(raw.glob("experience--*.md")).read_text(encoding="utf-8"))
+        self.assertGreater(self.result["pages"], 12)
+
+
 class ReadOnlyTests(unittest.TestCase):
     FORBIDDEN_NAMES = {"atomic_write", "FlowEngine", "FileMailbox", "MessageBus", "handler_worker"}
     FORBIDDEN_TARGETS = {
@@ -1379,10 +1465,10 @@ class ReadOnlyTests(unittest.TestCase):
 
     def test_ui_package_has_no_write_paths(self) -> None:
         problems: list[str] = []
-        # `control.py` 是唯一允许发消息的地方（它经 MessageBus 投 COMMAND，本身也不写文件）；
-        # 其余模块必须连"发消息的入口"都不 import。
+        # `control.py` 是唯一允许发消息的地方；`snapshot.py` 是唯一允许写文件的地方
+        # （只往快照输出目录写，绝不碰 .rsi/）——这两处单独看，其余模块必须干净。
         for path in sorted(UI_DIR.glob("*.py")):
-            if path.name == "control.py":
+            if path.name in ("control.py", "snapshot.py"):
                 continue
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             for node in ast.walk(tree):
@@ -1414,6 +1500,11 @@ class ReadOnlyTests(unittest.TestCase):
         self.assertIn("MessageBus(", control_source)
         self.assertIn("ALLOWED", control_source)
         self.assertNotIn("atomic_write", control_source)  # 它只投消息，不写文件
+        # 快照会写文件，但只能写输出目录：里面不许出现 .rsi 或账本/邮箱路径
+        snapshot_source = (UI_DIR / "snapshot.py").read_text(encoding="utf-8")
+        self.assertIn("write_snapshot", snapshot_source)
+        for forbidden in (".rsi", "mailbox_root", "read_cursor", "inbox.jsonl"):
+            self.assertNotIn(forbidden, snapshot_source)
 
 
 # ----------------------------------------------------------------------

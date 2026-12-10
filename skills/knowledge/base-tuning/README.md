@@ -28,3 +28,28 @@ SE 分析与动手时要查的通用调优知识。这里的正文**引用 CANNB
 ## 4. 不引用的
 
 CANNBot 里 HCCL 算法开发、SHMEM 算子、端侧、文档质检、GitCode 协作、后训练（训练精度 / OOM / 日志可视化）这些方向与推理调优无关，不引用。编排型流程（推荐模型优化闭环、`plugins-official` 的 `model-infer-optimize` 等）也不套用——推理调优流程由本系统的事务技能主导，口径冲突以我们的契约/需求为准。
+
+## 5. 外部来源登记
+
+| 来源 | 位置/形态 | 处理方式 |
+|---|---|---|
+| **CANNBot 官方 skills**（提交 `490115a`，211 个技能 ~115M） | 用户级 `~/.zcode/skills/` | **只引用不 vendor**：入口与引用表见本目录 `README.md` / `cannbot-map.md` |
+| **RSI skills package**（2026-12-10 导入，来源 `C:\7daytmp\rsi-skills-package`：`local/` 3 个自建技能 + `remote-agents/.agents/` 13 个远端技能 + `ascend_llm_cli` + `skill-eval`，539 文件） | 临时包，**可能被删** ⇒ 高价值部分已 vendor | 见下 |
+
+**从 RSI skills package 已 vendor 的知识（不再依赖原包）**
+
+| 目标知识库 | 来源技能 | vendor 内容 | 判定 |
+|---|---|---|---|
+| `skills/knowledge/ascend-deploy-knowledge/` | `local/vllm-ascend-deploy` | 提炼 `SKILL.md` + `references/{deployment-guide,parameter-tuning,version-matrix,model-weights,troubleshooting}.md` + `scripts/{env_probe.sh,gen_launch.py,verify_deploy.sh}` | **有用**：环境探测/参数清单/排障正是本项目手工在做的事 |
+| `skills/knowledge/code-change-knowledge/` | `remote-agents/.agents/skills/vllm-ascend-model-adapter` | 提炼 `SKILL.md` + `references/{workflow-checklist,troubleshooting,multimodal-ep-aclgraph-lessons,fp8-on-npu-lessons,deliverables}.md` | **有用**：代码面 dummy→real 两段验证与 false-ready 判定 |
+| `skills/knowledge/se-knowledge/SKILL.md` §8 | `aisbench-devflow` / `ascend-llm-{router,plan,deployment,eval,release}` / `pr-checklist` / `ci-failure-triage` / `check-api-compat` | 归纳"判定语义 + 计量口径对照 + 幂等/归属纪律"（只取约束语言，不 vendor 技能本体） | **部分有用**：技能本体是给 AISBench 仓库提 PR 用的，与本 run 无关 |
+
+**明确不 vendor 的（与本 run 无关，需要时按技能名回源）**
+
+- `remote-agents/.agents/skills/vllm-ascend-release`（649 行发版管理，强依赖 `gh` 写 `vllm-project/vllm-ascend`）；
+- `aisbench-devflow` / `pr-checklist` / `ci-failure-triage` / `check-api-compat`（PR/CI 流水线）；
+- `local/rsi-ascend-deploy-eval`（92 文件/475KB、42 脚本的 deploy+bench 全链路）：链路与我们重复，且默认"缺权重联网下载 + 询问用户"与契约冲突；确实需要批量 deploy+bench 时，按它的 `job_spec/bindings → review_job → run.py` 形态回源；
+- `local/rsi-ascend-auto-deploy`（规格驱动部署，设计可借鉴，链路同样重复）；
+- `remote-agents/.agents/ascend_llm_cli`（v2 契约 CLI 源码，需 `pip install .`）、`skill-eval`（技能离线测评框架）、`skill-eval/template/demo-*`（空壳模板）。
+
+**导入时必须做的口径改写（已写进两处 vendor 知识的 §0/§8）**：外部原文普遍"缺信息问用户、缺权重就联网下载、默认端口 8000、默认 `--enable-expert-parallel`/flashcomm1 必验"——本 run 一律改为：不提问、权重只读、端口由资源模块分配、EP 实测 off 更好、MTP 在本 fork 不可用。

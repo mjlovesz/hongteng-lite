@@ -163,7 +163,9 @@ def _nav(ctx: Any, active: str) -> str:
                 f'<a{klass} href="{esc(ctx.url("state"))}#stage-{esc(item["name"])}">'
                 f'<span class="dot {dot}"></span>{esc(item["label"])}</a>'
             )
-    others = [run for run in getattr(ctx, "runs", []) if run != ctx.run_id]
+    others = [] if getattr(ctx, "static_mode", False) else [
+        run for run in getattr(ctx, "runs", []) if run != ctx.run_id
+    ]
     if others:
         links.append('<div class="nav-label">其他 run</div>')
         for run in others:
@@ -213,20 +215,25 @@ def _page(ctx: Any, *, title: str, active: str, body: str, subtitle: str = "") -
         pills += f'<div class="tb-btn bad">事故 {esc(ctx.unacked_incidents)}</div>'
     if (getattr(ctx, "waiting", {}) or {}).get("pending"):
         pills += f'<div class="tb-btn warn">在途 {esc(ctx.waiting.get("pending"))}</div>'
-    pills += '<span class="badge b-dim" id="live">○ 未连接</span>'
+    static = bool(getattr(ctx, "static_mode", False))
+    if static:
+        pills += badge(f'快照 {esc(ctx.head.get("updated_at") if ctx.head else "")}', "dim")
+    else:
+        pills += '<span class="badge b-dim" id="live">○ 未连接</span>'
+    script = "" if static else '<script src="/static/app.js"></script>'
     return (
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f"<title>{esc(title)} · 红藤观察台</title>"
-        '<link rel="stylesheet" href="/static/style.css"></head>'
+        '<link rel="stylesheet" href="style.css"></head>'
         f'<body{run_attr}><aside class="sidebar">{_nav(ctx, active)}</aside>'
         f'<div class="main"><div class="topbar">{crumb}{pills}</div><div class="content">'
         f"{_head(ctx, title, subtitle)}{body}"
-        f'<div class="foot">只读观察台 · 数据来自 <code>{esc(ctx.workspace.root)}\\.rsi</code>'
-        " · 起服务：<code>python -m rsi.flow.ui --workdir … [--enable-control]</code>"
-        " · 图表为手写 SVG（不联外网）</div>"
-        "</div></div>"
-        '<script src="/static/app.js"></script></body></html>'
+        f'<div class="foot">{"静态快照 · 生成时" if static else "只读观察台"} · 数据来自 <code>{esc(ctx.workspace.root)}\\.rsi</code>'
+        + (" · 重新生成：<code>python -m rsi.flow.ui --workdir … --snapshot</code>" if static
+           else " · 起服务：<code>python -m rsi.flow.ui --workdir … [--enable-control]</code>")
+        + " · 图表为手写 SVG（不联外网）</div>"
+        f"</div></div>{script}</body></html>"
     )
 
 
@@ -620,7 +627,7 @@ def frag_experiments(ctx: Any) -> str:
     selected_id = selected["exp_id"] if selected else ""
     rendered = []
     for item in rows:
-        href = esc(f'{ctx.url("experiments")}?exp={item["exp_id"]}')
+        href = esc(ctx.exp_link(item["exp_id"]))
         title = esc(item["title"] or "—")
         rendered.append(
             [
@@ -649,7 +656,7 @@ def frag_experiments(ctx: Any) -> str:
     body_html = []
     for item, cells in zip(rows, rendered):
         klass = ' class="selected"' if item["exp_id"] == selected_id else ""
-        data = f' data-href="{esc(ctx.url("experiments"))}?exp={esc(item["exp_id"])}"'
+        data = f' data-href="{esc(ctx.exp_link(item["exp_id"]))}"'
         body_html.append(f"<tr{klass}{data}>" + "".join(f"<td>{cell}</td>" for cell in cells) + "</tr>")
     return (
         f'<div class="tbl"><table class="experiments"><thead><tr>{th}</tr></thead>'
@@ -755,9 +762,7 @@ def _experiment_docs_block(ctx: Any, row: dict[str, Any]) -> str:
     exp_dir_name = str(row.get("exp_dir") or "").replace("\\", "/").rstrip("/").split("/")[-1]
     for doc in ctx.reports:
         if doc["kind"] == "result" and exp_dir_name and doc["rel"].startswith(f"{exp_dir_name}/"):
-            links.append(
-                f'<a href="{esc(ctx.url("reports"))}?doc={esc(doc["id"])}">{esc(doc["title"])}</a>'
-            )
+            links.append(f'<a href="{esc(ctx.doc_link(doc))}">{esc(doc["title"])}</a>')
     link_html = " · ".join(links) if links else '<span class="muted">没有 RESULT.md</span>'
     return (
         '<h2 class="plain" style="margin-top:14px">产物与文档</h2>'
@@ -1305,12 +1310,12 @@ def _baseline_docs_note(ctx: Any, docs: list[dict[str, Any]]) -> str:
     links = []
     if baseline_doc is not None:
         links.append(
-            f'<a href="{esc(ctx.url("reports"))}?doc={esc(baseline_doc["id"])}">基线的实验记录：'
+            f'<a href="{esc(ctx.doc_link(baseline_doc))}">基线的实验记录：'
             f'{esc(baseline_doc["name"])}</a>（账本 <code>baseline.result_md</code>）'
         )
     if first_report is not None:
         links.append(
-            f'<a href="{esc(ctx.url("reports"))}?doc={esc(first_report["id"])}">第 1 轮分析报告</a>'
+            f'<a href="{esc(ctx.doc_link(first_report))}">第 1 轮分析报告</a>'
             "（SE 对基线的分析在它的 §1「基准快照与差距」）"
         )
     return callout(
@@ -1337,7 +1342,7 @@ def _doc_list(ctx: Any, docs: list[dict[str, Any]], selected: dict[str, Any] | N
             if item["baseline"]:
                 flags += badge("基线", "warn")
             blocks.append(
-                f'<a{here} href="{esc(ctx.url("reports"))}?doc={esc(item["id"])}" title="{esc(item["rel"])}">'
+                f'<a{here} href="{esc(ctx.doc_link(item))}" title="{esc(item["rel"])}">'
                 f'<span style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
                 f'{esc(item["title"])}</span>'
                 f'<span class="note">{esc(item["mtime_text"])} · {esc(item["bytes_text"])}</span>{flags}</a>'
@@ -1428,10 +1433,15 @@ def state_page(ctx: Any) -> str:
     run_info = graph_mod.summary(run_graph)
     exp_info = graph_mod.summary(exp_graph)
     alt = run_graph.show_alt
+    static = bool(getattr(ctx, "static_mode", False))
     toggle = (
-        f'<a href="{esc(ctx.url("state"))}{"?" if not ctx.selected_exp else "?exp=" + esc(ctx.selected_exp) + "&"}edges=main">只看主链路</a>'
-        if alt
-        else f'<a href="{esc(ctx.url("state"))}{"?" if not ctx.selected_exp else "?exp=" + esc(ctx.selected_exp) + "&"}edges=all">显示全部兜底边</a>'
+        "（快照里固定画主链路）"
+        if static
+        else (
+            f'<a href="{esc(ctx.url("state"))}{"?" if not ctx.selected_exp else "?exp=" + esc(ctx.selected_exp) + "&"}edges=main">只看主链路</a>'
+            if alt
+            else f'<a href="{esc(ctx.url("state"))}{"?" if not ctx.selected_exp else "?exp=" + esc(ctx.selected_exp) + "&"}edges=all">显示全部兜底边</a>'
+        )
     )
     legend = (
         '<p class="small muted" style="margin:6px 0 0">'
@@ -1484,9 +1494,13 @@ def _exp_graph_block(ctx: Any, exp_graph: graph_mod.Graph, info: dict[str, Any])
         f' · {esc(picked)} 走过的步骤 {len(walked)} 个：{esc(" → ".join(view.step_label(s) for s in walked) or "—")}</p>'
     )
     toggle = (
-        f'<a href="{esc(ctx.url("state"))}?exp={esc(picked)}&edges=main">只看主链路</a>'
-        if exp_graph.show_alt
-        else f'<a href="{esc(ctx.url("state"))}?exp={esc(picked)}&edges=all">显示全部兜底边</a>'
+        "（快照里固定画主链路）"
+        if getattr(ctx, "static_mode", False)
+        else (
+            f'<a href="{esc(ctx.url("state"))}?exp={esc(picked)}&edges=main">只看主链路</a>'
+            if exp_graph.show_alt
+            else f'<a href="{esc(ctx.url("state"))}?exp={esc(picked)}&edges=all">显示全部兜底边</a>'
+        )
     )
     legend = (
         '<p class="small muted" style="margin:6px 0 0">'

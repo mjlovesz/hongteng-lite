@@ -1,15 +1,19 @@
 """`python -m rsi.flow.ui --workdir <workdir> [--port 8765] [--bind 127.0.0.1]`
 
-只读观察台的入口。状态全在 `<workdir>/.rsi/` 下，所以 `--workdir` 必填；
-`--handlers` 只用来显示"哪个角色由谁处理、多久超时"，不影响任何行为。
+只读观察台的入口。两种跑法：
+- 默认：起一个本地服务（SSE 实时刷新），`--enable-control` 才放开经验裁决；
+- `--snapshot`：把同样的页面写成静态站到 `<workdir>/web`（或 `--out`），**双击 index.html 就能看**，
+  不用端口、不用联网。
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from pathlib import Path
 
-from .server import serve
+from . import facts, server, snapshot
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -30,11 +34,32 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="打开控制面：页面上可以发 experience.review / incident.ack / run.stop / experiments.abort（每条都要二次确认）",
     )
+    parser.add_argument(
+        "--snapshot",
+        action="store_true",
+        help="不起服务，直接生成静态站（默认写 <workdir>/web，双击 index.html 就能看）",
+    )
+    parser.add_argument("--out", help="快照输出目录（默认 <workdir>/web）")
+    parser.add_argument("--run", dest="run_id", help="只看/只导出这个 run（默认取最新的那个）")
     parser.add_argument("--verbose", action="store_true", help="打印每条请求（默认安静）")
     args = parser.parse_args(argv)
 
     try:
-        serve(
+        if args.snapshot:
+            workspace = facts.Workspace.open(args.workdir, handlers_file=args.handlers)
+            runs = workspace.run_ids()
+            if not runs:
+                print(f"[rsi-webui] 这个 workspace 里还没有 run：{workspace.runs_root}", file=sys.stderr)
+                return 1
+            run_id = args.run_id or runs[-1]
+            if run_id not in runs:
+                print(f"[rsi-webui] 没有这个 run：{run_id}（有的：{', '.join(runs)}）", file=sys.stderr)
+                return 1
+            out = Path(args.out) if args.out else Path(workspace.root) / "web"
+            result = snapshot.write_snapshot(workspace, run_id, out)
+            print(json.dumps({"ok": True, "run_id": run_id, **result}, ensure_ascii=False, indent=2))
+            return 0
+        server.serve(
             workdir=args.workdir,
             port=args.port,
             bind=args.bind,
