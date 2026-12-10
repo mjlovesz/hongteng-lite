@@ -23,7 +23,9 @@ from . import view
 NAV_GROUPS = (
     ("观测", (("overview", "总览"), ("contract", "立项契约"), ("chain", "交互链"), ("state", "状态机"))),
     ("调优", (("waits", "等待簿"), ("experiments", "实验"), ("reports", "分析报告"))),
-    ("沉淀", (("experience", "经验"), ("incidents", "事故"), ("bus", "总线"), ("steps", "定义"), ("about", "说明"))),
+    ("沉淀", (("experience", "经验"), ("incidents", "事故"), ("bus", "总线"), ("steps", "定义"))),
+    # 元层两页：L7 决策证据（`flow/evidence.py` 写的账）与自进化（`rsi.evolve` 出的优化点/提案）。
+    ("元层", (("evidence", "决策证据"), ("evolve", "自进化"), ("about", "说明"))),
 )
 NAV_ITEMS = tuple((key, label) for _group, items in NAV_GROUPS for key, label in items)
 

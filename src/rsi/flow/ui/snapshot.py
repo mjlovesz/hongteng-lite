@@ -17,7 +17,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from . import facts, pages, server
+from . import evolve_pages, facts, pages, server
 
 # 主页面：key -> 文件名
 MAIN_PAGES: tuple[tuple[str, str], ...] = (
@@ -31,6 +31,8 @@ MAIN_PAGES: tuple[tuple[str, str], ...] = (
     ("experience", "experience.html"),
     ("incidents", "incidents.html"),
     ("bus", "bus.html"),
+    ("evidence", "evidence.html"),
+    ("evolve", "evolve.html"),
 )
 
 
@@ -92,6 +94,8 @@ def _page_builders() -> dict[str, Any]:
         "experience": pages.experiences_page,
         "incidents": pages.incidents,
         "bus": pages.bus,
+        "evidence": evolve_pages.evidence_page,
+        "evolve": evolve_pages.evolve_page,
     }
 
 

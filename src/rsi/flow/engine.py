@@ -44,7 +44,7 @@ from typing import Any, Callable, Mapping
 from ..filelock import FileLock
 from ..incident import BYPASS, DEFAULT_ESCALATION_THRESHOLD, escalate
 from ..messages import MessageEnvelope, MessageKind, MessageStatus, ProtocolError, new_id, utc_now
-from . import commands, experiment, outer_loop, phases, reporting, spec_check, steps, waits
+from . import commands, evidence, experiment, outer_loop, phases, reporting, spec_check, steps, waits
 from .common import atomic_write
 from .contract import load_contract
 from .experiment import TERMINAL_STATUSES, ExperimentMachine
@@ -523,6 +523,8 @@ class FlowEngine:
             machine.start(ctx)
         self._advance(ctx)
         self._save(state)
+        # L7 证据账本：run 起点（流程代码版本、契约指纹、经验库修订、首个批次）。写不进去不影响流程。
+        evidence.open_ledger(run_dir).begin(state, ctx.outbound)
         return state, ctx.outbound
 
     def get_state(self, run_id: str) -> dict[str, Any]:
@@ -544,6 +546,13 @@ class FlowEngine:
             if replay is not None:
                 return replay
             ctx = Ctx(self, state)
+            # L7 证据：处理前留一张底（阶段 / 轮次 / 实验判定 / 分卡），处理后按差异记迁移与成本。
+            before = evidence.snapshot(state)
+            waits_before = {
+                str(key): {"sent_at": wait.get("sent_at")}
+                for key, wait in (state.get("waits") or {}).items()
+                if isinstance(wait, dict)
+            }
             advance = True
             if message.kind == MessageKind.COMPLETION:
                 advance = self._completion(ctx, message)
@@ -560,6 +569,14 @@ class FlowEngine:
             self._remember(state, message, ctx.outbound)
             state["updated_at"] = utc_now()
             self._save(state)
+            evidence.open_ledger(run_dir).record_handle(
+                state,
+                incoming=message,
+                outbound=ctx.outbound,
+                waits_before=waits_before,
+                before=before,
+                now=self._now(),
+            )
             return ctx.outbound
 
     # ------------------------------------------------------------------

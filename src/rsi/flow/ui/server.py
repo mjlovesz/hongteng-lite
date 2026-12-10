@@ -20,7 +20,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 from ...messages import ProtocolError, validate_role_name
 from .. import steps as steps_mod
-from . import control, facts, graph as graph_mod, mdlite, pages, view
+from . import control, evolve_pages, facts, graph as graph_mod, mdlite, pages, view
 
 # 页面名 -> 渲染函数（顺序即"哪些路径是页面"）。
 PAGES = {
@@ -34,6 +34,9 @@ PAGES = {
     "contract": pages.contract_page,
     "incidents": pages.incidents,
     "bus": pages.bus,
+    # 元层：L7 决策证据与自进化扫描结果（只读，见 `ui/evolve_pages.py`）。
+    "evidence": evolve_pages.evidence_page,
+    "evolve": evolve_pages.evolve_page,
 }
 
 # 片段名 -> 渲染函数（SSE 只换这几块）。

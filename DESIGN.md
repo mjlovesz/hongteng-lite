@@ -1,6 +1,6 @@
 # RSI AI 服务化推理调优系统设计方案
 
-> **阅读提示（2026-12-08）**：第 1–16 章为早期总体草案，第 17 章为已落地的 `msg` 核心通信与 `handlers.json` v2 规范；**最新已对齐的简化路线设计、模块高内聚/低耦合边界与起步/基线流程共识见第 19 章**，与前文冲突之处以第 17 章和第 19 章为准。第 24 章起为现行状态机与运行时机制，**流程卡住之后的修复流程与修复账本见第 28 章**（配套技能 `skills/transaction/repair-flow`）。
+> **阅读提示（2026-12-10）**：第 1–16 章为早期总体草案，第 17 章为已落地的 `msg` 核心通信与 `handlers.json` v2 规范；**最新已对齐的简化路线设计、模块高内聚/低耦合边界与起步/基线流程共识见第 19 章**，与前文冲突之处以第 17 章和第 19 章为准。**第 30 章是 2026-12-10 新增的 L7 证据层与自进化流程**：证据层只往 run 目录多写文件（不改流程分支），自进化是独立包 `src/rsi/evolve/`、独立命令 `python -m rsi.evolve`，不在调优主流程内。第 24 章起为现行状态机与运行时机制，**流程卡住之后的修复流程与修复账本见第 28 章**（配套技能 `skills/transaction/repair-flow`）。
 
 ## 1. 设计目标
 
@@ -1877,7 +1877,7 @@ StepSpec(
 )
 ```
 
-类型系统只做够用的：`str / int / bool / path / list[T] / dict / enum / ref(ArtifactRef)`，约束 `required / min_items / enum / nullable / allow_empty`。**嵌套结构也要声明**——`experiment_card` 的 8 个字段（`title / cards / rationale / expected_gain / may_affect_accuracy / baseline_exp_id / branch_from / card_file`）现在只活在 SKILL.md 里，是最容易走形的地方。
+类型系统只做够用的：`str / int / bool / path / list[T] / dict / enum / ref(ArtifactRef)`，约束 `required / min_items / enum / nullable / allow_empty`。**嵌套结构也要声明**，并且**声明了就要往里查**：单值记录字段（如复盘的 `merge_experiment`）曾经只判"是不是对象"，里面的字段一个都没校验；`io_spec` 的骨架也曾把记录给成 `{}`，agent 照抄空对象就能过。§29 修掉了这两处（递归校验 + 骨架展开 + `records` 字段表随任务下发）。
 
 `writes` 只覆盖**纯字段落盘**（输出字段 → state 或 work 的哪个键，`?` 表示存在才写）；流程分支（达标停机、`max_cycles`、合并实验调度）仍留在 engine，不进 spec。
 
@@ -1920,8 +1920,8 @@ StepSpec(
 | `se.align_contract` | workdir、workspace_mode、existing_files、existing_contract、existing_contract_error、contract_template | `contract`（经 `validate_contract`） | `state.contract`、`contract_path`（写 `contract.yaml`）→ EVAL_INIT |
 | `eval_init.init_eval_env` | workdir、contract、eval_mailbox、experience_mailbox、citation | `ready=true`、`eval_env_file` | `state.eval_env_ready`、`eval_env_file` → BASELINE |
 | `code.pull_code` | workdir、contract、framework、target_dir | `code_repo.path` | `state.code_repo` → SE_PLAN |
-| `se.plan_round` | round、workdir、contract、baseline、current_main、code_repo、pool、previous_analysis_report、history、experiments_per_round、output_dir、resource_mailbox、experience_mailbox、citation | `analysis_report`、`experiment_cards`（恰好 N 张）、`cited_experiences` | `state.analysis_report`、`code_repo?`；调度一批 cards + `experience.cite` |
-| `se.review_round` | round、workdir、contract、code_repo、current_main、pool、batch、results、history、previous_analysis_report、experiments_per_round、output_dir、experience_mailbox、citation、citation_report | `cited_experiences`；按分支要 `next_cards`（恰好 N 张）或 `merge_experiment` | `state.last_review`、`analysis_report?`、`code_repo?`；达标停机 / 合并 / `max_cycles` / 下一轮 |
+| `se.plan_round` | round、workdir、contract、baseline、current_main、code_repo、pool、previous_analysis_report、history、experiments_per_round、output_dir、resource_mailbox、experience_mailbox、citation | `analysis_report`、`signature`、`diagnosis`、`profile_refs`、`experiment_cards`（恰好 N 张）、`cited_experiences` | `state.analysis_report`、`state.diagnoses[id]`、`code_repo?`；调度一批 cards + `experience.cite` |
+| `se.review_round` | round、workdir、contract、code_repo、current_main、pool、batch、results、history、previous_analysis_report、experiments_per_round、output_dir、experience_mailbox、citation、citation_report | `cited_experiences`；按分支要 `next_cards`（恰好 N 张，且必须同带 `signature` / `diagnosis` / `profile_refs`）或 `merge_experiment` | `state.last_review`、`state.diagnoses[id]?`、`analysis_report?`、`code_repo?`；达标停机 / 合并 / `max_cycles` / 下一轮 |
 | `exp.prepare_experiment` | workdir、exp_id、kind、title、card、baseline、code_repo、suggested_exp_dir、allocation | `exp_dir`；可选 `branch`、`worktree`、`notes` | `work.exp_dir`、`branch`、`worktree`、`prepare_notes` → prepared |
 | `exp.baseline` | workdir、exp_id、kind、contract、exp_dir、allocation、eval_mailbox、experience_mailbox | `endpoint`、`concurrencies`（非空 list[int]）；可选 `accuracy`、`accuracy_datasets` | `work.endpoint`、`concurrencies`、`accuracy` → ready |
 | `exp.develop_experiment` | workdir、exp_id、kind、contract、round、title、card、baseline、code_repo、exp_dir、branch、worktree、allocation、eval_mailbox、experience_mailbox | `endpoint`；可选 `extra_concurrencies`、`notes` | `work.endpoint`、`extra_concurrencies`、`develop_notes` → ready |
@@ -2381,3 +2381,158 @@ worker 进去——进程是一次性的，串行来自这把锁。
   `repair_rows` / `repair_summary` 与事故页渲染（有记录时显示现象/分支/提交，无记录与环境问题时给出对应说法）。
 - 全量 316 项通过；`tests/test_mailbox.py` 的 2 项失败为改动前既有（`readmsg.py` 子进程 stdout 为空），与本轮无关。
 
+---
+
+## 29. 诊断与实验卡的契约化（2026-12-10，P0-1 / P0-2）
+
+**问题**（评审提出、已核对属实）：`se.plan_round` 的 outputs 只有 `analysis_report / experiment_cards / code_repo / cited_experiences / failure_tags`，`steps.py` 对这一步只有两条规则（报告非空路径、卡数对得上）。`Signature` / `Diagnosis` 只活在 `diagnosis-method.md` 正文里，回执里没有、引擎也不查；`experiment_card` 仍是 8 个自由文本字段，没有诊断外键、没有机制、没有改动面、没有量化预测、没有等价性、没有回滚。结果是：**提示词要求了，契约层没承载，agent 只要交一份 md 加 N 张卡就能过**。
+
+同一批修掉三个"结构看着有了、其实没查"的洞：
+
+1. `check_fields` 只对 `list[记录名]` 递归，单值记录字段（复盘的 `merge_experiment`）只判"是不是对象"，里面的字段一个都没校验；
+2. `_skeleton_value` 把记录给成 `{}`，agent 照抄空对象就能过必填校验；
+3. 记录类型之间不能互相引用（`_load_types` 一次遍历，`experiment_card` 引用写在它后面的 `change` 直接加载失败）。
+
+**改法**：
+
+- 类型层：`_types.json` 新增 `change`（surface 四选一 + scope）、`prediction`（metric / direction / low / high）、`equivalence`（level / evidence）、`ref`（skill | experience）、`signature`、`diagnosis`、`alternative`、`merge_card`；`experiment_card` 增加 `diagnosis_id / mechanism / change / prediction / equivalence / fallback / probe_first` 七个必填与 `confounds / refs` 两个可选。记录名先占位再解析，允许记录互相引用。
+- 校验层：`check_fields` 对单值记录也递归（`experiment_cards[0].prediction.metric` 这种路径能报出来）；`_skeleton_value` 把记录展开成它自己的必填骨架；`io_spec` 新增 `records`（把用到的记录类型逐字段下发，agent 不用去翻文档），`render_markdown` 同样列出嵌套记录。
+- 规则层（4 条新规则，都走"退回重传"而不是让 run 失败）：
+  - `reported_paths_exist`：`analysis_report` 与 `profile_refs` 必须真实存在（相对路径按工作目录解析）——**路径是唯一能核的硬证据，只查"非空字符串"等于没查**；
+  - `diagnosis_is_complete`：`alternatives` 至少两个，`ruled_out` 条数与 `status = ruled_out` 的备选一一对应；
+  - `next_cards_need_diagnosis`：复盘给下一轮卡时必须同带 `signature` / `diagnosis` / `profile_refs`；
+  - `cards_match_diagnosis_and_contract`：卡的 `diagnosis_id` 必须在已知诊断里（`state.diagnoses` + 本次回报），`change.surface` 必须在契约 `optimization.allowed_surfaces` 内，`prediction.low ≤ prediction.high`。
+- 状态与上下文：`state.diagnoses[diagnosis_id]` 记下每轮诊断（`phases.record_diagnosis`），`spec_check._context` 给规划/复盘补 `workdir`、`known_diagnosis_ids`、`allowed_surfaces`。
+- `merge_experiment` 换成 `merge_card`：合并实验不是诊断驱动的优化，只有 `title / cards / merged_exp_ids` 必填，不套 `diagnosis_id` 那套。
+- 技能：`plan-round` / `review-round` 的字段表与回报样例改成结构化写法，并写明"正文写判读标准、JSON 写结构化结论"。
+
+**没做的**（有意）：`cards` 之和 > `pool.capacity` 仍是提示词要求，没有做成硬规则——现有的测试契约正好是"2 张卡 / 池容量 2"，把 `>` 变成硬校验会把"两个实验各占一卡并行"这种合法计划判成违规。它是调度启发式，不是正确性不变量，留给下一批（改成 warning 或按 `>=` 重新定语义）。
+
+**代价**：契约硬化后 SE 不合规会被退回，连续 3 次用完 → 这一步失败 → run 失败。这是设计意图（§23.5），但要配合 `io_spec.skeleton` + `records` 的下发与技能样例，否则头几轮会空转。
+
+**测试**：新增 9 项（`test_steps.py`）覆盖单值记录递归、骨架展开与 `records`、`merge_experiment` 内部校验、改动面白名单、诊断外键、预测区间倒挂、诊断完整度、路径存在性、下一轮卡要诊断；夹具集中在 `tests/plan_fixtures.py`（卡片/诊断/合并卡 + 写真实的报告与 prof 文件），四个流程测试改用它。全量 326 项通过。
+
+---
+
+## 30. L7 证据层与自进化流程（2026-12-10；新流程独立于调优主流程）
+
+**问题**：自进化要"吃掉之前的工程信息和当时版本的代码"，但这些信息此前只有 `state.json` 账本、
+`incidents.jsonl`、邮箱原文和每实验 `RESULT.md`——**都是叙述，不是可复算的记录**。缺三样东西：
+每个实验当时的**代码版本**（只有 branch/worktree 名字，分支会漂、worktree 会清）、**成本**
+（卡时/墙钟从来没记）、以及"检索→命中→引用→采纳→结局"的**连链**。拿叙述喂元层，只会把
+一个偏见放大一轮。所以先补 L7，再把自进化做成一个独立的、只读证据的流程。
+
+### 30.1 L7 证据层（唯一动到调优流程的地方：纯追加写）
+
+**落在哪**
+
+| 位置 | 内容 |
+|---|---|
+| `src/rsi/flow/evidence.py`（新增，零业务 import） | `Ledger`：绑定 `<run>/evidence/`；`snapshot(state)` 给引擎留底；`code_version(path)` 采 commit/分支/未提交行数/diff；`library_revision(root)` 用内容算经验库修订；`payload_view` / `payload_digest` |
+| `flow/engine.py` | 两个挂钩：`create_and_start` → `Ledger.begin`（run 起点）；`handle` → `Ledger.record_handle`（每条消息一次） |
+
+**八个证据流**（都在 `<workdir>/.rsi/flow_runs/<run>/evidence/`，一行一条、写完 fsync、只追加）
+
+| 流 | 谁写 | 留什么 |
+|---|---|---|
+| `run.jsonl` | run 起点 | run_id、workdir、workspace_mode、roles、spec_version、契约 sha256 与字段名 |
+| `version.jsonl` | run 起点 / 需要时 | `workflow`（hongteng 仓库 commit + 分支 + 未提交行数 + diff 摘要 + `diff_path`）、`library`（条目数 + 内容修订） |
+| `step.jsonl` | 每条出站消息 | message_type、recipient、task_id/call_id、operation、exp_id、载荷 sha256 + 字节数 + 可读摘要（`view`） |
+| `reply.jsonl` | 每条进来的消息 | kind、message_type、actor、ok、错误摘要、载荷 sha256、**回执延迟**（从等待的 `sent_at` 算） |
+| `transition.jsonl` | 阶段 / 实验步骤变了 | owner（`run` 或 exp_id）、from → to、by（哪条消息推进的） |
+| `outcome.jsonl` | verdict / decision 变了 | 判定、决定、理由码、候选与对照的中位 QPS、门槛 |
+| `cost.jsonl` | 拿到卡 / 发出还卡请求 | alloc_id、card_count、机器与卡号（卡时由读侧配对算） |
+| `round.jsonl` | 轮次变了或一批实验登记了 | 这一轮出了哪些卡（标题/类型/对照/分支/卡数）、诊断 id、分析报告、当下的 main |
+
+**三条不变量**
+
+1. **只追加**：不改历史行；同一份载荷重复出现也只是多一行。
+2. **agent 不可写**：只有 engine 调它，agent 在邮箱与任务里够不到这个目录。
+3. **写不进去不影响流程**：`Ledger.append` 吞掉 `OSError`，只往 `evidence/errors.jsonl` 记一笔；
+   调优流程不因为证据盘坏而失败。
+
+**两个口径（报告里照抄）**
+
+- **卡时** = 拿卡记录 → 还卡请求（或 `released_at`）的时长 × 卡数；没还卡的按"现在"算并标开放。
+  还卡按**发出归还请求**那一刻算（实际释放早不到一秒；归还失败的会重发，同一 `alloc_id` 只认第一次）。
+- **体积**：jsonl 一行只留摘要 + sha256；完整 diff 落 `evidence/diffs/<kind>-<sha8>.patch`
+  （>512KB 只留摘要）。实测一个 96KB 的工作区 diff 变成一行 703 字节的版本记录 + 一个 patch 文件。
+
+**"当时版本的代码"怎么拿到**：`version.jsonl` 的 `workflow` 记录带 commit、分支、未提交行数、
+diff sha256 与 patch 路径；实验侧的分支/worktree 在 `round.jsonl` 的卡里（`branch_from`）与
+`transition.jsonl` 里。两者合起来能复原"那一轮跑的是哪一版流程 + 哪一个分支"。
+
+### 30.2 自进化流程（`src/rsi/evolve/`，不改流程一行）
+
+**它是另一个流程，不是流程里的一步**：只读证据、只写自己的目录、不被调优流程调用。
+
+```
+python -m rsi.evolve scan    --workdir <workdir>   # 汇总 + 跑规则 → runs.json / findings.json
+python -m rsi.evolve report  --workdir <workdir> [--proposals]   # Markdown 报告（+ 提案）
+python -m rsi.evolve propose --workdir <workdir>   # 只要提案
+python -m rsi.evolve status  --workdir <workdir>   # 看提案与上次扫描
+```
+
+**产物全在 `<workdir>/.rsi/evolve/`**：`runs.json`、`findings.json`、`reports/report-<时间>.md`、
+`proposals/<proposal_id>.json`。
+
+| 模块 | 只管 |
+|---|---|
+| `read.py` | 容错读 JSONL / state.json / `compare_results/` / 经验库条目；坏行跳过并计数 |
+| `scan.py` | 跨 run 汇总：轮次、实验、判定分布、卡时/墙钟、失败分布、引用与结局、噪声 |
+| `rejudge.py` | 同一样本"宽松判 vs 严格判"：逐对取对数比 → 中位数 → 固定 seed 的 bootstrap 区间；n<6 标 `low_n` |
+| `findings.py` | 三类优化点（流程 / 工具 / 经验），阈值集中在本文件，每条都能指回具体 run/exp |
+| `propose.py` | 按桶起草提案：`trial_only`、必带回滚、想动判定器/门槛的直接拒 |
+| `report.py` | Markdown 报告（总账、每个 run 的账、噪声与重判、经验引用、优化点、提案、口径与边界） |
+
+**三类优化点（各自的最小证据）**
+
+| 桶 | 规则举例（阈值在 `findings.py`） | 靠哪份证据 |
+|---|---|---|
+| 流程 | 连续 ≥2 轮无采纳；INCONCLUSIVE/BLOCKED 占比 ≥40%；同一理由码 ≥3 次；失败 ≥6 次；单轮墙钟中位数 >3h | `outcome` / `round`（`at` 差分）/ `reply.ok` |
+| 工具 | 某模块反复失败 ≥3；BLOCKED ≥2；prof 与失败同现；候选侧 CV 中位数 >3% | `reply.actor` / `outcome.verdict` / `step.message_type=eval.prof` / `compare_results` |
+| 经验 | 被引用 ≥3 次且采纳 0；引用后 REJECT ≥70%；库里 ≥50% 从未被引用；**重判出现"宽松判 PASS、严格判不 PASS"** | `step.view.experience_ids` + `outcome` + 经验库目录 + `rejudge` |
+
+**四条红线（写进代码，不靠自觉）**
+
+1. 提案一律 `promotion=trial_only`，已验证版要另一次人工评审；
+2. 改动里出现 `judge.py` / `compare.py` / `compare_records` / `policy_from_contract` /
+   `min_qps_improvement_ratio` / `max_cv` 的提案**直接丢掉**（判定器不在可写面）；
+3. 每条提案必带回滚点（代码 commit / 库 revision）；
+4. 不改 `state.json`、不发邮箱消息、不碰在跑的 run（`test_evolve.CliTests` 有断言）。
+
+**为什么重判只当嫌疑**：它比的是"同一批样本两种判法"，n=3 对的区间很宽，所以只标 `low_n`；
+真实的假采纳率要靠"同批对照哨兵 + 库版本交替"累积，那两件**还没做**。
+
+### 30.3 Web：观察台新增两页（只读）
+
+| 页面 | 内容 | 服务谁 |
+|---|---|---|
+| `/r/<run>/evidence`「决策证据」 | 这本账（步/回执/迁移/失败/卡时/还开着的分配/墙钟）、版本、成本、判定与决定、每轮决策点（卡与对照）、最近 60 条出站、40 条回执、40 条迁移 | 人审 + 复核某个结论 |
+| `/r/<run>/evolve`「自进化」 | 扫描总账、三类优化点、待评审提案（含回滚）、最近一份报告原文 | 人评提案 |
+
+实现：`ui/evolve_pages.py`（只读渲染，不做第二遍计算），注册进 `server.PAGES` 与
+`snapshot.MAIN_PAGES`（静态快照也带上）；导航新增「元层」组。这两页没有按钮——观察台只显示，
+不替人做决定。依赖方向是 `flow.ui → rsi.evolve` 单向。
+
+### 30.4 边界与没做
+
+1. **没有清理策略**：证据按 run 累积，长期跑要按 campaign 归档/压缩（未做）。
+2. **工具类"指标取不到"是代理判断**：`reply` 只留了错误摘要、没把 `error` 原文提供到读侧，所以
+   现在按"哪个 actor 失败几次 + prof 与失败是否同现"判，不做关键词分类。
+3. **漂移还量不出来**：同批对照哨兵（每批重测一次 champion）与库版本交替未做，所以跨天/跨机
+   漂移目前只能从 `compare_results` 的 CV 分布间接看。
+4. **提案不会自动落地**：`EVOLVER`（能不能自己改代码）尚未确定；当前只有"起草→人评"。
+5. **L7 之前的老 run 没有证据**：`evidence/` 是 2026-12-10 之后才写的；旧 run 只有
+   `state.json` 与邮箱原文，页面会明说"这个 run 还没有证据"。
+
+### 30.5 测试
+
+- `tests/test_evidence.py`（12 项）：账本写不进去不抛异常、载荷摘要与截断、快照字段、
+  run 起点（版本 + 起始迁移）、契约到达那一刻记指纹、完成回执拆 `output` 再取可读字段、
+  每步留痕（步/回执/迁移）、回执延迟来自等待记录、拿卡与还卡各记一条、判定落成 outcome、
+  轮次上下文带本轮的卡。
+- `tests/test_evolve.py`（16 项）：扫描（卡时、判定分布、引用与结局、坏行容错）、规则命中与
+  "没数据不响"、配对区间与严格判定、重判一致性统计、提案（每桶一条 / 一律 trial_only /
+  想动判定器被拒 / 幂等保存）、CLI 四个子命令只写 `evolve/`、两页渲染（含无证据时的话术）。
+- 全量单测 **355 项通过**（含原有用例无回归）。
