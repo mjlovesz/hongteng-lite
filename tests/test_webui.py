@@ -1613,6 +1613,14 @@ class ServerTests(unittest.TestCase):
         self.assertIn("se.align_contract", body)
         self.assertIn("仍在等", body)
 
+    def test_served_pages_link_the_static_css(self) -> None:
+        """服务模式下样式表必须走 /static/（写成相对路径会 404，整页没样式）。"""
+        _status, body = self.get(f"/r/{self.run_id}/")
+        self.assertIn('href="/static/style.css"', body)
+        self.assertNotIn('href="style.css"', body)
+        status, _css = self.get("/static/style.css")
+        self.assertEqual(200, status)
+
     def test_json_endpoints(self) -> None:
         for path in (
             "summary.json",

@@ -221,11 +221,14 @@ def _page(ctx: Any, *, title: str, active: str, body: str, subtitle: str = "") -
     else:
         pills += '<span class="badge b-dim" id="live">○ 未连接</span>'
     script = "" if static else '<script src="/static/app.js"></script>'
+    # 静态快照里 css 和页面同目录（file:// 直接可用）；服务模式下必须走 /static/，
+    # 否则浏览器会去请求 /r/<run>/style.css 而 404——整页就没样式了。
+    css_href = "style.css" if static else "/static/style.css"
     return (
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f"<title>{esc(title)} · 红藤观察台</title>"
-        '<link rel="stylesheet" href="style.css"></head>'
+        f'<link rel="stylesheet" href="{css_href}"></head>'
         f'<body{run_attr}><aside class="sidebar">{_nav(ctx, active)}</aside>'
         f'<div class="main"><div class="topbar">{crumb}{pills}</div><div class="content">'
         f"{_head(ctx, title, subtitle)}{body}"
