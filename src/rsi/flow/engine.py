@@ -253,11 +253,13 @@ class Ctx:
             )
             # 一个邮箱一次只处理一条消息：它的期限从"轮到它"算起，不是从发出时算起，否则排在
             # 后面的调用还没开始就会被判超时（eval 一次测一个，几个实验同时来就会排队）。
-            send_seq = int(state.get("send_seq", 0)) + 1
-            state["send_seq"] = send_seq
-            wait["recipient"] = mailbox
-            wait["send_seq"] = send_seq
-            wait["deadline"] = now + timeout * (waits.queued_ahead(state, wait) + 1)
+            # 并行邮箱（一条消息一个进程，到了就开始）没有"轮到它"一说，期限就从发出算。
+            if not self.engine._module_parallel(mailbox):
+                send_seq = int(state.get("send_seq", 0)) + 1
+                state["send_seq"] = send_seq
+                wait["recipient"] = mailbox
+                wait["send_seq"] = send_seq
+                wait["deadline"] = now + timeout * (waits.queued_ahead(state, wait) + 1)
         elif spec.kind == steps.AGENT_TASK:
             if not task_id:
                 raise ProtocolError(f"{name}：agent 任务必须给 task_id")
@@ -390,6 +392,7 @@ class FlowEngine:
         clock: Callable[[], float] | None = None,
         module_timeouts: dict[str, float] | None = None,
         module_max_attempts: dict[str, int] | None = None,
+        parallel_modules: set[str] | None = None,
         escalation_threshold: int = DEFAULT_ESCALATION_THRESHOLD,
         step_spec_mode: str = steps.ENFORCE,
     ) -> None:
@@ -403,6 +406,9 @@ class FlowEngine:
         # as long as the module is allowed to run.
         self.module_timeouts = {str(k): float(v) for k, v in (module_timeouts or {}).items()}
         self.module_max_attempts = {str(k): int(v) for k, v in (module_max_attempts or {}).items()}
+        # Mailboxes whose messages are handled in parallel (handlers.json `parallel`): a call starts
+        # as soon as it arrives, so there is no queue ahead of it to wait for.
+        self.parallel_modules = {str(name) for name in (parallel_modules or set())}
         self.escalation_threshold = int(escalation_threshold)
         # 只有 enforce 一种模式：消息不合规就按定义处理（请求发不出去，回执退回或判失败）。
         self.step_spec_mode = step_spec_mode if step_spec_mode in steps.MODES else steps.ENFORCE
@@ -918,11 +924,14 @@ class FlowEngine:
                     "sent": retry.to_dict(),
                 }
             )
-            # 重发的那条排在队尾：期限从"轮到它"重新算。
-            send_seq = int(ctx.state.get("send_seq", 0)) + 1
-            ctx.state["send_seq"] = send_seq
-            wait["send_seq"] = send_seq
-            wait["deadline"] = now + timeout * (waits.queued_ahead(ctx.state, wait) + 1)
+            # 重发的那条排在队尾：期限从"轮到它"重新算（并行邮箱没有排位，期限从发出算）。
+            if wait.get("recipient"):
+                send_seq = int(ctx.state.get("send_seq", 0)) + 1
+                ctx.state["send_seq"] = send_seq
+                wait["send_seq"] = send_seq
+                wait["deadline"] = now + timeout * (waits.queued_ahead(ctx.state, wait) + 1)
+            else:
+                wait["deadline"] = now + timeout
             ctx.outbound.append(retry)
             reporting.module_retrying(
                 ctx,
@@ -986,6 +995,9 @@ class FlowEngine:
 
     def _module_deadline(self, mailbox: str) -> float:
         return float(self.module_timeouts.get(mailbox, DEFAULT_MODULE_TIMEOUT_SECONDS))
+
+    def _module_parallel(self, mailbox: str) -> bool:
+        return mailbox in self.parallel_modules
 
     def _module_attempt_limit(self, mailbox: str) -> int:
         return int(self.module_max_attempts.get(mailbox, DEFAULT_MODULE_MAX_ATTEMPTS))

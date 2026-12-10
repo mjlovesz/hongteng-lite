@@ -251,7 +251,9 @@ class PostSendTests(unittest.TestCase):
             self.assertEqual(failure[0].payload["error"], "exceeded max_attempts=2: always fails")
 
     def test_detached_mode_does_not_block_the_sender(self):
-        with tempfile.TemporaryDirectory() as temporary:
+        # The worker this send starts is nobody's child in this process: if it is still closing its
+        # stdout as the directory goes away, that must not be the test's failure (Windows).
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temporary:
             base = Path(temporary)
             (base / "fixture_handler.py").write_text(HANDLER_FIXTURE, encoding="utf-8")
             handlers = base / "handlers.json"
@@ -288,16 +290,13 @@ class PostSendTests(unittest.TestCase):
                 __import__("time").sleep(0.1)
             self.assertEqual(mailbox.unread_count("quiet"), 0)
 
-            # The detached worker acks before it exits; wait for it to release
-            # handler.log so TemporaryDirectory cleanup cannot race on Windows.
-            log_path = mailbox_root / "quiet" / "handler.log"
-            deadline = __import__("time").monotonic() + 20
-            while __import__("time").monotonic() < deadline:
-                try:
-                    with log_path.open("a"):
-                        break
-                except OSError:
-                    __import__("time").sleep(0.1)
+            # The detached worker is a process of its own, still working inside this directory: wait
+            # for it to be done before the temporary directory is removed (Windows keeps its files
+            # open, and a removal racing the worker is a WinError 32, not a delivery problem).
+            deadline = time.monotonic() + 60
+            while worker_is_active(mailbox, "quiet"):
+                self.assertLess(time.monotonic(), deadline, "the detached worker never finished")
+                time.sleep(0.02)
 
     def test_registration_rejects_invalid_max_attempts_and_mode(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -611,7 +610,8 @@ class WorkerLivenessTests(unittest.TestCase):
         finally:
             self.let_go(worker)
         self.assertEqual((worker.returncode, latecomer.returncode), (0, 0), latecomer.stderr)
-        self.assertEqual(json.loads(latecomer.stdout.strip().splitlines()[-1])["busy"], "slow")
+        busy = [json.loads(line) for line in latecomer.stdout.splitlines() if line.strip()]
+        self.assertEqual([item["busy"] for item in busy if "busy" in item], ["slow"])
         self.assertEqual(self.mailbox.unread_count("slow"), 0)  # the one that held the mailbox took both
         self.assertFalse((self.mailbox.root / "incidents.jsonl").exists())  # a busy mailbox is not a crash
 

@@ -78,6 +78,24 @@ class _View:
     unread: list[int]
 
 
+@dataclass(slots=True)
+class Claim:
+    """One message taken for this process alone, and the lock that keeps it that way.
+
+    The message stays in the mailbox (only an acknowledgement moves the cursor past it); the claim
+    is what tells the other processes to leave it alone. The lock is an OS lock, so a process that
+    dies releases it and the message becomes takeable again — there is no claim to expire.
+    """
+
+    message: MessageEnvelope
+    attempt: int
+    lock: FileLock
+
+    def release(self) -> None:
+        """Let go of the message (after acknowledging, rejecting, or leaving it to be retried)."""
+        self.lock.__exit__(None, None, None)
+
+
 class FileMailbox:
     """Append-only JSONL inbox, offset cursor, dedup index and dead-letter log per role."""
 
@@ -122,6 +140,14 @@ class FileMailbox:
 
     def _attempts(self, role: str) -> Path:
         return self._role_dir(role) / "attempts.json"
+
+    def _claims(self, role: str) -> Path:
+        return self._role_dir(role) / "claims.json"
+
+    def _claim_lock(self, role: str, message_id: str) -> Path:
+        """One lock file per message: held while that message is being processed."""
+        digest = hashlib.sha256(message_id.encode("utf-8")).hexdigest()[:32]
+        return self._role_dir(role) / "claims" / f"{digest}.lock"
 
     def _index_dir(self, role: str) -> Path:
         return self._role_dir(role) / "index"
@@ -295,12 +321,12 @@ class FileMailbox:
                 return []
             time.sleep(poll_interval)
 
-    def acknowledge(self, role: str, message_id: str) -> None:
+    def acknowledge(self, role: str, message_id: str, *, in_order: bool = True) -> None:
         """Mark one unread message as handled.
 
-        Messages of the same run must be acknowledged in mailbox order; messages of
-        different runs may be acknowledged out of order so one stalled run cannot
-        block another.
+        Messages of the same run must be acknowledged in mailbox order — unless the mailbox is one
+        whose messages are processed in parallel (`in_order=False`), where each sender's request is
+        answered on its own and the order they finish in says nothing about the order they arrived.
         """
         role_dir = self._role_dir(role)
         role_dir.mkdir(parents=True, exist_ok=True)
@@ -313,9 +339,81 @@ class FileMailbox:
                 if self._already_handled(role, view.cursor, message_id):
                     return
                 raise
-            self._require_order(role, view, index, message_id)
+            if in_order:
+                self._require_order(role, view, index, message_id)
             self._commit(role, view, {index})
             self._remove_attempt(role, message_id)
+            self._forget_claim(role, message_id)
+
+    def claim_next(self, role: str) -> Claim | None:
+        """Take the first unread message nobody is working on, for this process alone.
+
+        A mailbox whose messages are processed in parallel has no queue turn to wait for: every
+        process claims one message and starts on it at once. Order is still first come, first
+        served — the first unread message that can be taken is taken — and a message whose claimer
+        died is takeable again: its claim lock is an OS lock and went with that process.
+        """
+        role_dir = self._role_dir(role)
+        role_dir.mkdir(parents=True, exist_ok=True)
+        with FileLock(role_dir / ".mailbox.lock"):
+            view = self._load(role)
+            claims = self._read_claims(role)
+            evicted: set[int] = set()
+            for index in view.unread:
+                line = view.lines[index]
+                envelope, error = self._envelope(line)
+                if envelope is None:  # a broken record must not block the ones behind it
+                    self._dead_letter_line(role, line, error or "invalid record")
+                    evicted.add(index)
+                    continue
+                lock = FileLock(self._claim_lock(role, envelope.message_id), timeout=0.0)
+                try:
+                    lock.__enter__()
+                except TimeoutError:
+                    continue  # somebody is on it
+                attempts = self._read_attempts(role)
+                current = attempts.get(envelope.message_id, {"count": 0})
+                current["count"] = int(current.get("count", 0)) + 1
+                attempts[envelope.message_id] = current
+                self._write_json(self._attempts(role), {"messages": attempts})
+                claims[envelope.message_id] = {"pid": os.getpid(), "at": utc_now()}
+                self._write_json(self._claims(role), {"claims": claims})
+                if evicted:
+                    self._commit(role, view, evicted)
+                return Claim(envelope, int(current["count"]), lock)
+            if evicted:
+                self._commit(role, view, evicted)
+            return None
+
+    def release_claim(self, role: str, message_id: str) -> None:
+        """Forget a claim that does not end in an acknowledgement (the message is left to be retried)."""
+        role_dir = self._role_dir(role)
+        with FileLock(role_dir / ".mailbox.lock"):
+            self._forget_claim(role, message_id)
+
+    def unclaimed(self, role: str) -> list[MessageEnvelope]:
+        """Unread messages nobody is working on right now, oldest first.
+
+        Asked by the patrol: mail waiting here with all its claims free means the processes that
+        were on it are gone.
+        """
+        role_dir = self._role_dir(role)
+        role_dir.mkdir(parents=True, exist_ok=True)
+        found: list[MessageEnvelope] = []
+        with FileLock(role_dir / ".mailbox.lock"):
+            view = self._load(role)
+            for index in view.unread:
+                envelope, _ = self._envelope(view.lines[index])
+                if envelope is None:
+                    continue
+                lock = FileLock(self._claim_lock(role, envelope.message_id), timeout=0.0)
+                try:
+                    lock.__enter__()
+                except TimeoutError:
+                    continue  # somebody is on it
+                lock.__exit__(None, None, None)
+                found.append(envelope)
+        return found
 
     def record_attempt(self, role: str, message_id: str, *, error: str | None = None) -> int:
         """Persist and return the processing attempt count for one unread message."""
@@ -351,6 +449,7 @@ class FileMailbox:
         reason: str,
         *,
         handler: str | None = None,
+        in_order: bool = True,
     ) -> dict[str, Any]:
         """Move one unread message to the durable dead-letter log."""
         if not isinstance(reason, str) or not reason:
@@ -362,13 +461,15 @@ class FileMailbox:
             if not view.unread:
                 raise MailboxError(f"unknown unread message_id: {message_id}")
             index = view.unread[0] if message_id is None else self._locate(role, view, message_id)
-            self._require_order(role, view, index, message_id)
+            if in_order:
+                self._require_order(role, view, index, message_id)
             attempts = self._read_attempts(role)
             attempt = int(attempts.get(message_id or "", {}).get("count", 1))
             entry = self._dead_letter_line(role, view.lines[index], reason, handler=handler, attempt=attempt)
             self._commit(role, view, {index})
             if message_id is not None:
                 self._remove_attempt(role, message_id)
+                self._forget_claim(role, message_id)
             return entry
 
     def dead_letters(self, role: str) -> list[dict[str, Any]]:
@@ -582,6 +683,25 @@ class FileMailbox:
         if not isinstance(messages, dict):
             raise MailboxError(f"invalid attempts file: {path}")
         return messages
+
+    def _read_claims(self, role: str) -> dict[str, dict[str, Any]]:
+        path = self._claims(role)
+        if not path.exists():
+            return {}
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as error:
+            raise MailboxError(f"invalid claims file: {path}") from error
+        claims = value.get("claims") if isinstance(value, dict) else None
+        if not isinstance(claims, dict):
+            raise MailboxError(f"invalid claims file: {path}")
+        return {key: item for key, item in claims.items() if isinstance(key, str) and isinstance(item, dict)}
+
+    def _forget_claim(self, role: str, message_id: str) -> None:
+        claims = self._read_claims(role)
+        if message_id in claims:
+            del claims[message_id]
+            self._write_json(self._claims(role), {"claims": claims})
 
     def _remove_attempt(self, role: str, message_id: str) -> None:
         attempts = self._read_attempts(role)

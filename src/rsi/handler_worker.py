@@ -1,4 +1,13 @@
-"""Generic one-shot worker for recipient-named Python message handlers."""
+"""One-shot worker for recipient-named Python message handlers.
+
+Started by `post_send` for every send (once per message for a `parallel` recipient). A serial
+mailbox gets one worker at a time, which drains the mailbox in order under the mailbox lock; a
+parallel one gets a worker per message, each claiming its own message and starting on it at once.
+
+《管》: 对某个邮箱执行 handler、把结果落回邮箱（ack / 重试 / 死信）、写 worker 自己的事故记录。
+《不管》: 回执内容怎么判、消息该不该重发、流程走到哪一步——这些是 workflow（"回执必须有人接"）
+和模块的事。
+"""
 
 from __future__ import annotations
 
@@ -181,170 +190,217 @@ def _run(args: argparse.Namespace, config_file: Path, mailbox: FileMailbox) -> i
         return 2
     bus = MessageBus(mailbox, registry, config_file)
     processed: list[dict[str, Any]] = []
+    # Two ways to work a mailbox. Serial: one worker holds the mailbox while it drains it in order.
+    # Parallel: one process per message, each taking its own message and starting on it at once.
+    if registration.parallel:
+        code = _claim_messages(args.recipient, config_file, mailbox, bus, registration, handler, processed)
+    else:
+        code = _serial_messages(args.recipient, config_file, mailbox, bus, registration, handler, processed)
+    print(json.dumps({"processed": processed, "remaining": mailbox.unread_count(args.recipient)}, ensure_ascii=False))
+    return code
 
+
+def _serial_messages(
+    recipient: str,
+    config_file: Path,
+    mailbox: FileMailbox,
+    bus: MessageBus,
+    registration: Any,
+    handler: Callable[..., HandlerResult],
+    processed: list[dict[str, Any]],
+) -> int:
+    """A mailbox worked through one message at a time, in order, by one worker at a time."""
     with ExitStack() as held:
         try:
-            held.enter_context(FileLock(worker_lock(mailbox, args.recipient), timeout=registration.timeout))
+            held.enter_context(FileLock(worker_lock(mailbox, recipient), timeout=registration.timeout))
         except TimeoutError:
             # The worker already on this mailbox was still busy when the wait ran out. That is not a
             # crash: the mail stays, and that worker takes it once it is done with what is ahead.
-            print(json.dumps({"busy": args.recipient, "remaining": mailbox.unread_count(args.recipient)}, ensure_ascii=False))
+            print(json.dumps({"busy": recipient, "remaining": mailbox.unread_count(recipient)}, ensure_ascii=False))
             return 0
         while True:
             # Invalid records are dead-lettered by the mailbox so one bad record
             # can never block the queue head.
-            pending = mailbox.peek(args.recipient, limit=1, on_invalid="dead_letter")
+            pending = mailbox.peek(recipient, limit=1, on_invalid="dead_letter")
             if not pending:
-                break
+                return 0
             message = pending[0]
-            attempt = mailbox.record_attempt(args.recipient, message.message_id)
+            attempt = mailbox.record_attempt(recipient, message.message_id)
             if attempt > registration.max_attempts:
-                # A worker died on this message and spent its attempts without answering.
-                # Retrying is over: tell the requester, so it stops waiting, and say why.
-                _answer_failure(
-                    mailbox,
-                    bus,
-                    message,
-                    f"exceeded max_attempts={registration.max_attempts}",
-                    "MaxAttemptsExceeded",
-                    registration,
-                    attempt,
-                )
-                mailbox.reject(
-                    args.recipient,
-                    message.message_id,
-                    f"exceeded max_attempts={registration.max_attempts}",
-                    handler=registration.entrypoint,
-                )
-                processed.append({"message_id": message.message_id, "disposition": "reject", "reason": "max_attempts"})
+                processed.append(_settle_exhausted(mailbox, bus, recipient, message, registration, attempt, in_order=True))
                 continue
-            context = HandlerContext(
-                bus=bus,
-                mailbox=mailbox,
-                recipient=args.recipient,
-                source=message,
-                settings=dict(registration.settings),
-                config_file=config_file,
-                attempt=attempt,
+            outcome, entry = _handle_one(
+                mailbox, bus, recipient, config_file, registration, handler, message, attempt, in_order=True
             )
-            try:
-                result = handler(message, context)
-                if not isinstance(result, HandlerResult):
-                    raise TypeError("handler must return HandlerResult")
-                _validated_outbound(message, result.outbound)
-                for outbound in result.outbound:
-                    bus.send(outbound)
-            except ModuleFailure as error:
-                # The request was fine; the attempt failed. Answer the requester instead of
-                # dead-lettering, otherwise it waits forever for a reply that never comes.
-                reply = _failure_envelope(message, str(error), type(error).__name__)
-                bus.send(context.outbound(reply, f"failure:{reply.recipient}:{reply.message_type}"))
-                mailbox.acknowledge(args.recipient, message.message_id)
+            processed.append(entry)
+            if outcome == "retry":
+                return 1
+
+
+def _claim_messages(
+    recipient: str,
+    config_file: Path,
+    mailbox: FileMailbox,
+    bus: MessageBus,
+    registration: Any,
+    handler: Callable[..., HandlerResult],
+    processed: list[dict[str, Any]],
+) -> int:
+    """A mailbox that handles its messages in parallel: every message starts a worker of its own.
+
+    Each process takes the first message nobody is on (its own lock keeps the others off it) and
+    works on it alone; a message arriving starts another process. Nothing waits for a turn.
+    """
+    while True:
+        claim = mailbox.claim_next(recipient)
+        if claim is None:
+            return 0
+        message = claim.message
+        try:
+            if claim.attempt > registration.max_attempts:
+                # The process that took this one died without answering; retrying is over.
                 processed.append(
-                    {
-                        "message_id": message.message_id,
-                        "disposition": "failed",
-                        "error": str(error),
-                        "outbound": [reply.message_id],
-                    }
+                    _settle_exhausted(mailbox, bus, recipient, message, registration, claim.attempt, in_order=False)
                 )
                 continue
-            except PermanentMessageError as error:
-                # The message itself is broken, but somebody may still be waiting for a reply.
-                _answer_failure(mailbox, bus, message, str(error), type(error).__name__, registration, attempt)
-                mailbox.reject(
-                    args.recipient,
-                    message.message_id,
-                    str(error),
-                    handler=registration.entrypoint,
-                )
-                processed.append({"message_id": message.message_id, "disposition": "reject"})
-                continue
-            except Exception as error:  # handler failure leaves the message retryable
-                if _answer_last_attempt(
-                    mailbox, bus, args.recipient, message, registration, attempt, f"{type(error).__name__}: {error}"
-                ):
-                    processed.append({"message_id": message.message_id, "disposition": "reject", "reason": "max_attempts"})
-                    continue
-                mailbox.record_error(args.recipient, message.message_id, f"{type(error).__name__}: {error}")
-                _record(
-                    mailbox,
-                    severity=RETRYABLE,
-                    source=args.recipient,
-                    action="retrying",
-                    error=f"{type(error).__name__}: {error}",
-                    error_type=type(error).__name__,
-                    impact="这条消息处理失败，仍在邮箱里等待重试",
-                    next_step="无需操作；下次这个邮箱收到消息时重试，重试次数用完会通知请求方",
-                    message=message,
-                    attempt=attempt,
-                    max_attempts=registration.max_attempts,
-                )
-                _error(
-                    "handler failed",
-                    recipient=args.recipient,
-                    message_id=message.message_id,
-                    attempt=attempt,
-                    detail=f"{type(error).__name__}: {error}",
-                )
-                return 1
-
-            if result.disposition == "reject":
-                _answer_failure(
-                    mailbox,
-                    bus,
-                    message,
-                    result.reason or "handler rejected message",
-                    "HandlerRejected",
-                    registration,
-                    attempt,
-                )
-                mailbox.reject(
-                    args.recipient,
-                    message.message_id,
-                    result.reason or "handler rejected message",
-                    handler=registration.entrypoint,
-                )
-                processed.append({"message_id": message.message_id, "disposition": "reject"})
-                continue
-            if result.disposition == "retry":
-                reason = result.reason or "handler requested retry"
-                if _answer_last_attempt(mailbox, bus, args.recipient, message, registration, attempt, reason):
-                    processed.append({"message_id": message.message_id, "disposition": "reject", "reason": "max_attempts"})
-                    continue
-                mailbox.record_error(args.recipient, message.message_id, reason)
-                _record(
-                    mailbox,
-                    severity=RETRYABLE,
-                    source=args.recipient,
-                    action="retrying",
-                    error=reason,
-                    error_type="HandlerRetry",
-                    impact="这条消息处理失败，仍在邮箱里等待重试",
-                    next_step="无需操作；下次这个邮箱收到消息时重试，重试次数用完会通知请求方",
-                    message=message,
-                    attempt=attempt,
-                    max_attempts=registration.max_attempts,
-                )
-                _error(
-                    "handler requested retry",
-                    recipient=args.recipient,
-                    message_id=message.message_id,
-                    attempt=attempt,
-                    detail=result.reason,
-                )
-                return 1
-            mailbox.acknowledge(args.recipient, message.message_id)
-            processed.append(
-                {
-                    "message_id": message.message_id,
-                    "disposition": "ack",
-                    "outbound": [item.message_id for item in result.outbound],
-                }
+            outcome, entry = _handle_one(
+                mailbox, bus, recipient, config_file, registration, handler, message, claim.attempt, in_order=False
             )
+            processed.append(entry)
+        finally:
+            claim.release()
+        if outcome == "retry":
+            mailbox.release_claim(recipient, message.message_id)  # left where it is, to be retried
+            return 1
 
-    print(json.dumps({"processed": processed, "remaining": mailbox.unread_count(args.recipient)}, ensure_ascii=False))
-    return 0
+
+def _handle_one(
+    mailbox: FileMailbox,
+    bus: MessageBus,
+    recipient: str,
+    config_file: Path,
+    registration: Any,
+    handler: Callable[..., HandlerResult],
+    message: MessageEnvelope,
+    attempt: int,
+    *,
+    in_order: bool,
+) -> tuple[str, dict[str, Any]]:
+    """Run the handler on one message and settle it in the mailbox.
+
+    Returns `("ack" | "reject" | "retry", entry)`; `retry` means the message stays where it is,
+    with attempts left, for the next trigger. Whether the mailbox may be acknowledged out of order
+    is the caller's business (`in_order`).
+    """
+    context = HandlerContext(
+        bus=bus,
+        mailbox=mailbox,
+        recipient=recipient,
+        source=message,
+        settings=dict(registration.settings),
+        config_file=config_file,
+        attempt=attempt,
+    )
+    try:
+        result = handler(message, context)
+        if not isinstance(result, HandlerResult):
+            raise TypeError("handler must return HandlerResult")
+        _validated_outbound(message, result.outbound)
+        for outbound in result.outbound:
+            bus.send(outbound)
+    except ModuleFailure as error:
+        # The request was fine; the attempt failed. Answer the requester instead of
+        # dead-lettering, otherwise it waits forever for a reply that never comes.
+        reply = _failure_envelope(message, str(error), type(error).__name__)
+        bus.send(context.outbound(reply, f"failure:{reply.recipient}:{reply.message_type}"))
+        mailbox.acknowledge(recipient, message.message_id, in_order=in_order)
+        return "ack", {
+            "message_id": message.message_id,
+            "disposition": "failed",
+            "error": str(error),
+            "outbound": [reply.message_id],
+        }
+    except PermanentMessageError as error:
+        # The message itself is broken, but somebody may still be waiting for a reply.
+        _answer_failure(mailbox, bus, message, str(error), type(error).__name__, registration, attempt, in_order=in_order)
+        mailbox.reject(recipient, message.message_id, str(error), handler=registration.entrypoint, in_order=in_order)
+        return "reject", {"message_id": message.message_id, "disposition": "reject"}
+    except Exception as error:  # handler failure leaves the message retryable
+        if _answer_last_attempt(
+            mailbox,
+            bus,
+            recipient,
+            message,
+            registration,
+            attempt,
+            f"{type(error).__name__}: {error}",
+            in_order=in_order,
+        ):
+            return "reject", {"message_id": message.message_id, "disposition": "reject", "reason": "max_attempts"}
+        mailbox.record_error(recipient, message.message_id, f"{type(error).__name__}: {error}")
+        _record(
+            mailbox,
+            severity=RETRYABLE,
+            source=recipient,
+            action="retrying",
+            error=f"{type(error).__name__}: {error}",
+            error_type=type(error).__name__,
+            impact="这条消息处理失败，仍在邮箱里等待重试",
+            next_step="无需操作；下次这个邮箱收到消息时重试，重试次数用完会通知请求方",
+            message=message,
+            attempt=attempt,
+            max_attempts=registration.max_attempts,
+        )
+        _error("handler failed", recipient=recipient, message_id=message.message_id, attempt=attempt, detail=f"{type(error).__name__}: {error}")
+        return "retry", {"message_id": message.message_id, "disposition": "retry"}
+
+    if result.disposition == "reject":
+        reason = result.reason or "handler rejected message"
+        _answer_failure(mailbox, bus, message, reason, "HandlerRejected", registration, attempt, in_order=in_order)
+        mailbox.reject(recipient, message.message_id, reason, handler=registration.entrypoint, in_order=in_order)
+        return "reject", {"message_id": message.message_id, "disposition": "reject"}
+    if result.disposition == "retry":
+        reason = result.reason or "handler requested retry"
+        if _answer_last_attempt(mailbox, bus, recipient, message, registration, attempt, reason, in_order=in_order):
+            return "reject", {"message_id": message.message_id, "disposition": "reject", "reason": "max_attempts"}
+        mailbox.record_error(recipient, message.message_id, reason)
+        _record(
+            mailbox,
+            severity=RETRYABLE,
+            source=recipient,
+            action="retrying",
+            error=reason,
+            error_type="HandlerRetry",
+            impact="这条消息处理失败，仍在邮箱里等待重试",
+            next_step="无需操作；下次这个邮箱收到消息时重试，重试次数用完会通知请求方",
+            message=message,
+            attempt=attempt,
+            max_attempts=registration.max_attempts,
+        )
+        _error("handler requested retry", recipient=recipient, message_id=message.message_id, attempt=attempt, detail=result.reason)
+        return "retry", {"message_id": message.message_id, "disposition": "retry"}
+    mailbox.acknowledge(recipient, message.message_id, in_order=in_order)
+    return "ack", {"message_id": message.message_id, "disposition": "ack", "outbound": [item.message_id for item in result.outbound]}
+
+
+def _settle_exhausted(
+    mailbox: FileMailbox,
+    bus: MessageBus,
+    recipient: str,
+    message: MessageEnvelope,
+    registration: Any,
+    attempt: int,
+    *,
+    in_order: bool,
+) -> dict[str, Any]:
+    """A worker died on this message and spent its attempts without answering.
+
+    Retrying is over: tell the requester, so it stops waiting, and say why.
+    """
+    reason = f"exceeded max_attempts={registration.max_attempts}"
+    _answer_failure(mailbox, bus, message, reason, "MaxAttemptsExceeded", registration, attempt, in_order=in_order)
+    mailbox.reject(recipient, message.message_id, reason, handler=registration.entrypoint, in_order=in_order)
+    return {"message_id": message.message_id, "disposition": "reject", "reason": "max_attempts"}
 
 
 def _answer_last_attempt(
@@ -355,6 +411,8 @@ def _answer_last_attempt(
     registration: Any,
     attempt: int,
     cause: str,
+    *,
+    in_order: bool = True,
 ) -> bool:
     """The handler failed on an attempt that no retry is allowed after: settle the message now.
 
@@ -368,8 +426,10 @@ def _answer_last_attempt(
     if attempt < registration.max_attempts:
         return False
     reason = f"exceeded max_attempts={registration.max_attempts}: {cause}"
-    _answer_failure(mailbox, bus, message, reason, "MaxAttemptsExceeded", registration, attempt)
-    mailbox.reject(recipient, message.message_id, reason, handler=registration.entrypoint)
+    _answer_failure(
+        mailbox, bus, message, reason, "MaxAttemptsExceeded", registration, attempt, in_order=in_order
+    )
+    mailbox.reject(recipient, message.message_id, reason, handler=registration.entrypoint, in_order=in_order)
     return True
 
 
@@ -381,6 +441,8 @@ def _answer_failure(
     error_type: str,
     registration: Any,
     attempt: int,
+    *,
+    in_order: bool = True,
 ) -> None:
     """A dead-lettered message produces no reply at all — so answer before rejecting.
 

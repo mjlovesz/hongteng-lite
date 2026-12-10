@@ -27,7 +27,7 @@ from rsi.flow.engine import Ctx, FlowEngine
 from rsi.flow.experiment import ExperimentMachine
 from rsi.flow.machine import IllegalMessage, IllegalTransition, Machine, State, Woken, self_check
 from rsi.flow.phases import RunMachine
-from rsi.mailbox import FileMailbox
+from rsi.mailbox import FileMailbox, direct_message
 from rsi.messages import MessageEnvelope, MessageKind, MessageStatus, ProtocolError
 from rsi.post_send import MessageBus
 
@@ -765,6 +765,23 @@ class FlowTests(FlowTestCase):
         self.assertEqual(run.exp("exp1")["step"], "compare")  # measured within its own time
         self.assertEqual(run.incidents("work_failed"), [])
 
+    def test_a_parallel_mailbox_gives_every_call_its_own_time(self):
+        # eval handles its messages in parallel: a call starts as soon as it arrives, so there is
+        # no turn to wait for and no queue to count in the deadline.
+        run = self.run_(module_timeouts={"eval": 60.0}, module_max_attempts={"eval": 1}, parallel_modules={"eval"})
+        run.to_experiments()
+        run.drive("exp1", "final")
+        run.drive("exp2", "final")
+        sent_at = run.now
+        self.assertEqual(
+            [run.wait_for("eval.final", exp_id)["deadline"] - sent_at for exp_id in ("exp1", "exp2")],
+            [60.0, 60.0],
+        )
+        run.now = sent_at + 30.0
+        run.reply("eval.final", final_view("exp2"), owner="exp2")  # its own measurement, finished first
+        self.assertEqual(run.exp("exp2")["step"], "compare")
+        self.assertEqual(run.exp("exp1")["step"], "final")  # still measuring its own
+
 
 class QueueTests(unittest.TestCase):
     """A mailbox works through its mail one message at a time: a call's time starts when its turn comes."""
@@ -930,6 +947,53 @@ class DeadWorkerTests(FlowTestCase):
         self.leave("workflow", age=100.0)
         self.assertEqual(self.restart(), [])
         self.assertEqual(self.started, [])
+
+
+class ParallelMailboxPatrolTests(FlowTestCase):
+    """A mailbox with one worker per message: "nobody is on this message" is decided per message."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.mailbox = FileMailbox(self.base / "mail")
+        self.handlers = self.base / "handlers.json"
+        self.handlers.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "handlers": {
+                        "eval": {
+                            "entrypoint": "fixture:handle",
+                            "timeout": 3600,
+                            "max_attempts": 1,
+                            "mode": "detached",
+                            "parallel": True,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.started: list[str] = []
+        patching = mock.patch.object(
+            MessageBus, "_start_process", lambda bus, recipient, active_key: self.started.append(recipient)
+        )
+        patching.start()
+        self.addCleanup(patching.stop)
+        self.bus = MessageBus(self.mailbox, config_file=self.handlers, active_recipients=set())
+
+    def restart(self) -> list[str]:
+        return driver.restart_dead_workers(self.bus, self.mailbox, self.handlers, self.base / "runs", stale=0.0)
+
+    def test_a_message_somebody_is_working_on_is_not_started_again(self):
+        self.mailbox.send(direct_message(to="eval", context="being measured"))
+        claim = self.mailbox.claim_next("eval")  # a worker is on it
+        self.assertEqual(driver.stalled_mailboxes(self.mailbox, self.handlers, stale=0.0), [])
+        self.assertEqual(self.restart(), [])
+
+        claim.release()  # that worker died: its claim lock went with it, the message has nobody
+        self.assertEqual([name for name, _ in driver.stalled_mailboxes(self.mailbox, self.handlers, stale=0.0)], ["eval"])
+        self.assertEqual(self.restart(), ["eval"])
+        self.assertEqual(self.started, ["eval"])
 
 
 if __name__ == "__main__":

@@ -34,6 +34,10 @@ class HandlerRegistration:
     timeout: float = 300.0
     max_attempts: int = 5
     mode: str = "sync"
+    parallel: bool = False
+    """Whether this recipient's messages are handled in parallel: every message starts a worker
+    of its own at once, instead of queueing behind the one before it. For a module whose work is
+    self-contained per message (eval: one measurement of one experiment)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +103,7 @@ class PostSendRegistry:
             timeout = item.get("timeout", 300.0)
             max_attempts = item.get("max_attempts", 5)
             mode = item.get("mode", "sync")
+            parallel = item.get("parallel", False)
             if not isinstance(entrypoint, str) or entrypoint.count(":") != 1:
                 raise PostSendError(f"handler {recipient} requires entrypoint as package.module:function")
             if not isinstance(settings, dict):
@@ -109,9 +114,11 @@ class PostSendRegistry:
                 raise PostSendError(f"handler {recipient} max_attempts must be a positive integer")
             if mode not in ("sync", "detached"):
                 raise PostSendError(f"handler {recipient} mode must be sync or detached")
+            if not isinstance(parallel, bool):
+                raise PostSendError(f"handler {recipient} parallel must be a boolean")
             registry.register(
                 recipient,
-                HandlerRegistration(entrypoint, dict(settings), float(timeout), max_attempts, mode),
+                HandlerRegistration(entrypoint, dict(settings), float(timeout), max_attempts, mode, parallel),
             )
         return registry
 
@@ -148,7 +155,9 @@ class MessageBus:
         if registration is None:
             return DeliveryReceipt(True, appended, message.recipient, message.message_id, reason="recipient_not_registered")
         active_key = _active_key(self.mailbox, message.recipient)
-        if active_key in self.active_recipients:
+        # A parallel recipient has one worker per message, so "a worker of this mailbox is running"
+        # says nothing about this message: every send starts one.
+        if not registration.parallel and active_key in self.active_recipients:
             return DeliveryReceipt(
                 True,
                 appended,
@@ -179,7 +188,7 @@ class MessageBus:
         if registration is None:
             return False
         active_key = _active_key(self.mailbox, recipient)
-        if active_key in self.active_recipients:
+        if not registration.parallel and active_key in self.active_recipients:
             return False
         self._start_process(recipient, active_key)
         return True
@@ -191,7 +200,8 @@ class MessageBus:
         active_key: str,
         receipt: DeliveryReceipt,
     ) -> None:
-        if registration.mode == "detached":
+        if registration.parallel or registration.mode == "detached":
+            # A parallel recipient never blocks the sender: one process per message, started now.
             self._start_process(recipient, active_key)
             return
         command, cwd, environment = self._launch(recipient, active_key)

@@ -167,21 +167,27 @@ def stalled_mailboxes(
     """Registered module mailboxes whose oldest message has been waiting with nobody working on it.
 
     A worker that was killed leaves its mail where it is, and nothing starts another one — only a
-    new send to that mailbox would. A worker holds its mailbox's lock while it works, so a lock that
-    is free says there is none; mail that only just arrived is left alone, its worker may still be
-    starting.
+    new send to that mailbox would. For a serial mailbox, a worker holds the mailbox's lock while it
+    works, so a free lock means there is none; a parallel mailbox has one worker per message, so
+    what counts is whether the message's own claim is free. Mail that only just arrived is left
+    alone, its worker may still be starting.
     """
     stale = STALLED_MAIL_SECONDS if stale is None else stale
     moment = time.time() if now is None else float(now)
     found = []
-    for recipient in sorted(PostSendRegistry.from_file(handlers_file).items()):
+    for recipient, registration in sorted(PostSendRegistry.from_file(handlers_file).items().items()):
         if recipient == WORKFLOW_MAILBOX or not (mailbox.root / recipient).is_dir():
             continue  # the workflow's worker is started by the knock; a mailbox nobody wrote to has none
         try:
-            waiting = mailbox.peek(recipient, limit=1)
+            if registration.parallel:
+                waiting = mailbox.unclaimed(recipient)
+            else:
+                waiting = mailbox.peek(recipient, limit=1)
+                if waiting and worker_is_active(mailbox, recipient):
+                    continue
         except Exception:  # noqa: BLE001 - a broken mailbox must not stop the patrol
             continue
-        if waiting and _mail_age(waiting[0], moment) >= stale and not worker_is_active(mailbox, recipient):
+        if waiting and _mail_age(waiting[0], moment) >= stale:
             found.append((recipient, waiting[0]))
     return found
 

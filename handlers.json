@@ -15,7 +15,8 @@
       "settings": {},
       "timeout": 3600,
       "max_attempts": 1,
-      "mode": "detached"
+      "mode": "detached",
+      "parallel": true
     },
     "experience": {
       "entrypoint": "rsi.flow.experience:handle",

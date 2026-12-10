@@ -58,29 +58,31 @@ def _resolve_runs_root(context: HandlerContext) -> Path:
     return _runs_root(context.config_file, context.settings)
 
 
-def _registry_limits(config_file: Path) -> tuple[dict[str, float], dict[str, int]]:
-    """Deadlines and attempt limits of the registered modules, so the engine waits exactly
-    as long as each module is allowed to run."""
+def _registry_limits(config_file: Path) -> tuple[dict[str, float], dict[str, int], set[str]]:
+    """Deadlines, attempt limits and parallel mailboxes of the registered modules, so the engine
+    waits exactly as long as each module is allowed to run and queues calls where they do queue."""
     try:
         registry = PostSendRegistry.from_file(config_file)
     except (PostSendError, OSError, ValueError):
-        return {}, {}
+        return {}, {}, set()
     items = registry.items()
     return (
         {name: item.timeout for name, item in items.items()},
         {name: item.max_attempts for name, item in items.items()},
+        {name for name, item in items.items() if item.parallel},
     )
 
 
 def _engine(context: HandlerContext) -> FlowEngine:
     settings = context.settings
-    timeouts, attempts = _registry_limits(context.config_file)
+    timeouts, attempts, parallel = _registry_limits(context.config_file)
     return FlowEngine(
         runs_root=_resolve_runs_root(context),
         poll_interval=float(settings.get("poll_interval_seconds") or DEFAULT_POLL_INTERVAL_SECONDS),
         eval_dry_run=bool(settings.get("eval_dry_run", False)),
         module_timeouts=timeouts,
         module_max_attempts=attempts,
+        parallel_modules=parallel,
         step_spec_mode=str(settings.get("step_spec_mode") or steps.ENFORCE),
     )
 

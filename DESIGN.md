@@ -2095,6 +2095,7 @@ probe | develop → final → compare → prof_single → prof_multi → wrap_up
     进来"时才被检查，晚到的回执常常被放过。
 17. 模块调用的期限从"轮到它"算起（见 §25.1）：一个邮箱一次只处理一条消息，发出时按它前面还有几条调用
     给时间，前面的回了再提前。原来一律从发出时算起，并行时排在后面的调用还没开始就会被判超时。
+    （`parallel` 的邮箱一条消息一个进程、到了就开始，没有排位，期限从发出算，见 §27。）
 
 ### 24.6 已知未做
 
@@ -2102,7 +2103,7 @@ probe | develop → final → compare → prof_single → prof_multi → wrap_up
 - subAgent 发给模块的消息（如 `eval.env_save`）不是 workflow 发的，没有定义文件。
 - 卡申请被拒（`denied`）、排队中被卡池变更拒排：实验按失败收尾，SE 在本轮结果里看得到，但不记事故，
   用户不会被主动告知（旧引擎也是如此；要不要报、报成哪一级，待定）。
-- eval 一次只测一个（邮箱串行）。期限已经把排队算进去（§25.1），但排位只算本 run 发往同一邮箱的调用。
+- eval 一条消息一个进程（§27）；排位只对串行邮箱有意义，且只算本 run 发往同一邮箱的调用。
 - driver 重拉 worker 的记忆（冷却、次数）只在 driver 进程里，driver 重启后重新计数。
 
 **测试**：
@@ -2182,14 +2183,14 @@ probe | develop → final → compare → prof_single → prof_multi → wrap_up
 - worker 被硬杀：下一轮巡视（默认 5 秒一轮）加上 15 秒的宽限，新 worker 就起来了。它接着处理队列——死在
   那条消息上的调用，尝试次数已经记在案：eval（`max_attempts=1`）当场回 `exceeded max_attempts=1`、进死信，
   只失败它所属的实验；还有次数的模块从下一次接着重试。
-- 几个实验同时申请最终测试：第一个的期限是发出后 `timeout`，第二个是 `2 × timeout`……第一个测完，第二个
+- 串行邮箱同时来几条调用：第一个的期限是发出后 `timeout`，第二个是 `2 × timeout`……第一个测完，第二个
   的期限改成"从现在起 `timeout`"。每个调用都拿到自己完整的一份时间，排队本身不再导致超时。
 - 刚到的信不算（它的 worker 可能还在启动）；有人持锁的邮箱不动。
 
 **边界 / 没改的**：
 
-- eval 仍然一次只测一个。并发要改 msg 核心的锁粒度、确认 eval 的 handler 并发安全，而且几个实验同时压测
-  会互相扰动测量结果——要不要并发，另行决定。
+- eval 现在一条消息一个进程、并行测（2026-12-10 用户定，见 §27）；串行模块（resource / compare /
+  experience）的排位与期限规则不变。
 - 排位只算本 run 发往同一邮箱的调用；同一个邮箱里若有别的 run 的调用排在前面，不在计算内。
 - 重拉的记忆（冷却、次数）只在 driver 进程里，driver 重启后重新计数。
 - 模块本身起不来（entrypoint 配错、一启动就死）：worker 自己每次启动都会记一条 FATAL（§22），巡视最多再
@@ -2213,8 +2214,8 @@ probe | develop → final → compare → prof_single → prof_multi → wrap_up
 - `tests/test_flow_recovery.py` 6 个场景（真邮箱、真 worker 循环、真 workflow handler、真模块、真 driver，
   只是不起子进程）：基线采 prof 时 eval 的 worker 死掉（只损失 prof，run 接着走）；基线最终测试时 worker
   死掉（收场还卡后 run FAILED）；并行时死 worker 留下的一条调用只失败它自己的实验；死后没有后续消息，
-  期限一到由 driver 叫醒判定（巡视不在时的兜底）；worker 被硬杀后由巡视拉起，不等期限；两个实验排队测，
-  不因等待被判超时。
+  期限一到由 driver 叫醒判定（巡视不在时的兜底）；worker 被硬杀后由巡视拉起，不等期限；两个实验并行测，
+  各自拿到自己的一份时间（§27）。
 - `tests/test_worker_restart.py` 1 项（真进程）：真杀掉一个正在干活的 worker → 锁随进程消失 → driver 重拉
   一个新进程 → 两条消息都被处理完，没有记成崩溃。
 
@@ -2243,3 +2244,51 @@ probe | develop → final → compare → prof_single → prof_multi → wrap_up
 `sendmsg.py` / `ackmsg.py` / `readmsg.py`。
 
 全量单测 184 项通过（删掉 14 项旧引擎用例）。
+
+---
+
+## 27. 邮箱并发处理：eval 一条消息一个进程（2026-12-10）
+
+用户的口径："邮箱不是指定了发给谁么？只取自己的不就好了么。eval 本来就可以并行，取了立刻开始发，下一个
+消息来了再启动一个进程去发送吧。eval 没有串行限制。其他的可以分析一下，默认串行处理吧。eval 处理的时候，
+需要知道处理完了之后，结果应该发给谁，这样就不会乱了。"
+
+**为什么原来会串行**：`post_send` 每次 send 都拉起一个一次性 worker 进程（不常驻），但 worker 的工作是"把
+这个邮箱排队的消息逐条处理完"，靠 `peek` 看队头、`ack` 推游标。`peek` 不消费，两个进程同时看队头就会拿到
+同一条消息（同一个测量跑两遍、两个 aiperf 打同一个服务）。所以 msg 核心给每个邮箱一把锁，一次只放一个
+worker 进去——进程是一次性的，串行来自这把锁。
+
+**改法：一条消息一个进程，认领代替排队。**
+
+| 哪里 | 改了什么 |
+|---|---|
+| `handlers.json` / `post_send.py` | registration 加 `parallel`（默认 false）。eval 设 true：每条消息都拉起一个进程、不等发送方，也不再拿"这个邮箱已有 worker"去重（对一条消息一个进程没有意义）。其余模块串行不变。 |
+| `mailbox.py` | 认领：`claim_next` 在邮箱锁里按顺序找"第一个没人认领的消息"，记一次尝试、写认领记录，并持有**这条消息自己的 OS 锁**（`claims/<hash>.lock`）后返回；`acknowledge` / `reject` 加 `in_order=False`（游标本来就支持乱序 ack，原来只是禁止）；`release_claim` / `unclaimed` 给重试与巡视用。 |
+| `handler_worker.py` | 串行邮箱：老路径（拿邮箱锁、按序清队列）。并行邮箱：循环"认领一条 → 处理 → ack"，每条消息的整个处理过程只有它自己占着；进程死了 OS 收回认领锁，消息回到可认领状态——认领不需要过期时间。 |
+| `flow/engine.py` | 并行邮箱的调用不排位：期限从发出算（`now + timeout`）；串行邮箱仍按"排在第几位"给期限（§25.1）。 |
+| `flow/driver.py` | 巡视对并行邮箱看"这条消息的认领锁空不空"，而不是"邮箱锁有没有人"：有旧消息且没人认领就重拉，有人在测就不动。 |
+
+**回执去哪**：按消息走——`reply_envelope` 把结果发给这条请求的 `actor`（谁发的），并把请求里的 `call_id`
+原样带回，所以并发的测量各回各的调用，不会串。
+
+**现在的行为**：
+- eval：两个实验同时要最终测试 → 两个进程同时测，各自从发出算一个 `timeout`；先测完先回执，ack 乱序没问题。
+- 串行模块（resource / compare / experience）：不变，一个邮箱一次一个 worker、按序处理。
+- worker 被硬杀：那条消息的认领随进程消失，下一条发往 eval 的消息起的进程（或 driver 巡视重拉的）会接手；
+  `max_attempts=1` 的那条当场回 `exceeded max_attempts=1`，只失败它所属的实验。
+
+**边界**：
+- 并发度不设上限（用户明确"eval 没有串行限制"）。多个 aiperf 同时跑会共享客户端的 CPU / 网卡与宿主资源，
+  测量会互相扰动；兜底是 `compare` 的 `evaluation.max_cv`（波动超阈值判 BLOCKED）。需要时限流可以再给
+  registration 加 `concurrency`。
+- 每条消息留一个空的认领锁文件（几字节），ack 后不删（Windows 上删一个可能正被别的进程打开过的文件更麻烦）；
+  `claims.json` 里的记录在 ack / reject / 重试时清掉。
+- 串行邮箱仍用"邮箱锁"判断 worker 死活，并行邮箱用认领锁判断——两套都只在 driver 的巡视里用。
+
+**测试**：
+- `tests/test_parallel_mailbox.py`（9 项）：认领、放回、被杀后接手、乱序 ack（`ClaimTests`）；两个真进程同时
+  处理同一邮箱的两条消息、一个被杀另一个接手、已被认领的消息抓不到（`ParallelWorkerTests`）；每条消息都拉起、
+  串行邮箱仍会去重（`ParallelSendTests`）。
+- `tests/test_flow_machine.py`：并行邮箱的两个调用各拿一份完整期限；driver 对并行邮箱按认领判断死没死。
+- `tests/test_flow_recovery.py`：演练用的 handlers.json 与仓库一致（eval 并行），6 个场景全部走并行路径。
+- 全量单测 195 项通过。

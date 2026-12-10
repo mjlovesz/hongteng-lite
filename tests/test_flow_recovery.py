@@ -6,8 +6,9 @@ the msg core does: real mailboxes, the real worker loop (`handler_worker`), the 
 handler (`rsi.flow.handler:handle`), the real modules, the real driver patrol. Only no OS
 processes: the test is the one that runs each worker, the way the bus and the driver start them.
 
-Also here, because it is about real mail: several experiments whose final tests queue up in eval's
-mailbox are measured one after the other without being timed out for the waiting.
+Also here, because it is about real mail: eval handles its messages in parallel (one process per
+message, as the repository's handlers.json says), so several experiments' final tests are being
+measured at the same time without either waiting for a turn.
 """
 
 import copy
@@ -64,12 +65,19 @@ def dying_on(message_type: str, real: Any) -> Any:
 def start_in_process_workers(base: Path) -> Any:
     """Make the bus never start a worker as a process, for the workspace under `base`.
 
-    It asks the environment for the mailboxes whose worker is already active; this test is that
-    worker. And if the environment were ever ignored, it must not quietly become a slow test.
+    It asks the environment for the mailboxes whose worker is already active, and this test is the
+    workers: `settle` starts one for every mailbox that got mail (a parallel mailbox gets one per
+    message, all of them run here). If a process were ever started anyway, that must not quietly
+    become a slow test.
     """
     root = (base / ".rsi" / "mailbox").resolve()
     active = json.dumps(sorted(f"{root}::{name}" for name in ("workflow", *MODULES)))
-    started = [mock.patch.dict(os.environ, {ACTIVE: active})]
+    started = [
+        mock.patch.dict(os.environ, {ACTIVE: active}),
+        # A parallel mailbox is started by every send, whatever is running: the worker itself is
+        # run in-process here, so there is nothing to start.
+        mock.patch.object(MessageBus, "_start_process", lambda *args, **kwargs: None),
+    ]
     for name in ("run", "Popen"):
         started.append(
             mock.patch(f"rsi.post_send.subprocess.{name}", side_effect=AssertionError("run the workers in-process"))
@@ -105,6 +113,8 @@ class MailedRun:
         for name, (entrypoint, timeout, attempts) in MODULES.items():
             handlers[name] = {"entrypoint": entrypoint, "settings": {}, "timeout": timeout, "max_attempts": attempts}
         handlers["eval"]["timeout"] = MODULES["eval"][1]
+        # The repository's own handlers.json: eval handles its messages in parallel, one per process.
+        handlers["eval"]["parallel"] = True
         self.config.write_text(json.dumps({"version": 2, "handlers": handlers}), encoding="utf-8")
         # What each mailbox already holds. A worker is started for a mailbox only when more arrives.
         self._seen: dict[str, int] = {name: 0 for name in ("workflow", *MODULES)}
@@ -222,13 +232,17 @@ class MailedRun:
         """The worker that picked this call up was killed: its attempt is on record, nobody answered.
 
         The message is looked up by `call_id`: the worker that sent it rewrote its id on the way out.
-        The worker this send started is the one that died, so this send must not start another.
+        eval's mailbox is a parallel one, so what the killed worker leaves is its claim record and an
+        attempt — and its claim lock (an OS lock) went with the process, which is exactly what the
+        patrol looks for. The worker this send started is the one that died, so it starts no other.
         """
         request = MessageEnvelope.from_dict(wait["sent"])
         stuck = next(
             item for item in self.mailbox.peek(request.recipient) if item.payload.get("call_id") == request.payload["call_id"]
         )
-        self.mailbox.record_attempt(stuck.recipient, stuck.message_id)
+        claim = self.mailbox.claim_next(request.recipient)
+        assert claim is not None and claim.message.message_id == stuck.message_id, "the stuck call is not next in line"
+        claim.release()
         self._seen[stuck.recipient] = self.mailbox.unread_count(stuck.recipient)
         return stuck
 
@@ -453,18 +467,19 @@ class RecoveryTests(unittest.TestCase):
             run.answer("exp.develop_experiment", {"exp_id": "exp2", "endpoint": ENDPOINT}, owner="exp2")
             self.assertEqual((run.exp("exp2")["step"], run.exp("exp2")["verdict"]), ("wrap_up", "BLOCKED"))
 
-    def test_experiments_measured_one_behind_the_other_are_not_timed_out_for_waiting(self):
+    def test_experiments_measured_in_parallel_each_get_their_own_time(self):
         run = self.resumed()
         run.limit_eval(120.0)
         for exp_id in ("exp1", "exp2"):
             run.answer("exp.develop_experiment", {"exp_id": exp_id, "endpoint": ENDPOINT}, owner=exp_id, settle=False)
-            run.worker("workflow")  # the final test is asked for; eval's worker is not started yet
+            run.worker("workflow")  # the final test is asked for; eval's worker is started per message
         first, second = run.wait("eval.final", "exp1"), run.wait("eval.final", "exp2")
         self.assertEqual(run.mailbox.unread_count("eval"), 2)
-        self.assertEqual(first["deadline"] - first["sent_at"], 120.0)  # eval's limit, from handlers.json
-        self.assertAlmostEqual(second["deadline"] - first["deadline"], 120.0, delta=1.0)  # it may wait for a whole measurement
+        for wait in (first, second):
+            # No turn to wait for: each call is given its own measurement time from when it was sent.
+            self.assertEqual(wait["deadline"] - wait["sent_at"], 120.0)
 
-        run.settle()  # eval measures both, one after the other
+        run.settle()  # both are measured (here one worker after the other, in a real deployment both at once)
         self.assertEqual([run.exp(exp_id)["step"] for exp_id in ("exp1", "exp2")], ["wrap_up", "wrap_up"])
         self.assertEqual(run.incidents("work_failed"), [])
 
