@@ -901,6 +901,36 @@ class ControlPlaneTests(unittest.TestCase):
             "exp_id": "exp0",
             "result_md": str(cls.workdir / "exp9_20261209_topology" / "RESULT.md"),
         }
+        # 立项契约：页面要把每条约定都摊开
+        cls.contract_path = cls.workdir / "contract.yaml"
+        cls.contract_path.write_text(
+            "schema_version: 1\nproject:\n  name: demo\nscenario:\n  isl: 13824\n  osl: 750\n",
+            encoding="utf-8",
+        )
+        stored["contract_path"] = str(cls.contract_path)
+        stored["contract"] = {
+            "schema_version": 1,
+            "project": {"name": "demo", "code_path": "/workspace/demo"},
+            "scenario": {"isl": 13824, "osl": 750, "average_prefix_cache": 0.4, "dataset": "xhs", "seed": 42},
+            "constraints": {"percentile": "p50", "ttft_ms": 500, "tpot_ms": 10},
+            "target": {"qps_per_card": 0.12},
+            "optimization": {"allowed_surfaces": ["engine", "operator"], "allow_lossy": False,
+                             "allow_spec_decode": True, "forbidden": ["换模型"]},
+            "accuracy": {"enabled": False, "dataset": "gsm8k", "max_drop": 0.01},
+            "environment": {
+                "servers": ["127.0.0.1:6173"],
+                "machines": [{"server": "127.0.0.1:6173", "cards": ["davinci8", "davinci9"]}],
+                "weights": "/mnt/models/qwen4",
+                "image": "quay.io/ascend/vllm-ascend@sha256:fd7cf649",
+            },
+            "engine": {"name": "vllm", "version": "v0.34.0",
+                       "start_cmd": "vllm serve /mnt/models/qwen4 --tensor-parallel-size 2 --port <PORT>",
+                       "config": {}},
+            "evaluation": {"concurrencies": [1, 2, 4], "min_qps_improvement_ratio": 0.03, "max_cv": 0.05},
+            "execution": {"max_cycles": 10, "experiments_per_round": 5, "baseline_cards": 2},
+            "review": {"window_seconds": 1800, "auto_project_accept": True},
+            "notes": "[人确认] scenario.isl=13824：按业务口径。[探测] 6173 前 4 卡已空。[沿用] project.name=demo。",
+        }
         state_path.write_text(json.dumps(stored, ensure_ascii=False), encoding="utf-8")
         # 空注册表：命令只落盘、不触发任何 worker（测试不启动子进程）
         cls.handlers = cls.workdir / "handlers-empty.json"
@@ -1051,6 +1081,25 @@ class ControlPlaneTests(unittest.TestCase):
         self.assertIn("基线有没有单独的分析报告", page)
         self.assertIn("baseline.result_md", page)
         self.assertIn("基线", page)
+
+    def test_contract_page_shows_every_agreement(self) -> None:
+        base = self.read_only.server_address[1]
+        page = self.get(base, f"/r/{self.run_id}/contract")
+        for token in (
+            "场景与口径", "isl", "13824", "延迟约束", "ttft_ms", "目标", "qps_per_card",
+            "优化边界", "allowed_surfaces", "环境与机器", "davinci8", "引擎", "start_cmd",
+            "评估口径", "min_qps_improvement_ratio", "运行控制", "max_cycles",
+            "人评窗口", "window_seconds",
+        ):
+            self.assertIn(token, page, token)
+        # 备注里的 [人确认] / [探测] / [沿用] 单独摊成表
+        self.assertIn("立项备注", page)
+        self.assertIn("人确认", page)
+        self.assertIn("按业务口径", page)
+        # 原文接口
+        raw = self.get(base, f"/api/run/{self.run_id}/contract")
+        self.assertIn("schema_version: 1", raw)
+        self.assertIn("isl: 13824", raw)
 
     def test_report_raw_endpoint(self) -> None:
         base = self.read_only.server_address[1]

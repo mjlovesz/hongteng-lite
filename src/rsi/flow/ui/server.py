@@ -31,6 +31,7 @@ PAGES = {
     "experiments": pages.experiments_page,
     "experience": pages.experiences_page,
     "reports": pages.reports_page,
+    "contract": pages.contract_page,
     "incidents": pages.incidents,
     "bus": pages.bus,
 }
@@ -326,6 +327,34 @@ class Context:
 
     def report_url(self, doc_id: str) -> str:
         return f"/api/run/{self.run_id}/report?doc={doc_id}"
+
+    # -------------------------------------------------------------- 契约
+
+    @property
+    def contract(self) -> dict[str, Any]:
+        state = self.state or {}
+        data = state.get("contract")
+        return data if isinstance(data, dict) else {}
+
+    @property
+    def contract_text(self) -> str:
+        """`contract.yaml` 原文（路径由账本 `contract_path` 给，必须落在 workdir 里）。"""
+        state = self.state or {}
+        raw = state.get("contract_path")
+        if not isinstance(raw, str) or not raw:
+            return ""
+        path = Path(raw)
+        try:
+            path.resolve().relative_to(self.workspace.root)
+        except (OSError, ValueError):
+            return ""
+        try:
+            return facts.read_bytes_quickly(path).decode("utf-8", "replace")
+        except OSError:
+            return ""
+
+    def contract_url(self) -> str:
+        return f"/api/run/{self.run_id}/contract"
 
     def experience_text_url(self, experience_id: str) -> str:
         """一条经验的纯文本（`text/plain`），拷不出来时可以直接开这个链接全选。"""
@@ -722,6 +751,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if tail == ["experiments.json"]:
             self._json(200, {"ok": True, "data": {"rows": ctx.experiments}})
+            return
+        if tail == ["contract"]:
+            text = ctx.contract_text
+            if not text:
+                self._fail(404, "not_found", "contract.yaml 读不到（账本 contract_path 为空或在 workdir 之外）")
+                return
+            self._text(text, filename="contract.yaml")
             return
         if tail == ["report"]:
             doc = self._first(query, "doc") or ""

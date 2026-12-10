@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 from typing import Any, Iterable
 
 from . import charts
@@ -20,7 +21,7 @@ from . import view
 
 # 页面 id -> 左侧导航里的名字（顺序即导航顺序）。
 NAV_GROUPS = (
-    ("观测", (("overview", "总览"), ("chain", "交互链"), ("state", "状态机"))),
+    ("观测", (("overview", "总览"), ("contract", "立项契约"), ("chain", "交互链"), ("state", "状态机"))),
     ("调优", (("waits", "等待簿"), ("experiments", "实验"), ("reports", "分析报告"))),
     ("沉淀", (("experience", "经验"), ("incidents", "事故"), ("bus", "总线"), ("steps", "定义"), ("about", "说明"))),
 )
@@ -1094,6 +1095,167 @@ def _events_block(ctx: Any) -> str:
 
 
 # ----------------------------------------------------------------------
+# 立项契约（把约定全部摊开）
+# ----------------------------------------------------------------------
+
+CONTRACT_SECTIONS = (
+    ("project", "项目"),
+    ("scenario", "场景与口径"),
+    ("constraints", "延迟约束"),
+    ("target", "目标"),
+    ("optimization", "优化边界"),
+    ("accuracy", "精度"),
+    ("environment", "环境与机器"),
+    ("engine", "引擎"),
+    ("evaluation", "评估口径"),
+    ("execution", "运行控制"),
+    ("review", "人评窗口"),
+    ("extra", "其他约定"),
+)
+CONTRACT_LABELS = dict(CONTRACT_SECTIONS)
+# notes 里这些方括号标记是"这条约定是怎么来的"，单独摊成一张表
+NOTE_TAGS = ("人确认", "探测·前序已校验", "探测", "沿用")
+_NOTE_PATTERN = re.compile(
+    r"\[(" + "|".join(re.escape(tag) for tag in NOTE_TAGS) + r")\](.*?)(?=\[(?:"
+    + "|".join(re.escape(tag) for tag in NOTE_TAGS)
+    + r")\]|$)",
+    re.S,
+)
+
+
+def contract_page(ctx: Any) -> str:
+    contract = ctx.contract
+    if not contract:
+        body = callout(
+            "账本里没有冻结的契约",
+            "<p class=\"small\">这个 run 的 <code>state[\"contract\"]</code> 还是空的——契约要在 "
+            "<code>ALIGN_CONTRACT</code> 阶段由 SE 对齐、workflow 固化成 <code>contract.yaml</code> 之后才有。</p>",
+            "warn",
+        )
+        return _page(ctx, title="立项契约", active="contract", body=body, subtitle="契约还没冻结")
+
+    raw = ctx.contract_text
+    notes = str(contract.get("notes") or "")
+    path = (ctx.state or {}).get("contract_path")
+    body = [
+        callout(
+            "这份契约是什么",
+            "<p class=\"small\">立项时与人确认过的全部约定都冻结在这里（<code>contract.yaml</code>），"
+            "run 全程按它走：场景口径、约束与目标、有效判定、优化与精度边界都从这里读。"
+            "<b>观察台只显示、不改</b>——要改契约就得重开 run（可比性指纹会变）。</p>"
+            f'<p class="small muted">文件：<code>{esc(path or "—")}</code>'
+            f' · schema v{esc(contract.get("schema_version") or "?")}'
+            + (f' · <a href="{esc(ctx.contract_url())}" target="_blank" rel="noopener">原文</a>' if raw else "")
+            + "</p>",
+            "why",
+        ),
+        '<div class="grid">',
+        _contract_notes_block(notes),
+    ]
+    for key, label in CONTRACT_SECTIONS:
+        if key not in contract:
+            continue
+        wide = _contract_is_wide(contract[key])
+        body.append(
+            f'<div class="card {"col-12" if wide else "col-6"}" id="sec-{esc(key)}">'
+            f'<div class="card-head"><div class="card-title"><span class="dot"></span>{esc(label)}</div>'
+            f'<div class="card-sub">{esc(key)}</div></div>'
+            f'<div class="card-body" style="padding:0">{_contract_value_table(contract[key])}</div></div>'
+        )
+    unknown = [key for key in contract if key not in CONTRACT_LABELS and key != "notes"]
+    if unknown:
+        body.append(
+            '<div class="card col-12"><div class="card-head"><div class="card-title"><span class="dot"></span>'
+            f'未分类字段</div><div class="card-sub">{esc("、".join(unknown))}</div></div>'
+            f'<div class="card-body" style="padding:0">{_contract_value_table({k: contract[k] for k in unknown})}</div></div>'
+        )
+    body.append("</div>")
+    if raw:
+        body.append(panel(details("contract.yaml 原文", pre(raw, limit=20000), key="contract:raw"), title=""))
+    return _page(
+        ctx,
+        title="立项契约",
+        active="contract",
+        body="".join(body),
+        subtitle="冻结的约定：场景口径、约束、目标、优化与精度边界、环境与引擎、评估与运行控制——一条不漏列出来",
+    )
+
+
+def _contract_is_wide(value: Any) -> bool:
+    """长字符串（启动命令）或"一组机器"这种结构占整行；其余两列排。"""
+    if isinstance(value, str):
+        return len(value) > 160
+    if isinstance(value, list):
+        return bool(value) and isinstance(value[0], dict)
+    if isinstance(value, dict):
+        return any(isinstance(item, (list, dict)) and item for item in value.values())
+    return False
+
+
+def _contract_value_table(value: Any) -> str:
+    return table(["约定项", "值"], _contract_rows(value))
+
+
+def _contract_rows(value: Any, prefix: str = "") -> list[list[str]]:
+    """把一段契约摊成 (键, 值) 行：字典递归成 `a.b`；列表用顿号或"每台一行"。"""
+    rows: list[list[str]] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            rows.extend(_contract_rows(item, f"{prefix}{key}."))
+        if not value:
+            rows.append([mono(prefix.rstrip(".") or "值"), esc("（空）")])
+        return rows
+    if isinstance(value, list):
+        if value and all(isinstance(entry, dict) for entry in value):
+            for index, entry in enumerate(value, 1):
+                pairs = "、".join(f"{key}={_contract_scalar(val)}" for key, val in entry.items())
+                rows.append([mono(f"{prefix.rstrip('.')}[{index}]"), esc(pairs)])
+            return rows
+        text = "、".join(_contract_scalar(item) for item in value)
+        rows.append([mono(prefix.rstrip(".") or "值"), esc(text or "（空）")])
+        return rows
+    text = _contract_scalar(value)
+    long = len(text) > 90 or "\n" in text
+    rows.append([mono(prefix.rstrip(".") or "值"), pre(text) if long else esc(text)])
+    return rows
+
+
+def _contract_scalar(value: Any) -> str:
+    if value is None:
+        return "—"
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, dict):
+        return "{" + "、".join(f"{key}={_contract_scalar(val)}" for key, val in value.items()) + "}" if value else "（空）"
+    return str(value) if str(value) else "（空）"
+
+
+def _contract_notes_block(notes: str) -> str:
+    """`notes` 是立项说明，里面用 `[人确认]` / `[探测]` / `[沿用]` 标了每条约定的来历。"""
+    if not notes.strip():
+        return ""
+    items = [
+        {"tag": match.group(1), "text": " ".join(match.group(2).split())}
+        for match in _NOTE_PATTERN.finditer(notes)
+    ]
+    rendered = []
+    for item in items:
+        kind = {"人确认": "warn", "探测": "info", "探测·前序已校验": "info", "沿用": "dim"}.get(item["tag"], "dim")
+        rendered.append([badge(item["tag"], kind), esc(item["text"])])
+    table_html = table(["来历", "约定 / 说明"], rendered) if rendered else ""
+    rest = _NOTE_PATTERN.sub("", notes).strip()
+    extra = f'<blockquote><p class="small">{esc(rest)}</p></blockquote>' if len(rest) > 40 else ""
+    return (
+        '<div class="card col-12"><div class="card-head"><div class="card-title">'
+        '<span class="dot" style="background:var(--warn)"></span>立项备注（每条约定是怎么来的）</div>'
+        f'<div class="card-sub">{len(items)} 条带标记 · {len(notes)} 字</div></div>'
+        f'<div class="card-body" style="padding:0">{table_html}{extra}</div></div>'
+    )
+
+
+# ----------------------------------------------------------------------
 # 分析报告（SE 复盘 / 实验卡 / RESULT.md）
 # ----------------------------------------------------------------------
 
@@ -1734,6 +1896,7 @@ __all__ = [
     "about",
     "bus",
     "chain",
+    "contract_page",
     "experiences_page",
     "frag_chain",
     "frag_experience",
