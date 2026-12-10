@@ -205,7 +205,7 @@ def review_package(ctx: Any, wait: dict[str, Any], reply: Any) -> None:
                 "command": "experience.review",
                 "payload": {
                     "review_id": review["review_id"],
-                    "decision": "accept | reject | retire | edit",
+                    "decision": "accept | reject | retire | edit | skip",
                     "experience_ids": review["exp_ids"],
                     "patch": "only for edit: the fields to change",
                 },

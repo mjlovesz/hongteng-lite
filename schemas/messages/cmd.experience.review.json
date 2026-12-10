@@ -6,7 +6,7 @@
   "to": "workflow",
   "inputs": {
     "experience_ids": {"type": "list[str]", "required": true, "allow_empty": false},
-    "decision"      : {"type": "enum", "required": true, "enum": ["accept", "reject", "retire", "edit"]},
+    "decision"      : {"type": "enum", "required": true, "enum": ["accept", "reject", "retire", "edit", "skip"]},
     "reviewer"      : {"type": "str", "required": false},
     "review_id"     : {"type": "str", "required": false},
     "patch"         : {"type": "dict", "required": false, "nullable": true},

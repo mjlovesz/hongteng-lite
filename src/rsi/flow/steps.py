@@ -451,8 +451,8 @@ def review_decision_valid(payload: Mapping[str, Any], context: Mapping[str, Any]
     """校验评审命令的 decision 取值，以及 edit 时必须带 patch。
     把 decision 归一成小写后要求属于 accept / reject / retire / edit，decision=edit 时再要求 patch 是对象。"""
     decision = str(payload.get("decision") or "").strip().lower()
-    if decision not in {"accept", "reject", "retire", "edit"}:
-        return [Violation("decision", "enum", "decision 必须是 accept / reject / retire / edit 之一")]
+    if decision not in {"accept", "reject", "retire", "edit", "skip"}:
+        return [Violation("decision", "enum", "decision 必须是 accept / reject / retire / edit / skip 之一")]
     if decision == "edit" and not isinstance(payload.get("patch"), dict):
         return [Violation("patch", "required", "decision=edit 必须带 patch 对象")]
     return []
