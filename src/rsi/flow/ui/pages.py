@@ -147,10 +147,8 @@ def _nav(ctx: Any, active: str) -> str:
         links.append(f'<div class="nav-label">{esc(group)}</div>')
         for key, label in items:
             klass = ' class="here"' if key == active else ""
-            badge_html = (
-                f'<span class="badge">{esc(badges[key])}</span>' if badges.get(key) and key == active else
-                (f'<span class="badge">{esc(badges[key])}</span>' if badges.get(key) else "")
-            )
+            # 徽标靠右、不换行（`.nav a` 是 row 布局 + `.nav a .badge{margin-left:auto}`）
+            badge_html = f'<span class="badge">{esc(badges[key])}</span>' if badges.get(key) else ""
             links.append(f'<a{klass} href="{esc(ctx.url(key))}">{esc(label)}{badge_html}</a>')
     if ctx.track:
         links.append('<div class="nav-label">阶段</div>')
@@ -1338,14 +1336,14 @@ def _doc_list(ctx: Any, docs: list[dict[str, Any]], selected: dict[str, Any] | N
             continue
         blocks.append(f'<div class="nav-label">{esc(items[0]["kind_label"])}（{len(items)}）</div>')
         for item in items:
-            here = ' class="here"' if selected is not None and item["id"] == selected["id"] else ""
+            here = ' here' if selected is not None and item["id"] == selected["id"] else ""
             flags = ""
             if item["current"]:
                 flags += badge("当前", "acc")
             if item["baseline"]:
                 flags += badge("基线", "warn")
             blocks.append(
-                f'<a{here} href="{esc(ctx.doc_link(item))}" title="{esc(item["rel"])}">'
+                f'<a class="doclist-item{here}" href="{esc(ctx.doc_link(item))}" title="{esc(item["rel"])}">'
                 f'<span style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
                 f'{esc(item["title"])}</span>'
                 f'<span class="note">{esc(item["mtime_text"])} · {esc(item["bytes_text"])}</span>{flags}</a>'
