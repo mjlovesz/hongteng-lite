@@ -280,6 +280,8 @@ def worker_is_active(mailbox: FileMailbox, recipient: str) -> bool:
 
     A worker holds the mailbox's lock from its first message to its last, and the OS takes that
     lock away when the process dies — so "the lock is taken" means "a worker is still on it".
+    The OS may still report it as taken for a moment after a process was killed, so this answers
+    "was a worker on it a moment ago" rather than a precise instant.
     """
     lock = FileLock(worker_lock(mailbox, recipient), timeout=0.0)
     try:

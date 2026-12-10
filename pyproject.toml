@@ -10,7 +10,6 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.scripts]
-rsi = "rsi.cli:main"
 readmsg = "rsi.message_cli:readmsg_main"
 sendmsg = "rsi.message_cli:sendmsg_main"
 ackmsg = "rsi.message_cli:ackmsg_main"

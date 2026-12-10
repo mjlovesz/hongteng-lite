@@ -81,7 +81,8 @@ class KilledWorkerTests(unittest.TestCase):
         killed.wait(timeout=30)
         started.unlink()
         self.assertEqual(self.mailbox.unread_count("eval"), 2)
-        self.assertFalse(worker_is_active(self.mailbox, "eval"))  # its lock died with it
+        # The OS can take a moment to drop the lock of a process that was just terminated.
+        self.wait_for(lambda: not worker_is_active(self.mailbox, "eval"), "its lock is still there")
 
         bus = MessageBus(self.mailbox, config_file=self.handlers, active_recipients=set())
         self.assertEqual(

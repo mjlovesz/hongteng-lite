@@ -17,8 +17,6 @@ from rsi.incident import BYPASS, FATAL, RETRYABLE, IncidentLog
 from rsi.mailbox import FileMailbox, direct_message
 from rsi.messages import MessageEnvelope, MessageKind
 from rsi.post_send import MessageBus, PostSendError, PostSendRegistry, worker_is_active
-from rsi.state import FileRunRepository, RunStatus
-from rsi.workflow import WorkflowEngine
 
 PROJECT = Path(__file__).resolve().parents[1]
 
@@ -63,53 +61,6 @@ def send(root, handlers, message_file, *, environment=None):
 
 
 class PostSendTests(unittest.TestCase):
-    def test_registered_recipient_runs_standard_handler_and_acknowledges(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            base = Path(temporary)
-            mailbox_root = base / "mailbox"
-            run_root = base / "runs"
-            engine = WorkflowEngine(FileRunRepository(run_root))
-            state = engine.create_run()
-            engine.start(state.run_id)
-            command = MessageEnvelope.command(
-                run_id=state.run_id,
-                message_type="run.stop",
-                payload={"reason": "post-send-test"},
-                idempotency_key="post-send-stop",
-                actor="user",
-                recipient="workflow",
-            )
-            message_file = base / "command.json"
-            message_file.write_text(command.to_json(), encoding="utf-8")
-            handlers = base / "handlers.json"
-            handlers.write_text(
-                json.dumps(
-                    {
-                        "version": 2,
-                        "handlers": {
-                            "workflow": {
-                                "entrypoint": "rsi.workflow_handler:handle",
-                                "settings": {
-                                    "runs_root": str(run_root),
-                                    "knowledge_root": str(base / "knowledge"),
-                                },
-                            }
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-            sent = send(mailbox_root, handlers, message_file)
-            self.assertEqual(sent.returncode, 0, sent.stderr)
-            result = json.loads(sent.stdout)
-            self.assertTrue(result["delivered"])
-            self.assertTrue(result["triggered"])
-            self.assertEqual(result["handler"], "rsi.workflow_handler:handle")
-            mailbox = FileMailbox(mailbox_root)
-            self.assertEqual(mailbox.unread_count("workflow"), 0)
-            self.assertEqual(engine.get_state(state.run_id).status, RunStatus.STOPPED)
-            self.assertEqual(mailbox.history("mainAgent")[-1].message_type, "control.stop")
-
     def test_handler_failure_leaves_message_unacknowledged(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
@@ -630,6 +581,13 @@ class WorkerLivenessTests(unittest.TestCase):
         (self.base / "release").write_text("yes", encoding="utf-8")
         worker.wait(timeout=60)
 
+    def wait_until_free(self) -> None:
+        """A just-exited process's lock is dropped a moment after it exits, not the instant it does."""
+        deadline = time.monotonic() + 5
+        while worker_is_active(self.mailbox, "slow"):
+            self.assertLess(time.monotonic(), deadline, "the lock outlived the worker")
+            time.sleep(0.01)
+
     def test_the_lock_of_a_mailbox_says_whether_a_worker_is_on_it(self):
         self.mailbox.send(direct_message(to="slow", context="take your time"))
         self.assertFalse(worker_is_active(self.mailbox, "slow"))
@@ -640,7 +598,7 @@ class WorkerLivenessTests(unittest.TestCase):
         finally:
             self.let_go(worker)
         self.assertEqual(worker.returncode, 0)
-        self.assertFalse(worker_is_active(self.mailbox, "slow"))  # done and gone
+        self.wait_until_free()  # done and gone
         self.assertFalse(worker_is_active(self.mailbox, "never-written-to"))
 
     def test_a_worker_that_waits_in_vain_for_a_busy_mailbox_leaves_quietly(self):

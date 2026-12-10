@@ -2217,3 +2217,29 @@ probe | develop → final → compare → prof_single → prof_multi → wrap_up
   不因等待被判超时。
 - `tests/test_worker_restart.py` 1 项（真进程）：真杀掉一个正在干活的 worker → 锁随进程消失 → driver 重拉
   一个新进程 → 两条消息都被处理完，没有记成崩溃。
+
+---
+
+## 26. 仓库精简（2026-12-10）
+
+旧的被动状态机（`WorkflowEngine` 与它那一套 run 状态）在 `src/rsi/flow` 重构后不再被任何活代码使用。
+按"从入口可达"核对过（`handlers.json` 的 entrypoint、`python -m rsi.flow`、msg 核心的
+`readmsg` / `sendmsg` / `ackmsg`、测试；`rsi/__init__.py` 对旧引擎的再导出不算使用），删掉：
+
+| 删掉的 | 说明 |
+|---|---|
+| `src/rsi/workflow.py`、`workflow_handler.py`、`state.py`、`contract.py`、`evaluation.py`、`knowledge.py`、`report.py` | 旧被动状态机与它的配套：run 仓库、旧契约、旧评分、旧知识库、报告渲染。新的对应物都在 `src/rsi/flow/`（`contract.py`、`judge.py`、`experience.py`、`phases.py`）。 |
+| `src/rsi/cli.py`、`src/rsi/__main__.py`、`run_rsi.py`、`pyproject.toml` 里的 `rsi = "rsi.cli:main"` | 旧 CLI。现在的入口是 `python -m rsi.flow start|drive|status|incidents`；msg 核心的三个命令行保留。 |
+| `src/rsi/simple_workflow.py`、`tests/test_simple_workflow.py` | 更早的简化版工作流（已被 `flow` 取代）。 |
+| `tests/test_workflow.py` | 旧引擎的测试。 |
+| `examples/`（`simple_test/`、`messages/`、`project.yaml`） | 旧示例；示例引用的 `rsi.simple_workflow` 也一起删了。 |
+
+`rsi/__init__.py` 不再导出 `WorkflowEngine`，包的说明改成"文件消息"（workflow 在 `rsi.flow`）。
+`tests/test_post_send.py` 里唯一用旧 workflow handler 的用例随之删除——同文件里用 fixture handler 的真子进程
+用例覆盖了同样的投递 / 触发 / ack 行为。
+
+保留：`messages.py`、`mailbox.py`、`filelock.py`、`incident.py`、`handler.py`、`handler_worker.py`、
+`post_send.py`、`message_cli.py`、`simpleyaml.py`（`flow` 的契约 / 经验 / eval 都在用）、`flow/` 全部、根目录的
+`sendmsg.py` / `ackmsg.py` / `readmsg.py`。
+
+全量单测 184 项通过（删掉 14 项旧引擎用例）。

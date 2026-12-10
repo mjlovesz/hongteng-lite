@@ -1,4 +1,7 @@
-"""Role-agnostic file messaging and a passive workflow core for RSI."""
+"""Role-agnostic file messaging for RSI: mailboxes, the send facade and the worker entry points.
+
+The workflow that runs on top of it lives in `rsi.flow` (`python -m rsi.flow start|drive|status|incidents`).
+"""
 
 from .handler import HandlerContext, HandlerResult, ModuleFailure, PermanentMessageError
 from .mailbox import FileMailbox, InvalidMessageError, MailboxError
@@ -11,7 +14,6 @@ from .messages import (
     validate_role_name,
 )
 from .post_send import DeliveryReceipt, MessageBus, PostSendRegistry
-from .workflow import WorkflowEngine
 
 __all__ = [
     "ArtifactRef",
@@ -28,7 +30,6 @@ __all__ = [
     "ModuleFailure",
     "PermanentMessageError",
     "PostSendRegistry",
-    "WorkflowEngine",
     "default_registry",
     "validate_role_name",
 ]
