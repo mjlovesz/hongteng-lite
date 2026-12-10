@@ -896,6 +896,11 @@ class ControlPlaneTests(unittest.TestCase):
             }
         }
         (cls.workdir / "exp0_20261210_kernel").mkdir(exist_ok=True)
+        # 基线那本：账本 baseline.result_md 指向 exp9 的 RESULT.md（报告页要标"基线"）
+        stored["baseline"] = {
+            "exp_id": "exp0",
+            "result_md": str(cls.workdir / "exp9_20261209_topology" / "RESULT.md"),
+        }
         state_path.write_text(json.dumps(stored, ensure_ascii=False), encoding="utf-8")
         # 空注册表：命令只落盘、不触发任何 worker（测试不启动子进程）
         cls.handlers = cls.workdir / "handlers-empty.json"
@@ -1041,7 +1046,11 @@ class ControlPlaneTests(unittest.TestCase):
         self.assertIn("cycles/round_2/analysis_report.md", page)
         # 选另一份文档
         other = self.get(base, f"/r/{self.run_id}/reports?doc=cycles/round_1/analysis_report.md")
-        self.assertIn("第 1 轮复盘", other)
+        self.assertIn("第 1 轮分析报告", other)
+        # 基线那本被标出来，并给出入口
+        self.assertIn("基线有没有单独的分析报告", page)
+        self.assertIn("baseline.result_md", page)
+        self.assertIn("基线", page)
 
     def test_report_raw_endpoint(self) -> None:
         base = self.read_only.server_address[1]
@@ -1206,8 +1215,10 @@ latency = 585.2 + 749 × 14.519
 def build_reports_tree(root: Path) -> None:
     (root / "cycles" / "round_1" / "cards").mkdir(parents=True, exist_ok=True)
     (root / "cycles" / "round_2" / "cards").mkdir(parents=True, exist_ok=True)
-    (root / "cycles" / "round_1" / "analysis_report.md").write_text("# 第 1 轮复盘\n\n旧的一轮。\n", encoding="utf-8")
+    (root / "cycles" / "round_2" / "prof").mkdir(parents=True, exist_ok=True)
+    (root / "cycles" / "round_1" / "analysis_report.md").write_text("# 第 1 轮分析报告\n\n基准快照与差距。\n", encoding="utf-8")
     (root / "cycles" / "round_2" / "analysis_report.md").write_text(REPORT_MD, encoding="utf-8")
+    (root / "cycles" / "round_2" / "prof" / "digest_exp9.md").write_text("# prof 摘要 · exp9\n\n六段耗时。\n", encoding="utf-8")
     (root / "cycles" / "round_2" / "cards" / "next_r3_02_graph_kernel.md").write_text(
         "# 卡 2 · 静态内核\n\n- baseline_exp_id: exp9\n", encoding="utf-8"
     )
@@ -1252,11 +1263,11 @@ class ReportTests(unittest.TestCase):
             workspace = facts.Workspace.open(root)
             rows = workspace.report_files()
             kinds = {row["kind"] for row in rows}
-            self.assertEqual({"report", "card", "result"}, kinds)
-            self.assertEqual(4, len(rows))
+            self.assertEqual({"report", "prof", "card", "result"}, kinds)
+            self.assertEqual(5, len(rows))
             text = workspace.read_report("cycles/round_2/analysis_report.md")
             self.assertIn("第 2 轮复盘报告", text)
-            # 只认扫出来的那三种模式：别的路径一律不读
+            # 只认扫出来的那几种模式：别的路径一律不读
             for bad in ("contract.yaml", "../outside.md", "cycles/round_2/analysis_report.txt"):
                 with self.assertRaises(facts.FactsError):
                     workspace.read_report(bad)
@@ -1266,12 +1277,23 @@ class ReportTests(unittest.TestCase):
             root = Path(tmp)
             build_reports_tree(root)
             workspace = facts.Workspace.open(root)
+            rows_raw = workspace.report_files()
+            for row in rows_raw:
+                if row["kind"] in ("report", "prof"):
+                    row["heading"] = view.first_heading(workspace.read_report(row["id"]))
             ledger = str(root / "cycles" / "round_2" / "analysis_report.md")
-            rows = view.report_rows(workspace.report_files(), ledger_report=ledger, now=time.time())
+            baseline = str(root / "exp9_20261209_topology" / "RESULT.md")
+            rows = view.report_rows(
+                rows_raw, ledger_report=ledger, baseline_result=baseline, now=time.time()
+            )
             current = [row for row in rows if row["current"]]
             self.assertEqual(1, len(current))
             self.assertEqual("cycles/round_2/analysis_report.md", current[0]["id"])
-            self.assertEqual("第 2 轮 · SE 复盘报告", current[0]["title"])
+            self.assertEqual("第 2 轮复盘报告", current[0]["title"])  # 标题取文件里的一级标题
+            self.assertEqual(1, len([row for row in rows if row["baseline"]]))
+            self.assertEqual("prof", next(row for row in rows if row["kind"] == "prof")["kind"])
+            first_round = next(row for row in rows if row["kind"] == "report" and row["round"] == 1)
+            self.assertEqual("第 1 轮分析报告", first_round["title"])
             card = next(row for row in rows if row["kind"] == "card")
             self.assertIn("graph kernel", card["title"])
 

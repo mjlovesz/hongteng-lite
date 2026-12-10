@@ -1403,34 +1403,50 @@ def _fmt(value: Any, digits: int) -> str:
 # 文档（SE 复盘报告 / 实验卡 / RESULT.md）
 # ----------------------------------------------------------------------
 
-_KIND_ORDER = {"report": 0, "card": 1, "result": 2}
+_KIND_ORDER = {"report": 0, "prof": 1, "card": 2, "result": 3}
 
 
 def _doc_title(row: dict[str, Any]) -> str:
+    """有文件里的一级标题就用它（"第 1 轮分析报告" / "第 2 轮复盘报告" 一看就分得清），否则按文件名推。"""
+    heading = str(row.get("heading") or "").strip()
+    if heading:
+        return heading
     name = str(row.get("name") or "")
     stem = name[:-3] if name.endswith(".md") else name
     if row.get("kind") == "result":
         exp_id = str(row.get("rel") or "").split("/", 1)[0]
         return f"{exp_id} · RESULT"
     if row.get("kind") == "report":
-        return f"第 {row.get('round')} 轮 · SE 复盘报告" if row.get("round") is not None else stem
+        return f"第 {row.get('round')} 轮 · SE 分析报告" if row.get("round") is not None else stem
     cleaned = re.sub(r"^(next_r\d+_|\d+_)", "", stem).replace("_", " ").replace("-", "·")
     return cleaned.strip() or stem
+
+
+def first_heading(text: str) -> str:
+    """文档里第一个 `#` 标题（清单上一眼分清"第 1 轮分析报告"和"第 2 轮复盘报告"）。"""
+    for line in str(text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("# "):
+            return stripped[2:].strip()[:80]
+    return ""
 
 
 def report_rows(
     rows: Iterable[dict[str, Any]],
     *,
     ledger_report: str | None = None,
+    baseline_result: str | None = None,
     now: float | None = None,
 ) -> list[dict[str, Any]]:
-    """文档清单。`current` 标出账本里 `analysis_report` 指向的那一份（SE 最新复盘）。"""
+    """文档清单。`current` 标账本 `analysis_report` 指向的那份；`baseline` 标账本 `baseline.result_md`。"""
     moment = time.time() if now is None else float(now)
-    ledger = str(ledger_report or "")
+    ledger = str(ledger_report or "").lower()
+    baseline = str(baseline_result or "").lower()
     out: list[dict[str, Any]] = []
     for row in rows:
         mtime = row.get("mtime")
         title = _doc_title(row)
+        path = str(row.get("path") or "")
         out.append(
             {
                 "id": str(row.get("id")),
@@ -1449,7 +1465,8 @@ def report_rows(
                 if isinstance(mtime, (int, float))
                 else "—",
                 "age_text": ago_text(moment - float(mtime)) if isinstance(mtime, (int, float)) else "—",
-                "current": bool(ledger) and str(row.get("path") or "").lower() == ledger.lower(),
+                "current": bool(ledger) and path.lower() == ledger,
+                "baseline": bool(baseline) and path.lower() == baseline,
                 "sort_key": (_KIND_ORDER.get(str(row.get("kind")), 9), -(row.get("round") or 0), title),
             }
         )
@@ -1470,6 +1487,7 @@ __all__ = [
     "experience_summary",
     "experience_text",
     "experiment_rows",
+    "first_heading",
     "incident_groups",
     "incident_rows",
     "local_text",

@@ -270,16 +270,31 @@ class Context:
 
     @property
     def reports(self) -> list[dict[str, Any]]:
-        """SE 复盘报告 / 实验卡 / RESULT.md 的清单（服务端自己扫，只认三种模式）。"""
+        """SE 分析报告 / prof 摘要 / 实验卡 / RESULT.md 的清单（服务端自己扫，只认四种模式）。
+
+        报告类的标题直接取文件里的一级标题——"第 1 轮分析报告"和"第 2 轮复盘报告"是两种东西，
+        按文件名猜会看不出来。基线那本用账本 `baseline.result_md` 标出来。
+        """
         state = self.state or {}
-        ledger = state.get("analysis_report")
-        return self._get(
-            "reports",
-            lambda: view.report_rows(
-                self.workspace.report_files(),
+
+        def build() -> list[dict[str, Any]]:
+            rows = self.workspace.report_files()
+            for row in rows:
+                if row["kind"] in ("report", "prof"):
+                    try:
+                        text = self.workspace.read_report(row["id"])
+                    except facts.FactsError:
+                        text = ""
+                    row["heading"] = view.first_heading(text)
+            baseline = state.get("baseline")
+            ledger = state.get("analysis_report")
+            return view.report_rows(
+                rows,
                 ledger_report=str(ledger) if isinstance(ledger, str) else None,
-            ),
-        )
+                baseline_result=str(baseline.get("result_md") or "") if isinstance(baseline, dict) else None,
+            )
+
+        return self._get("reports", build)
 
     @property
     def report_selected(self) -> dict[str, Any] | None:

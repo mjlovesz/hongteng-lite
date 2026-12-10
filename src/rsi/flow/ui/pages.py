@@ -1115,6 +1115,7 @@ def reports_page(ctx: Any) -> str:
 
     selected = ctx.report_doc
     body = [
+        _baseline_docs_note(ctx, docs),
         '<div class="grid">',
         f'<div class="card col-4"><div class="card-head"><div class="card-title"><span class="dot"></span>文档清单</div>'
         f'<div class="card-sub">{len(docs)} 份</div></div><div class="card-body" style="padding:8px">'
@@ -1127,25 +1128,57 @@ def reports_page(ctx: Any) -> str:
         title="分析报告",
         active="reports",
         body="".join(body),
-        subtitle="SE 每轮的复盘报告、它出的实验卡、实验收尾的 RESULT.md——都原样渲染，不改一个字",
+        subtitle="SE 每轮的分析/复盘报告、prof 摘要、它出的实验卡、实验收尾的 RESULT.md——都原样渲染，不改一个字",
+    )
+
+
+def _baseline_docs_note(ctx: Any, docs: list[dict[str, Any]]) -> str:
+    """基线那本的入口单列一条：它没有独立的分析报告文件，别让人以为漏了一轮。"""
+    baseline_doc = next((item for item in docs if item["baseline"]), None)
+    first_report = next(
+        (item for item in docs if item["kind"] == "report" and item["round"] == 1), None
+    )
+    if baseline_doc is None and first_report is None:
+        return ""
+    links = []
+    if baseline_doc is not None:
+        links.append(
+            f'<a href="{esc(ctx.url("reports"))}?doc={esc(baseline_doc["id"])}">基线的实验记录：'
+            f'{esc(baseline_doc["name"])}</a>（账本 <code>baseline.result_md</code>）'
+        )
+    if first_report is not None:
+        links.append(
+            f'<a href="{esc(ctx.url("reports"))}?doc={esc(first_report["id"])}">第 1 轮分析报告</a>'
+            "（SE 对基线的分析在它的 §1「基准快照与差距」）"
+        )
+    return callout(
+        "基线有没有单独的分析报告？",
+        "<p class=\"small\">这台 workspace 里<b>没有</b>独立的基线分析报告文件（<code>cycles/</code> 只有 "
+        "round_1 起）：SE 对基线的分析写在第 1 轮报告里，基线的实验结果写在 exp0 的 RESULT.md 里。</p>"
+        f'<p class="small">{" · ".join(links)}</p>',
+        "why",
     )
 
 
 def _doc_list(ctx: Any, docs: list[dict[str, Any]], selected: dict[str, Any] | None) -> str:
     blocks: list[str] = []
-    for kind in ("report", "card", "result"):
+    for kind in ("report", "prof", "card", "result"):
         items = [item for item in docs if item["kind"] == kind]
         if not items:
             continue
         blocks.append(f'<div class="nav-label">{esc(items[0]["kind_label"])}（{len(items)}）</div>')
         for item in items:
             here = ' class="here"' if selected is not None and item["id"] == selected["id"] else ""
-            flag = badge("当前", "acc") if item["current"] else ""
+            flags = ""
+            if item["current"]:
+                flags += badge("当前", "acc")
+            if item["baseline"]:
+                flags += badge("基线", "warn")
             blocks.append(
                 f'<a{here} href="{esc(ctx.url("reports"))}?doc={esc(item["id"])}" title="{esc(item["rel"])}">'
                 f'<span style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
                 f'{esc(item["title"])}</span>'
-                f'<span class="note">{esc(item["mtime_text"])} · {esc(item["bytes_text"])}</span>{flag}</a>'
+                f'<span class="note">{esc(item["mtime_text"])} · {esc(item["bytes_text"])}</span>{flags}</a>'
             )
     return "".join(blocks)
 
