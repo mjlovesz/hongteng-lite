@@ -31,33 +31,7 @@ loads: rsi-messaging, rsi-overview, rsi-module-interfaces
 ## 运行循环
 
 ```text
-0. run 开始前确认两件事在跑：驱动进程（`python -m rsi.flow drive --workdir <workdir>`，没跑就起一个）与自检定时器（见下面「自检定时器」）
-1. 检查用户即时输入 → 干预指令按「事件 6」处理；查询按已知进展答复
-2. 去自己的邮箱拉 1 条未读消息（`readmsg.py mainAgent --root <workdir>/.rsi/mailbox --limit 1`，peek 不推进游标）
-3. 按「消息 → 动作」处理（subAgent 任务可以多个同时在途；处理完回邮箱看下一条）
-4. 先发回执给 workflow，成功后再 ack 原消息（坏消息 --reject 进死信并告知用户）
-5. 收到 control.stop → 汇报并退出循环
-```
-
-### 自检定时器（每 20 分钟把主 Agent 叫醒一次）
-
-它管一件事：**确认你（主 Agent）自己还在正常工作，以及流程是不是卡住了**。它跟驱动进程是两回事——
-
-| | 驱动进程 | 自检定时器 |
-|---|---|---|
-| 是什么 | 常驻 Python 进程（`rsi.flow drive`） | harness 的定时任务，绑定当前会话，不随仓库走 |
-| 谁建 | 入口技能 `hongteng` §2 第 4 步 | 入口技能 `hongteng` §2 第 5 步 |
-| 干什么 | 巡邮箱、给有信没人处理的邮箱重拉 worker、敲 `workflow.wake` | 按点把你叫醒，跑一遍自检清单 |
-| 怎么查 | `Get-CimInstance` 看命令行有没有 `rsi.flow drive … <workdir>` | `schedule_list` 里查标题 `红藤自检 <run_id>`，`status` = `active` |
-
-**被叫醒时做四件事**（细节在入口技能 `hongteng` §5，这里只说判据）：
-
-1. **心跳**：上一条心跳距今 > 40 分钟 ⇒ 主 Agent 这段掉线/被阻塞过 ⇒ 报掉线多久，并把漏掉的（邮箱未读、在途回执）补上。
-2. **驱动进程在不在** ⇒ 不在就起一个。
-3. **邮箱有没有积压、在途回执有没有漏回** ⇒ 有就按上面的「运行循环」处理完再说。
-4. **进展水位**（`state.json` 的写时间 + 大小）⇒ 变了就是有进展；**1 小时没动就深入分析**：`status` → `incidents`/`repair list` → 等待簿 → 死信与 `handler.log` → 实验目录还在不在写，先分清"长实验在正常跑"还是"真卡死"，真卡住才按 §6.5 转 `repair-flow`。
-
-**边界**：自检只做三件恢复动作（起驱动、清积压、补回执），不判定 PASS/FAIL、不推进阶段、不改状态。它绑在当前会话上，**会话真的死了它叫不醒你**——能外部兜底的只有驱动进程和看界面的人。收到 `control.stop` 时把它删掉（`schedule_edit action=delete`）。
+0. run 开始前确认驱动进程在跑：`python -m rsi.flow drive --workdir <workdir>`（每个 workspace 一个，后台）；没跑就起一个。自检定时器（标题 `红藤自检 <run_id>`，20 分钟一次，入口技能 §2 第 5 步建）叫醒时按入口技能 §5 跑一遍自检
 1. 检查用户即时输入 → 干预指令按「事件 6」处理；查询按已知进展答复
 2. 去自己的邮箱拉 1 条未读消息（`readmsg.py mainAgent --root <workdir>/.rsi/mailbox --limit 1`，peek 不推进游标）
 3. 按「消息 → 动作」处理（subAgent 任务可以多个同时在途；处理完回邮箱看下一条）
