@@ -31,7 +31,8 @@ loads: rsi-messaging, rsi-overview, rsi-module-interfaces
 ## 运行循环
 
 ```text
-0. run 开始前确认驱动进程在跑：`python -m rsi.flow drive --workdir <workdir>`（每个 workspace 一个，后台）；没跑就起一个。自检定时器（标题 `红藤自检 <run_id>`，20 分钟一次，入口技能 §2 第 5 步建）叫醒时按入口技能 §5 跑一遍自检
+0. run 开始前确认驱动进程在跑：`python -m rsi.flow drive --workdir <workdir>`（每个 workspace 一个，后台）；没跑就起一个
+0.5. 确认自检定时器在跑：标题 `红藤自检 <run_id>`，20 分钟一次，入口技能 §2 第 5 步建；被它叫醒时按入口技能 §5 跑一遍自检
 1. 检查用户即时输入 → 干预指令按「事件 6」处理；查询按已知进展答复
 2. 去自己的邮箱拉 1 条未读消息（`readmsg.py mainAgent --root <workdir>/.rsi/mailbox --limit 1`，peek 不推进游标）
 3. 按「消息 → 动作」处理（subAgent 任务可以多个同时在途；处理完回邮箱看下一条）
