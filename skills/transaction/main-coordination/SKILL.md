@@ -32,6 +32,7 @@ loads: rsi-messaging, rsi-overview, rsi-module-interfaces
 
 ```text
 0. run 开始前确认驱动进程在跑：`python -m rsi.flow drive --workdir <workdir>`（每个 workspace 一个，后台）；没跑就起一个
+   - 自检定时器也在跑（`schedule_list` 里有 `红藤自检 <run_id>`，20 分钟一次）：被它叫醒时按入口技能 `hongteng` §5「自检清单」跑一遍（心跳、驱动、积压、进展水位；1 小时没进展就深入分析）
 1. 检查用户即时输入 → 干预指令按「事件 6」处理；查询按已知进展答复
 2. 去自己的邮箱拉 1 条未读消息（`readmsg.py mainAgent --root <workdir>/.rsi/mailbox --limit 1`，peek 不推进游标）
 3. 按「消息 → 动作」处理（subAgent 任务可以多个同时在途；处理完回邮箱看下一条）
@@ -81,7 +82,7 @@ loads: rsi-messaging, rsi-overview, rsi-module-interfaces
 `COMPLETION(status="cancelled", payload={"reason": payload.reason})`；清理在途表并 `ack`。
 
 ### 4. `ACTION` / `control.stop`
-`ack`，关闭全部在途与常驻实例，向用户汇报停止原因与关键产出摘要，退出循环。
+`ack`，关闭全部在途与常驻实例，删掉自检定时器（`schedule_edit action=delete`，`红藤自检 <run_id>`），向用户汇报停止原因与关键产出摘要，退出循环。
 
 ### 5. `DIRECT` / `agent.message`
 状态查询按已知进展答复；普通通知摘要转告用户；处理完 `ack`。

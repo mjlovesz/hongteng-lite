@@ -1,7 +1,7 @@
 # 红藤 Web 观察台设计（设计稿，未实现）
 
 > 状态：**待评审**（2026-12-09）。本文件只做设计，不改任何现有代码。
-> 参考界面：`C:\workspace\20261230\littlesix\.agents\skills\hongteng\engine\webview.py` 生成的静态站
+> 参考界面：早期 littlesix 项目里 `.agents/skills/hongteng/engine/webview.py` 生成的静态站
 > （`examples/rsi-demo/project/web/`、`projects/qwen4_test_2/web/`：总览 / 交互链 / 阶段 / 试次 / 说明）。
 > 本设计沿用它的**视觉语言与信息架构**，但数据源换成现在我们这套 **`msg` 文件邮箱 + 状态机账本**，
 > 并且默认是**实时**的（不只生成一次静态页）。

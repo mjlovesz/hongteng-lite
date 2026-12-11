@@ -52,8 +52,9 @@ loads: rsi-messaging, rsi-overview, rsi-module-interfaces
 配套命令：
 
 ```powershell
-$repo = "C:\workspace\20261230\hongteng"
-$py   = "$repo\.venv\Scripts\python.exe"
+$repo = if ($env:RSI_REPO) { $env:RSI_REPO } else { (Get-Location).Path }   # 仓库根：cd 到仓库根就有；换机器用 RSI_REPO
+if (-not (Test-Path "$repo\handlers.json")) { throw "当前目录不是 hongteng 仓库根（没有 handlers.json）：cd 到仓库根，或设 `$env:RSI_REPO" }
+$py = "$repo\.venv\Scripts\python.exe"; if (-not (Test-Path $py)) { $py = "python" }
 $env:PYTHONPATH = "src"; $env:PYTHONIOENCODING = "utf-8"
 
 & $py -m rsi.flow status    --workdir <wd> --run-id <run>      # stage / state_version / 未处理事故
