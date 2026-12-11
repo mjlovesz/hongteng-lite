@@ -32,13 +32,38 @@ loads: rsi-messaging, rsi-overview, rsi-module-interfaces
 
 ```text
 0. run 开始前确认驱动进程在跑：`python -m rsi.flow drive --workdir <workdir>`（每个 workspace 一个，后台）；没跑就起一个
-0.5. 确认自检定时器在跑：标题 `红藤自检 <run_id>`，20 分钟一次，入口技能 §2 第 5 步建；被它叫醒时按入口技能 §5 跑一遍自检
+0.5. 确认自检定时器在跑：标题 `红藤自检 <run_id>`，20 分钟一次；没建就按下面「0.5 自检定时器」建，被它叫醒时按那里的四条判断跑
 1. 检查用户即时输入 → 干预指令按「事件 6」处理；查询按已知进展答复
 2. 去自己的邮箱拉 1 条未读消息（`readmsg.py mainAgent --root <workdir>/.rsi/mailbox --limit 1`，peek 不推进游标）
 3. 按「消息 → 动作」处理（subAgent 任务可以多个同时在途；处理完回邮箱看下一条）
 4. 先发回执给 workflow，成功后再 ack 原消息（坏消息 --reject 进死信并告知用户）
 5. 收到 control.stop → 汇报并退出循环
 ```
+
+### 0.5 自检定时器（每 20 分钟叫醒你一次）
+
+`schedule_list` 查标题 `红藤自检 <run_id>`，没有就 `schedule_create`：`target` = `this_session`，`rrule` = `DTSTART;TZID=Asia/Shanghai:<起跑时刻取整到 20 分钟>` + `RRULE:FREQ=MINUTELY;INTERVAL=20`，`prompt` = `红藤自检（<run_id>）：按 main-coordination「0.5 自检定时器」跑一遍，没异常回"自检正常"`。`control.stop` 时删掉它。
+
+被叫醒时跑这一段（心跳与进展水位一起算）：
+
+```powershell
+$hb  = "<workdir>\.rsi\mainAgent_heartbeat.json"
+$now = Get-Date
+$st  = Get-Item "<workdir>\.rsi\flow_runs\<run_id>\state.json"
+$sig = "{0}|{1}" -f $st.LastWriteTimeUtc.Ticks, $st.Length
+$prev = if (Test-Path $hb) { Get-Content $hb -Raw | ConvertFrom-Json } else { $null }
+if ($prev) { "上次心跳 $($prev.at)（间隔 $([math]::Round(($now - [datetime]$prev.at).TotalMinutes)) 分钟）" }
+$since = if ($prev -and $prev.sig -eq $sig -and $prev.since) { [datetime]$prev.since } else { $now }
+@{ at = $now.ToString('o'); sig = $sig; since = $since.ToString('o') } | ConvertTo-Json | Set-Content $hb -Encoding utf8
+"水位 $sig，已 $([math]::Round(($now - $since).TotalMinutes)) 分钟没动"
+```
+
+判断（只做恢复动作，不判定 PASS/FAIL、不推进阶段）：
+
+1. 间隔 > 40 分钟 ⇒ 这段掉线/被阻塞过 ⇒ 报掉线时长，并补齐漏掉的（邮箱未读、在途回执）。
+2. 驱动进程不在 ⇒ 起一个。
+3. 邮箱有积压、或在途回执没回 ⇒ 按「运行循环」处理完。
+4. 水位 60 分钟没动 ⇒ 深入分析：`status` → `incidents`/`repair list` → 等待簿 → 死信与 `handler.log` → 实验目录还在不在写；先分清"长实验在正常跑"还是"真卡死"，真卡住才按 §6.5 转 `repair-flow`。
 
 ## 消息 → 动作
 
